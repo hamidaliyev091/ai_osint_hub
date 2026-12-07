@@ -67,10 +67,13 @@ _APP_CALLABLE_META = {"ui": {"visibility": ["model", "app"]}}
 
 
 @mcp.tool(meta=_APP_CALLABLE_META)
-def investigate(raw_input: str, max_iterations: int = 10,
+def investigate(raw_input: str = "", max_iterations: int = 10,
                 max_tool_calls: int = 20, wall_clock_timeout_sec: int = 600,
                 min_pivot_threshold: float = 0.12,
                 allow_active_recon: bool = False,
+                allow_authorized_tools: bool = False,
+                profile: Optional[str] = None,
+                default_region: Optional[str] = None,
                 allow_domains: Optional[list[str]] = None,
                 include_report: bool = True,
                 name: Optional[str] = None,
@@ -81,7 +84,8 @@ def investigate(raw_input: str, max_iterations: int = 10,
                 organizations: Optional[list[str]] = None,
                 locations: Optional[list[str]] = None,
                 urls: Optional[list[str]] = None,
-                ips: Optional[list[str]] = None) -> dict[str, Any]:
+                ips: Optional[list[str]] = None,
+                seed_images: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """Run an autonomous OSINT investigation loop from a target seed.
 
     The engine plans explicit hypotheses, scores (entity, tool) pivots with the
@@ -96,8 +100,12 @@ def investigate(raw_input: str, max_iterations: int = 10,
         wall_clock_timeout_sec: Wall-clock budget in seconds (default 600).
         min_pivot_threshold: Stop when every pivot scores below this (default 0.12).
         allow_active_recon: Enable ACTIVE_RECON capabilities (default False = passive-only).
+        allow_authorized_tools: Enable authorization-gated capabilities such as offline credential auditing (default False).
+        profile: Operational profile ('passive', 'standard', or 'deep').
+        default_region: Optional ISO-3166 region code for local phone normalization.
         allow_domains: Optional explicit scope allowlist; seeds outside it are rejected.
         include_report: Also return the evidence-cited Markdown dossier.
+        seed_images: Optional list of {filename, data_base64} or local image path entries.
         name/usernames/emails/domains/phones/organizations/locations/urls/ips:
             Optional structured seed clues; merged with free-text extraction and
             initialized into the ERKG with USER_PROVIDED_SEED provenance. Bounded
@@ -107,11 +115,18 @@ def investigate(raw_input: str, max_iterations: int = 10,
         Investigation result with target_id, status, stop_reason, stats, objectives,
         next_pivots and (optionally) report_md.
     """
+    import base64
+    import binascii
+
     scope: dict[str, Any] = {}
     if allow_domains:
         scope["allow_domains"] = list(allow_domains)
     if allow_active_recon:
         scope["allow_active_recon"] = True
+    if allow_authorized_tools:
+        scope["allow_authorized_tools"] = True
+    if profile:
+        scope["profile"] = str(profile).strip().lower()
     structured: dict[str, Any] = {}
     for key, value in (("name", name), ("usernames", usernames), ("emails", emails),
                        ("domains", domains), ("phones", phones),
@@ -119,6 +134,22 @@ def investigate(raw_input: str, max_iterations: int = 10,
                        ("urls", urls), ("ips", ips)):
         if value:
             structured[key] = value
+    decoded_images: Optional[list[Any]] = None
+    if seed_images:
+        decoded_images = []
+        for idx, item in enumerate(seed_images[:10]):
+            if isinstance(item, dict) and item.get("data_base64"):
+                try:
+                    raw = base64.b64decode(str(item["data_base64"]).strip(), validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    return {"status": "error", "errors": [f"invalid seed_images[{idx}] base64: {exc}"]}
+                decoded_images.append({
+                    "filename": str(item.get("filename") or f"seed_{idx + 1}.png"),
+                    "data": raw,
+                    "source_label": str(item.get("source_label") or "seed_image"),
+                })
+            else:
+                decoded_images.append(item)
     return _service.investigate(
         raw_input,
         max_iterations=max_iterations,
@@ -126,9 +157,12 @@ def investigate(raw_input: str, max_iterations: int = 10,
         wall_clock_timeout_sec=wall_clock_timeout_sec,
         min_pivot_threshold=min_pivot_threshold,
         scope=scope or None,
+        profile=profile,
+        default_region=default_region,
         include_report=include_report,
         report_format="md",
         structured_seeds=structured or None,
+        seed_images=decoded_images,
     )
 
 
@@ -200,7 +234,7 @@ def tools(refresh: bool = False) -> dict[str, Any]:
 
 @mcp.tool(meta=_APP_CALLABLE_META)
 def doctor(provision: bool = False) -> dict[str, Any]:
-    """Verify that all 32 OSINT tools are installed and executable.
+    """Verify that all 36 OSINT/red-team tools are installed and executable.
 
     Resolution uses managed bin dirs (``~/.ai_osint_hub/bin`` and the repo
     ``.venv``/``.venv314`` script dirs), host PATH, and a WSL2 bridge. Each tool
@@ -209,15 +243,13 @@ def doctor(provision: bool = False) -> dict[str, Any]:
 
     Args:
         provision: When True, first install missing tools into the managed dirs
-            (python CLIs via pip, phoneinfoga release download, WSL apt packages,
-            and shell-free managed wrappers as a last resort).
+            (python CLIs via uv/pip, release downloads, WSL apt packages, and
+            shell-free managed wrappers).
 
     Returns:
         Per-tool availability, resolver, location, smoke result and summary counts.
     """
-    from hub.toolchain.doctor import run_doctor
-
-    return run_doctor(provision=provision)
+    return _service.doctor(provision=provision)
 
 
 @mcp.tool(meta=_APP_CALLABLE_META)
@@ -308,8 +340,66 @@ def overview(target_id: str) -> dict[str, Any]:
 
 @mcp.tool(meta=_APP_CALLABLE_META)
 def visuals(target_id: str) -> dict[str, Any]:
-    """List harvested/uploaded visual assets, EXIF metadata, and pHash/dHash similarity clusters."""
+    """List harvested/uploaded visual assets, EXIF metadata, and pHash/dHash/CLIP similarity clusters."""
     return _service.visuals(target_id)
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def upload_visual(target_id: str, filename: str, data_base64: str,
+                  source_label: str = "uploaded") -> dict[str, Any]:
+    """Upload and correlate a base64-encoded PNG/JPG/WebP image inside a case."""
+    import base64
+    import binascii
+
+    try:
+        raw = base64.b64decode((data_base64 or "").strip(), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        return {"status": "error", "errors": [f"invalid base64 image data: {exc}"]}
+    return _service.upload_visual(target_id, filename, raw, source_label=source_label)
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def reverse_image_search(target_id: str, media_filename: str,
+                         provider: Optional[str] = None,
+                         allow_external_upload: bool = False) -> dict[str, Any]:
+    """Consent-gated BYOK reverse-image search after stripping EXIF/GPS metadata."""
+    return _service.reverse_image_search(
+        target_id,
+        media_filename,
+        provider=provider,
+        allow_external_upload=allow_external_upload,
+    )
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def cancel_investigation(target_id: str, reason: str = "cancelled_by_operator") -> dict[str, Any]:
+    """Mark an active investigation terminated cleanly."""
+    return _service.cancel_investigation(target_id, reason=reason)
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def delete_investigation(target_id: str) -> dict[str, Any]:
+    """Permanently delete a stored investigation workspace."""
+    return _service.delete_investigation(target_id)
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def rename_investigation(target_id: str, title: str) -> dict[str, Any]:
+    """Update the human-friendly title of an investigation."""
+    return _service.rename_investigation(target_id, title)
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def resolve_contradiction(target_id: str, contradiction_id: str,
+                         winning_claim_id: Optional[str] = None,
+                         note: str = "") -> dict[str, Any]:
+    """Resolve an ERKG contradiction with an operator-selected winning claim."""
+    return _service.resolve_contradiction(
+        target_id,
+        contradiction_id,
+        winning_claim_id=winning_claim_id,
+        note=note,
+    )
 
 
 WORKBENCH_UI_URI = "ui://ai-osint-hub/workbench.html"
@@ -654,7 +744,7 @@ ul.list li:last-child { border-bottom: none; }
 
   rpcRequest("ui/initialize", {
     protocolVersion: "2025-06-18",
-    appInfo: { name: "AI OSINT Hub Workbench", version: "2.1.0" },
+    appInfo: { name: "AI OSINT Hub Workbench", version: "2.2.0" },
     appCapabilities: {}
   }).then(function () {
     window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");

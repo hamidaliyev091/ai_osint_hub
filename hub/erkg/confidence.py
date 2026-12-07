@@ -4,7 +4,7 @@ Rules (fixed by the architecture spec, fully deterministic):
   * 0 independent sources → HYPOTHESIS (or COLLECTION_FAILURE for failed runs).
   * 1 independent source  → SINGLE_SOURCE_LEAD, confidence = min(0.65, 0.10 + 0.60*reliability)
   * 2+ independent sources → CORROBORATED, confidence = 0.85 + 0.05*(n-2)
-                             + 0.10*(avg_reliability-0.5), capped at 0.99
+                             + 0.15*(avg_reliability-0.5), capped at 0.99
   * CONFIRMED requires corroboration (>=2 independent sources), confidence >= 0.90
     and all supporting sources direct (not inferred).
   * Any functional contradiction → CONTRADICTED with confidence 0.30.
@@ -80,11 +80,23 @@ def assess(sources: list[ClaimSource], *,
     if not unique:
         confidence = round(max(0.0, min(0.40, hypothesis_confidence)), 2)
         return EpistemicStatus.HYPOTHESIS, confidence
-    if len(unique) == 1:
-        source = next(iter(unique.values()))
-        return EpistemicStatus.SINGLE_SOURCE_LEAD, single_source_confidence(source.reliability)
-    confidence = corroborated_confidence(sources)
-    all_direct = all(s.direct for s in unique.values())
+    # User-supplied seeds guide collection but never count as independent
+    # collector corroboration: CORROBORATED / CONFIRMED require >= 2 real tools.
+    collectors = {
+        key: source for key, source in unique.items() if key != SEED_SOURCE
+    }
+    if not collectors:
+        return EpistemicStatus.SINGLE_SOURCE_LEAD, single_source_confidence(
+            unique[SEED_SOURCE].reliability
+        )
+    if len(collectors) == 1:
+        source = next(iter(collectors.values()))
+        return EpistemicStatus.SINGLE_SOURCE_LEAD, single_source_confidence(
+            source.reliability
+        )
+    collector_list = list(collectors.values())
+    confidence = corroborated_confidence(collector_list)
+    all_direct = all(s.direct for s in collector_list)
     if all_direct and confidence >= CONFIRMED_MIN_CONFIDENCE:
         return EpistemicStatus.CONFIRMED, confidence
     return EpistemicStatus.CORROBORATED, confidence

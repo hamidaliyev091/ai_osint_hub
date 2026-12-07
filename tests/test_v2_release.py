@@ -37,9 +37,7 @@ from fastapi.testclient import TestClient
 
 from hub.ai import (
     AI_PRESETS_CATALOG,
-    AIConfig,
     AIHardwarePreset,
-    AIProviderKind,
     get_ai_status,
     load_ai_config,
     update_ai_config,
@@ -48,8 +46,6 @@ from hub.bundle import (
     BUNDLE_EXTENSION,
     BUNDLE_FORMAT,
     BUNDLE_FORMAT_VERSION,
-    MAX_COMPRESSION_RATIO,
-    MAX_UNCOMPRESSED_BYTES,
     export_case_bundle,
     import_case_bundle,
 )
@@ -66,7 +62,7 @@ from hub.security.redaction import clear_secrets, register_secret
 from hub.service import InvestigationService
 from hub.tools import locator
 from hub.web import WORKBENCH_HTML, create_app
-from tests.mock_tools import MockRunner, empty_output, identity_output, make_capability, parse_mock
+from tests.mock_tools import MockRunner, empty_output, make_capability, parse_mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

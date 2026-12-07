@@ -7,7 +7,6 @@ import base64
 import json
 
 import httpx
-import pytest
 
 from hub.erkg.analytics import (
     analyze_graph,
@@ -23,7 +22,6 @@ from hub.erkg.analytics import (
 )
 from hub.investigation.engine import InvestigationEngine
 from hub.models import (
-    EdgeType,
     EntityType,
     ErrorCode,
     ExecutionRecord,
@@ -379,10 +377,13 @@ def test_favicon_hash_mmh3_exact_vector_fallback_and_ssrf(monkeypatch):
 # 5. Registry 32 Tools & MCP Server Tools + ui:// App Resource
 # ════════════════════════════════════════════════════════════════════════
 
-def test_registry_has_32_tools_and_mcp_exposes_new_tools_and_ui_resource(tmp_hub_home):
+def test_registry_has_36_tools_and_mcp_exposes_new_tools_and_ui_resource(tmp_hub_home):
     tool_ids = set(capabilities.list_tools())
-    assert len(tool_ids) == 32
-    assert {"crtsh_lookup", "asn_bgp_lookup", "favicon_hash", "media_forensics"}.issubset(tool_ids)
+    assert len(tool_ids) == 36
+    assert {
+        "crtsh_lookup", "asn_bgp_lookup", "favicon_hash", "media_forensics",
+        "subfinder", "nuclei_scan", "ffuf_fuzz", "reverse_image_search",
+    }.issubset(tool_ids)
 
     import hub.mcp_server as server
 

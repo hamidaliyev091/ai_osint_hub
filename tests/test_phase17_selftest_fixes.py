@@ -6,7 +6,6 @@ import asyncio
 import json
 
 import httpx
-import pytest
 
 from hub.erkg.ingestion import EvidenceIngestor
 from hub.erkg.resolution import derive_entity_drafts, normalize_phone, normalize_username
@@ -124,17 +123,29 @@ class TestIntakeSelfTest:
                 assert not draft.value.startswith("kamran_kamran")
 
     def test_phone_is_normalized_to_azerbaijan_e164(self):
-        clues = MultiClueIntake().extract(
+        # Global-neutral default keeps local national numbers unrewritten.
+        neutral_clues = MultiClueIntake().extract(
             SELFTEST_RAW, StructuredSeeds.from_mapping(SELFTEST_STRUCTURED))
-        phones = {clue.value for clue in clues
-                  if clue.entity_type == EntityType.PHONE}
-        assert phones == {"+994501234567"}
-        assert normalize_phone("0501234567") == "+994501234567"
+        neutral_phones = {clue.value for clue in neutral_clues
+                          if clue.entity_type == EntityType.PHONE}
+        assert neutral_phones == {"0501234567"}
+        assert normalize_phone("0501234567") == "0501234567"
+
+        # Explicit default_region="AZ" normalizes national AZ mobile numbers to +994.
+        az_clues = MultiClueIntake().extract(
+            SELFTEST_RAW, StructuredSeeds.from_mapping(SELFTEST_STRUCTURED),
+            default_region="AZ")
+        az_phones = {clue.value for clue in az_clues
+                     if clue.entity_type == EntityType.PHONE}
+        assert az_phones == {"+994501234567"}
+        assert normalize_phone("0501234567", default_region="AZ") == "+994501234567"
         assert normalize_phone("0044501234567").startswith("+44")
         cap = capabilities.get_tool("phoneinfoga")
-        params = capabilities.build_params_for_entity(
-            cap, EntityType.PHONE, "0501234567")
-        assert params == {"phone": "+994501234567"}
+        assert capabilities.build_params_for_entity(
+            cap, EntityType.PHONE, "0501234567") == {"phone": "0501234567"}
+        assert capabilities.build_params_for_entity(
+            cap, EntityType.PHONE, "0501234567",
+            default_region="AZ") == {"phone": "+994501234567"}
 
     def test_engine_seed_wave_includes_email_derived_username(self, tmp_path):
         engine = InvestigationEngine(
@@ -145,7 +156,11 @@ class TestIntakeSelfTest:
         )
         created = asyncio.run(engine.create(
             SELFTEST_RAW,
-            {"target_id": "phase17_intake", "min_pivot_threshold": 0.99},
+            {
+                "target_id": "phase17_intake",
+                "min_pivot_threshold": 0.99,
+                "default_region": "AZ",
+            },
             structured_seeds=SELFTEST_STRUCTURED,
         ))
         store = engine.open_store(created.target_id)

@@ -16,9 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = "2.0.0"
 
@@ -56,6 +56,7 @@ class EntityType(str, Enum):
     PORT = "port"
     LOCATION = "location"
     URL = "url"
+    VULNERABILITY = "vulnerability"
 
     @classmethod
     def coerce(cls, value: "str | EntityType | None") -> "EntityType":
@@ -78,6 +79,9 @@ class EntityType(str, Enum):
             "crypto": cls.CRYPTO_ADDRESS,
             "sub_domain": cls.SUBDOMAIN,
             "hostname": cls.DOMAIN,
+            "vuln": cls.VULNERABILITY,
+            "cve": cls.VULNERABILITY,
+            "finding": cls.VULNERABILITY,
         }
         if key in legacy:
             return legacy[key]
@@ -122,6 +126,7 @@ class EdgeType(str, Enum):
     IDENTIFIED_AS = "IDENTIFIED_AS"
     FOUND_IN = "FOUND_IN"
     HAS_ATTRIBUTE = "HAS_ATTRIBUTE"
+    HAS_VULNERABILITY = "HAS_VULNERABILITY"
 
     @classmethod
     def coerce(cls, value: "str | EdgeType") -> "EdgeType":
@@ -198,14 +203,44 @@ class ErrorCode(str, Enum):
 class ExecutionMode(str, Enum):
     """How a capability interacts with the target.
 
-    PASSIVE          — no direct interaction with target infrastructure.
+    PASSIVE          — no direct interaction with target infrastructure (or third-party only).
     ACTIVE_RECON     — connects to target hosts (allowed only inside explicit scope).
-    INTRUSIVE_BLOCKED— never executed; blocked in deterministic Python before spawn.
+    INTRUSIVE_BLOCKED— never executed unless explicitly enabled and authorized.
     """
 
     PASSIVE = "PASSIVE"
     ACTIVE_RECON = "ACTIVE_RECON"
     INTRUSIVE_BLOCKED = "INTRUSIVE_BLOCKED"
+
+
+class OperationalProfile(str, Enum):
+    """Operator-controlled operational intensity preset over ScopeConfig."""
+
+    PASSIVE = "passive"
+    STANDARD = "standard"
+    DEEP = "deep"
+
+
+class ImpactLevel(str, Enum):
+    """Operational impact classification for capabilities."""
+
+    PASSIVE = "passive"
+    DIRECT_PROBE = "direct_probe"
+    ACTIVE_SCAN = "active_scan"
+    CREDENTIAL_AUDIT = "credential_audit"
+    HIGH_IMPACT = "high_impact"
+
+
+class AvailabilityReason(str, Enum):
+    """Transparent 7-state reason classifying capability readiness."""
+
+    READY = "ready"
+    NOT_IMPLEMENTED = "not_implemented"
+    DEPENDENCY_MISSING = "dependency_missing"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
+    CONFIGURATION_MISSING = "configuration_missing"
+    BLOCKED_BY_POLICY = "blocked_by_policy"
+    EXECUTION_FAILED = "execution_failed"
 
 
 class HypothesisType(str, Enum):
@@ -440,6 +475,9 @@ class Contradiction(BaseModel):
     claim_b: str
     created_at: str
     resolved: bool = False
+    winning_claim_id: Optional[str] = None
+    resolution_note: str = ""
+    resolved_at: Optional[str] = None
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -506,20 +544,30 @@ class Objective(BaseModel):
 # ════════════════════════════════════════════════════════════════════════
 
 class ScopeConfig(BaseModel):
-    """Code-enforced collection scope (allowlist / denylist)."""
+    """Code-enforced collection scope (allowlist / denylist + operational profile)."""
 
     model_config = ConfigDict(extra="forbid")
 
+    profile: OperationalProfile = OperationalProfile.STANDARD
     allow_domains: list[str] = Field(default_factory=list)
     deny_domains: list[str] = Field(default_factory=list)
     allow_ips: list[str] = Field(default_factory=list)        # IPs resolved from allowed domains
     allow_entities: list[str] = Field(default_factory=list)   # "email:x@y.z" or just values
     deny_entities: list[str] = Field(default_factory=list)
-    # Passive-first safety default: active recon must be explicitly enabled.
+    # Operational profile defaults: STANDARD permits scoped direct probes;
+    # DEEP enables authorized ACTIVE_RECON; PASSIVE blocks direct target traffic.
     allow_active_recon: bool = False
     allow_authorized_tools: bool = False   # hashcat etc. off unless explicitly enabled
     allow_intrusive: bool = False          # hydra etc. ALWAYS blocked unless true
     block_private_addresses: bool = True
+
+    @model_validator(mode="after")
+    def _apply_profile_defaults(self) -> "ScopeConfig":
+        if self.profile == OperationalProfile.DEEP:
+            object.__setattr__(self, "allow_active_recon", True)
+        elif self.profile == OperationalProfile.PASSIVE:
+            object.__setattr__(self, "allow_active_recon", False)
+        return self
 
     def is_empty(self) -> bool:
         return not (self.allow_domains or self.allow_entities or self.deny_domains
@@ -580,6 +628,7 @@ class InvestigationConfig(BaseModel):
     parallel_pivots: int = Field(default=1, ge=1, le=8)
     ai_reflection_auto: bool = False
     ai_vision_enabled: bool = False
+    default_region: Optional[str] = None
 
 
 class InvestigationState(BaseModel):
@@ -589,6 +638,7 @@ class InvestigationState(BaseModel):
 
     target_id: str
     raw_input: str
+    title: str = ""
     created_at: str
     updated_at: str
     status: RunStatus = RunStatus.ACTIVE
@@ -697,6 +747,8 @@ class ToolCapability(BaseModel):
     accepted_entity_types: list[EntityType] = Field(default_factory=list)
     produced_entity_types: list[EntityType] = Field(default_factory=list)
     execution_mode: ExecutionMode = ExecutionMode.PASSIVE
+    touches_target: bool = False
+    impact_level: ImpactLevel = ImpactLevel.PASSIVE
     parameters: dict[str, ParameterSpec] = Field(default_factory=dict)
     timeout_sec: int = Field(default=120, ge=1, le=3600)
     rate_limit_rps: float = Field(default=0.5, gt=0.0, le=100.0)
@@ -870,6 +922,9 @@ __all__ = [
     "ExecutionStatus",
     "ErrorCode",
     "ExecutionMode",
+    "OperationalProfile",
+    "ImpactLevel",
+    "AvailabilityReason",
     "HypothesisType",
     "HypothesisStatus",
     "RunStatus",

@@ -19,9 +19,7 @@ from hub.models import (
     ExecutionStatus,
     HypothesisStatus,
     RunStatus,
-    param_hash,
 )
-from tests import support
 from tests.mock_tools import (
     MockRunner,
     breach_output,
@@ -73,15 +71,24 @@ def inspect(outcome, engine):
 # ══════════════════════════════════════════════════════════════════════
 
 class TestDiscoveryAndStopping:
-    def test_objectives_met_stops_cleanly(self, tmp_path, registry):
+    def test_objectives_met_stops_cleanly(self, tmp_path, isolated_mock_registry):
+        isolated_mock_registry(
+            make_capability("mock_username", [EntityType.USERNAME],
+                            [EntityType.SOCIAL_PROFILE, EntityType.USERNAME],
+                            prior_yield=0.90, reliability=0.90),
+            make_capability("mock_username_2", [EntityType.USERNAME],
+                            [EntityType.SOCIAL_PROFILE, EntityType.USERNAME],
+                            prior_yield=0.85, reliability=0.88),
+        )
         runner = MockRunner({
             "mock_username": [identity_output(EntityType.USERNAME, "hamid091")],
+            "mock_username_2": [identity_output(EntityType.USERNAME, "hamid091")],
         })
         engine = make_engine(tmp_path, runner)
         outcome = asyncio.run(engine.investigate("hamid091", {"max_iterations": 5}))
         assert outcome.status == RunStatus.COMPLETED
         assert outcome.stop_reason == "objectives_met"
-        assert outcome.iterations == 1
+        assert outcome.iterations == 2
         store = inspect(outcome, engine)
         username = store.get_entity_by_value(outcome.target_id, "username", "hamid091")
         claims = store.list_claims(outcome.target_id, subject_id=username.entity_id)
@@ -125,7 +132,9 @@ class TestDiscoveryAndStopping:
         assert runner.call_count == 1
 
     def test_wall_clock_timeout_stops_before_any_tool(self, tmp_path, registry):
-        future = lambda: datetime.now(timezone.utc) + timedelta(seconds=5000)
+        def future():
+            return datetime.now(timezone.utc) + timedelta(seconds=5000)
+
         runner = MockRunner(default=lambda cap, params: empty_output())
         engine = make_engine(tmp_path, runner, now_provider=future)
         outcome = asyncio.run(engine.investigate(
@@ -208,7 +217,7 @@ class TestMultiHopLoop:
 
         runner2 = MockRunner(default=lambda cap, params: empty_output())
         engine2 = make_engine(tmp_path, runner2)
-        outcome = asyncio.run(engine2.resume(created.target_id))
+        asyncio.run(engine2.resume(created.target_id))
         store2 = engine2.open_store(created.target_id)
         ledger_after = store2.list_ledger(created.target_id)
         keys = {(entry.entity_id, entry.tool_id, entry.param_hash)

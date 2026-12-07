@@ -14,7 +14,7 @@ import json
 import re
 from typing import Any, Iterable, Optional
 
-from hub.cooking import extract_usernames_from_urls
+from hub.extractors import extract_usernames_from_urls
 from hub.models import EdgeType, EntityType
 from hub.tools.base import (
     EntityCandidate,
@@ -57,14 +57,38 @@ def _target_forms(target: str) -> set[str]:
     return {text, re.sub(r"[^a-z0-9]", "", text)}
 
 
+_QUERY_IDENTITY_KEYS = frozenset({
+    "id", "user", "u", "username", "handle", "account", "name", "profile", "author",
+})
+_PROFILE_SUBTABS = frozenset({
+    "overview", "posts", "repos", "repositories", "activity", "followers",
+    "following", "comments", "badges", "stats", "about", "profile", "gists",
+    "projects", "pins",
+})
+
+
 def _url_path_segments(url: str) -> list[str]:
     text = (url or "").strip().lower()
     if "://" not in text:
         return []
     path = text.split("://", 1)[1]
     path = path.split("/", 1)[1] if "/" in path else ""
-    return [segment.strip("@").split("?", 1)[0].split("#", 1)[0]
-            for segment in path.split("/") if segment.strip()]
+    path = path.split("?", 1)[0].split("#", 1)[0]
+    return [segment.strip("@") for segment in path.split("/") if segment.strip()]
+
+
+def _url_query_identity_values(url: str) -> list[str]:
+    try:
+        from urllib.parse import parse_qs, urlsplit
+
+        qs = parse_qs(urlsplit(url).query)
+        values: list[str] = []
+        for key, raw_vals in qs.items():
+            if key.lower() in _QUERY_IDENTITY_KEYS:
+                values.extend(v.strip().strip("@") for v in raw_vals if v.strip())
+        return values
+    except ValueError:
+        return []
 
 
 def _handle_matches_target(value: str, target: str) -> bool:
@@ -81,24 +105,30 @@ def _handle_matches_target(value: str, target: str) -> bool:
 def _profile_matches_target(url: str, username: str, target: str) -> bool:
     """Only emit a profile when its full URL/handle belongs to the target."""
     has_url = bool(str(url or "").strip())
+    query_values = _url_query_identity_values(url) if has_url else []
+    if query_values:
+        if not target or any(_handle_matches_target(val, target) for val in query_values):
+            return True
     segments = _url_path_segments(url)
     if has_url and not segments:
-        # Root-only URL (https://discord.com or https://discord.com/) is never
-        # a social profile.
         return False
     if segments:
         final_seg = segments[-1].strip("@").lower()
-        if final_seg in _GENERIC_PATH_SEGMENTS:
-            return False
         non_generic = [segment for segment in segments
                        if segment.strip("@").lower() not in _GENERIC_PATH_SEGMENTS]
         if not non_generic:
             return False
         if not target:
+            return final_seg not in _GENERIC_PATH_SEGMENTS
+        if _handle_matches_target(final_seg, target):
             return True
-        # The URL path is authoritative; a payload's sidebar/owner username is
-        # ignored unless the final path segment belongs to the queried target.
-        return _handle_matches_target(final_seg, target)
+        first_idx = segments.index(non_generic[0])
+        if _handle_matches_target(non_generic[0], target) and all(
+            s.lower() in (_PROFILE_SUBTABS | _GENERIC_PATH_SEGMENTS)
+            for s in segments[first_idx + 1:]
+        ):
+            return True
+        return False
     if not target:
         return bool((username or "").strip())
     return _handle_matches_target(username, target)

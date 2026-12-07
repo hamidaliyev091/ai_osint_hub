@@ -22,8 +22,8 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from hub.models import ErrorCode
-from hub.security.policy import assert_safe_host
+from hub.models import ErrorCode, ScopeConfig
+from hub.security.policy import assert_safe_host, url_in_scope
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
@@ -45,7 +45,7 @@ __all__ = [
     "failure_output",
 ]
 
-USER_AGENT = "AI-OSINT-Hub/2.0 (+https://github.com/hamidaliyev091/ai_osint_hub)"
+USER_AGENT = "AI-OSINT-Hub/2.2 (+https://github.com/hamidaliyev091/ai_osint_hub)"
 #: Bound for page/text bodies (photon crawler: root, robots.txt, sitemap.xml).
 MAX_BODY_BYTES = 200 * 1024
 #: Bound for JSON API payloads (GitHub events/repos can be a few hundred KB).
@@ -155,21 +155,40 @@ async def fetch(client: httpx.AsyncClient, url: str,
 
 async def fetch_safe(client: httpx.AsyncClient, url: str,
                      *, validate: Callable[[str], tuple[bool, str]] = assert_safe_host,
+                     scope: ScopeConfig | None = None,
+                     enforce_allowlist: bool = False,
                      max_hops: int = MAX_REDIRECT_HOPS,
                      max_bytes: int = MAX_BODY_BYTES) -> FetchResult:
     """GET ``url`` following redirects manually, validating every hop's host.
 
     ``client`` must be created with ``follow_redirects=False``. Redirects are
-    only followed for http(s) and only after ``validate(host)`` allows the hop.
+    only followed for http(s) and only after ``validate(host)`` and optional
+    ``scope`` checks allow the hop.
     """
-    current = str(url or "")
+    current = str(url or "").strip()
     hops: list[str] = []
     for hop in range(max_hops + 1):
+        try:
+            scheme = urlsplit(current).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme not in _ALLOWED_SCHEMES:
+            return FetchResult(url=current, hops=hops,
+                               error=f"unsupported or unsafe URL scheme: {current!r}",
+                               error_code=ErrorCode.SCOPE_BLOCKED)
         host = extract_host(current)
         if not host:
             return FetchResult(url=current, hops=hops,
                                error=f"invalid URL: {current!r}",
                                error_code=ErrorCode.SPAWN_ERROR)
+        if scope is not None:
+            in_scope, scope_reason = url_in_scope(
+                current, scope, enforce_allowlist=enforce_allowlist,
+            )
+            if not in_scope:
+                return FetchResult(url=current, hops=hops,
+                                   error=f"scope guard blocked {current!r}: {scope_reason}",
+                                   error_code=ErrorCode.SCOPE_BLOCKED)
         safe, reason = await asyncio.to_thread(validate, host)
         if not safe:
             return FetchResult(url=current, hops=hops,
@@ -181,7 +200,13 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                 headers = header_map(response)
                 final_url = str(response.url)
                 location = headers.get("location", "")
-                if status in REDIRECT_STATUSES and location and hop < max_hops:
+                if status in REDIRECT_STATUSES and location:
+                    if hop >= max_hops:
+                        return FetchResult(
+                            url=final_url, status_code=status, headers=headers, hops=hops,
+                            error=f"too many redirects (more than {max_hops})",
+                            error_code=ErrorCode.SPAWN_ERROR,
+                        )
                     target = urljoin(final_url, location)
                     if urlsplit(target).scheme.lower() not in _ALLOWED_SCHEMES:
                         return FetchResult(

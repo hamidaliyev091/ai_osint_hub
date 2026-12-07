@@ -1,6 +1,5 @@
 """Deterministic stopping-condition tests."""
 
-import pytest
 
 from hub.investigation.stopping import (
     StopDecision,

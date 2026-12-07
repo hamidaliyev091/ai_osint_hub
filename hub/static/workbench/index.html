@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="clean-light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AI OSINT Hub Intelligence Workbench</title>
+<!-- offline; replaces https://cdn.tailwindcss.com -->
+<style>
+/* __WORKBENCH_CSS__ */
+</style>
+</head>
+<body>
+<div id="workbench">
+  <header>
+    <button id="toggle-left-rail" class="secondary compact" type="button" title="Toggle Left Rail">Cases</button>
+    <span class="brand-wrap">
+      <h1>AI OSINT Hub</h1>
+      <span class="ver-pill mono">v2.2</span>
+    </span>
+    <span id="status-pill" class="pill" aria-live="polite">idle</span>
+    <span id="target-label" class="muted">no active case</span>
+    <span id="stats-line" class="muted"></span>
+    <span class="spacer"></span>
+    <span class="header-group">
+      <button id="open-new-investigation" class="compact" type="button">+ New Investigation</button>
+      <button id="btn-load-demo" class="secondary compact" type="button">Load Demo</button>
+      <button id="run-pivot" class="secondary compact" type="button">Run Next Pivot</button>
+      <button id="run-batch-pivots" class="secondary compact" type="button">Step Batch (3x)</button>
+    </span>
+    <span class="header-group">
+      <select id="theme-select" aria-label="Color theme" title="Switch workbench theme">
+        <option value="clean-light">Clean Light</option>
+        <option value="warm-paper">Warm Paper</option>
+        <option value="midnight-slate">Midnight Slate</option>
+        <option value="gruvbox-dark">Gruvbox Dark</option>
+      </select>
+      <button id="open-tools-modal" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="tools-modal">Tools</button>
+      <button id="open-api-keys" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="api-keys-modal">API Keys</button>
+      <button id="open-mcp-modal" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="mcp-setup-modal">MCP</button>
+      <button id="open-cmd-palette" class="secondary compact" type="button" title="Command Palette (Ctrl+K / Cmd+K)">Cmd+K</button>
+      <button id="toggle-right-rail" class="secondary compact" type="button" title="Toggle Inspector">Inspector</button>
+    </span>
+  </header>
+
+  <main>
+    <section class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
+      <h2>Cases &amp; Environment</h2>
+      <div class="panel-body">
+        <div class="row">
+          <input id="case-filter" type="search" placeholder="Filter cases…" aria-label="Filter cases" style="flex:1">
+          <button id="refresh-cases-btn" class="secondary compact" type="button">Refresh</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button id="btn-rename-case" class="secondary compact" type="button">Rename</button>
+          <button id="btn-cancel-case" class="secondary compact" type="button">Cancel Run</button>
+          <button id="btn-delete-case" class="secondary compact" type="button">Delete</button>
+        </div>
+        <div id="case-list" class="case-list" aria-label="Investigations list">
+          <div class="muted" style="font-size:12px;padding:6px 2px">No cases loaded yet.</div>
+        </div>
+        <select id="case-select" aria-label="Select investigation" hidden>
+          <option value="">— current / new —</option>
+        </select>
+
+        <div class="rail-card">
+          <div class="row">
+            <strong style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;color:var(--text)">Tools &amp; Policy</strong>
+            <span class="spacer"></span>
+            <span id="tools-summary-badge" class="badge">checking…</span>
+          </div>
+          <div id="tools-mini-counts" class="tools-mini-grid">
+            <button type="button" class="tool-stat-btn" data-open-tools="ready"><span>Ready</span><strong class="mono" id="tools-count-ready">0</strong></button>
+            <button type="button" class="tool-stat-btn blocked" data-open-tools="blocked"><span>Blocked</span><strong class="mono" id="tools-count-blocked">0</strong></button>
+            <button type="button" class="tool-stat-btn needs-key" data-open-tools="needs_key"><span>Needs Key</span><strong class="mono" id="tools-count-keys">0</strong></button>
+            <button type="button" class="tool-stat-btn" data-open-tools="missing"><span>Missing</span><strong class="mono" id="tools-count-missing">0</strong></button>
+          </div>
+          <div id="scope-policy-summary" class="muted mono" style="font-size:10.5px;margin-top:8px">Default: passive-only, SSRF-guarded</div>
+          <div class="row" style="margin-top:8px">
+            <button id="open-tools-drawer-btn" class="secondary compact" type="button">View Tools</button>
+            <button id="refresh-tools-btn" class="secondary compact" type="button">Refresh</button>
+            <button id="run-doctor-btn" class="secondary compact" type="button">Doctor</button>
+          </div>
+        </div>
+
+        <div class="rail-card">
+          <div class="row">
+            <strong style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;color:var(--text)">AI Assistant</strong>
+            <span class="spacer"></span>
+            <span id="ai-status-badge" class="badge AI_INFERRED">off</span>
+          </div>
+          <label for="ai-mode-select">AI Mode</label>
+          <select id="ai-mode-select" aria-label="AI Mode">
+            <option value="off">Off (Deterministic Only)</option>
+            <option value="local_embedded">Built-in Local AI (fastembed)</option>
+            <option value="ollama">Ollama (Local LLM / VLM)</option>
+            <option value="cloud">Cloud API (Gemini / DeepSeek / OpenAI)</option>
+          </select>
+          <div class="row" style="margin-top:8px">
+            <button id="run-reflect-quick" class="secondary compact" type="button">Run Reflection</button>
+            <span id="ai-config-message" class="muted" style="font-size:11px"></span>
+          </div>
+
+          <details id="ai-config-drawer" style="margin-top:8px">
+            <summary style="font-size:11px;color:var(--muted)">Advanced AI Settings</summary>
+            <div style="margin-top:8px">
+              <div class="row">
+                <label class="row" style="margin:0;text-transform:none;letter-spacing:0">
+                  <input id="ai-enabled" type="checkbox" style="width:auto;margin-right:6px"> Enable AI Reflection / VLM
+                </label>
+              </div>
+              <label for="ai-preset">Hardware Profile</label>
+              <select id="ai-preset">
+                <option value="disabled">disabled (zero-LLM core)</option>
+                <option value="cpu_light">cpu_light (CPU-only compact)</option>
+                <option value="vram_8gb">vram_8gb (8 GB VRAM + 32 GB RAM)</option>
+                <option value="vram_16gb_plus">vram_16gb_plus (16 GB+ VRAM)</option>
+                <option value="cloud_byok">cloud_byok (Cloud API BYOK)</option>
+              </select>
+              <label for="ai-provider">Provider</label>
+              <select id="ai-provider">
+                <option value="disabled">disabled</option>
+                <option value="local_embedded">local_embedded</option>
+                <option value="ollama">ollama (local)</option>
+                <option value="lmstudio">lmstudio (local)</option>
+                <option value="gemini">gemini</option>
+                <option value="deepseek">deepseek</option>
+                <option value="openai_compat">openai_compat</option>
+              </select>
+              <div class="grid2">
+                <div><label for="ai-model">Text Model</label><input id="ai-model" type="text" placeholder="gemma4"></div>
+                <div><label for="ai-vision-model">Vision Model</label><input id="ai-vision-model" type="text" placeholder="qwen2.5vl:7b"></div>
+                <div><label for="ai-num-ctx">Context (num_ctx)</label><input id="ai-num-ctx" type="number" value="8192" min="512" max="131072"></div>
+                <div><label for="ai-keep-alive">Keep Alive</label><input id="ai-keep-alive" type="text" value="2m" placeholder="90s"></div>
+              </div>
+              <label for="ai-base-url">Base URL (optional)</label>
+              <input id="ai-base-url" type="text" placeholder="http://127.0.0.1:11434">
+              <label for="ai-api-key">Provider API Key (write-only)</label>
+              <input id="ai-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="optional cloud key">
+              <div class="row" style="margin-top:8px">
+                <button id="save-ai-config" class="compact" type="button">Save AI Config</button>
+                <button id="refresh-ai-status" class="secondary compact" type="button">Probe</button>
+              </div>
+              <div id="ai-models-status" class="muted mono" style="font-size:11px;margin-top:8px"></div>
+              <div id="ai-pull-commands" style="margin-top:6px"></div>
+            </div>
+          </details>
+        </div>
+
+        <details class="rail-card">
+          <summary>Bundles &amp; Case Diff</summary>
+          <div style="margin-top:8px">
+            <div class="row">
+              <select id="diff-target-select" aria-label="Compare against case" style="flex:1">
+                <option value="">Diff against case…</option>
+              </select>
+              <button id="run-diff-btn" class="secondary compact" type="button">Diff</button>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button id="export-bundle-btn" class="secondary compact" type="button" title="Export portable .osintcase.zip">Export .osintcase.zip</button>
+              <label class="graph-toggle" style="font-size:11px">
+                <input id="export-redact-pii" type="checkbox"> Redact PII
+              </label>
+              <label class="graph-toggle" style="font-size:11px">
+                <input id="export-keep-stripped-media" type="checkbox"> Keep stripped media
+              </label>
+            </div>
+            <div class="row" style="margin-top:6px">
+              <button id="import-bundle-btn" class="secondary compact" type="button" title="Import .osintcase.zip bundle">Import .osintcase.zip</button>
+              <label class="graph-toggle" style="font-size:11px">
+                <input id="import-overwrite-bundle" type="checkbox"> Overwrite
+              </label>
+              <input id="bundle-file-input" type="file" accept=".zip,.osintcase.zip" hidden>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="panel visualization-panel" aria-label="Investigation Workspace">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" type="button" data-tab="overview">Overview</button>
+        <button class="tab" type="button" data-tab="visuals">Visuals &amp; Photos</button>
+        <button class="tab" type="button" data-tab="graph">Graph</button>
+        <button class="tab" type="button" data-tab="timeline">Timeline</button>
+        <button class="tab" type="button" data-tab="dossier">Dossier</button>
+        <button class="tab" type="button" data-tab="telemetry">Logs &amp; Telemetry</button>
+      </nav>
+
+      <div id="tab-overview" class="tab-panel active">
+        <div class="panel-body">
+          <div id="overview-empty" class="overview-stack">
+            <div class="first-run-card" style="width:min(760px,100%);margin:12px auto">
+              <div class="row">
+                <span class="badge AI_INFERRED">V2.2 WORKBENCH</span>
+                <span class="muted mono" style="font-size:11px">Deterministic ERKG · Zero-LLM Default · SSRF-Guarded</span>
+              </div>
+              <h3 style="margin-top:10px">Start an Investigation or Explore the Synthetic Demo</h3>
+              <p class="muted" style="margin:0 0 14px;font-size:13px">
+                Every finding cites its immutable SHA-256 evidence artifact, detects contradictions automatically, harvests &amp; correlates visual avatars with perceptual hashes, and isolates untrusted external strings.
+              </p>
+              <div class="row">
+                <button id="btn-empty-new-inv" type="button">+ New Investigation</button>
+                <button class="secondary js-load-demo" type="button">Load Interactive Demo Case</button>
+                <button id="btn-import-bundle-empty" class="secondary" type="button">Import .osintcase.zip</button>
+                <button id="btn-open-mcp-empty" class="secondary" type="button">10-Second MCP Setup</button>
+              </div>
+              <div id="quickstart-checklist" class="checklist-card">
+                <div class="row" style="margin-bottom:6px">
+                  <strong style="font-size:12px;color:var(--text)">Quick-Start Checklist</strong>
+                  <span class="spacer"></span>
+                  <button id="dismiss-quickstart" class="secondary compact" type="button">Dismiss</button>
+                </div>
+                <div class="checklist-item" data-step="1"><span class="mono">[ ]</span> 1. Load Interactive Demo Case or launch a new investigation</div>
+                <div class="checklist-item" data-step="2"><span class="mono">[ ]</span> 2. Inspect entities, accounts, or perceptual-hash avatar matches</div>
+                <div class="checklist-item" data-step="3"><span class="mono">[ ]</span> 3. Press Ctrl/Cmd+K to jump between entities, pivots, and contradictions</div>
+                <div class="checklist-item" data-step="4"><span class="mono">[ ]</span> 4. Export an evidence-cited Dossier (Markdown/HTML/PDF) or .osintcase.zip</div>
+              </div>
+            </div>
+          </div>
+          <div id="overview-content" class="overview-stack" hidden></div>
+        </div>
+      </div>
+
+      <div id="tab-visuals" class="tab-panel">
+        <div class="dl-row">
+          <form id="visual-upload-form" class="row" style="flex:1">
+            <input id="visual-upload-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/x-icon" style="width:auto;max-width:250px;padding:3px 6px;font-size:12px">
+            <input id="visual-upload-label" type="text" placeholder="Source label (e.g. suspect_badge)" style="width:auto;min-width:170px;padding:4px 8px;font-size:12px">
+            <button id="visual-upload-btn" class="compact" type="submit">Upload Image for Forensics</button>
+            <span id="visual-upload-status" class="muted" style="font-size:11.5px"></span>
+          </form>
+        </div>
+        <div class="panel-body">
+          <div id="visuals-clusters" style="margin-bottom:12px"></div>
+          <div id="visuals-grid" class="visuals-grid">
+            <p class="muted">Select or start an investigation to inspect harvested &amp; uploaded images.</p>
+          </div>
+          <details class="rail-card" style="margin-top:18px">
+            <summary>Analyze Remote Image URL (SSRF-Guarded)</summary>
+            <div style="margin-top:10px">
+              <div class="row">
+                <input id="media-url-input" type="url" placeholder="https://..." style="flex:1">
+                <label class="graph-toggle">
+                  <input id="media-use-vlm" type="checkbox"> Use VLM
+                </label>
+                <button id="analyze-media-btn" class="compact" type="button">Analyze Media</button>
+              </div>
+              <pre id="media-results" class="dossier-pre" style="min-height:110px;margin-top:8px">No remote media analyzed yet.</pre>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div id="tab-graph" class="tab-panel">
+        <div id="graph-toolbar" aria-label="Graph controls">
+          <button id="zoom-in" type="button" class="secondary" title="Zoom in">Zoom +</button>
+          <button id="zoom-out" type="button" class="secondary" title="Zoom out">Zoom −</button>
+          <button id="zoom-reset" type="button" class="secondary" title="Reset view">Reset</button>
+          <button id="toggle-graph-engine" type="button" class="secondary" title="Switch Cytoscape / SVG renderer">View: Auto</button>
+          <input id="node-search" type="search" placeholder="Search nodes…" aria-label="Search graph nodes">
+          <select id="cluster-filter" aria-label="Filter by graph cluster">
+            <option value="">All clusters</option>
+          </select>
+          <button id="clear-path-btn" type="button" class="secondary" title="Clear shortest-path highlight">Clear Path</button>
+          <label class="graph-toggle" title="Show unverified planner hypotheses">
+            <input id="show-hypotheses" type="checkbox">
+            Show Hypotheses (<span id="hyp-count">0</span>)
+          </label>
+          <label class="graph-toggle" title="Show predicate labels on every edge">
+            <input id="show-edge-labels" type="checkbox">
+            Show Edge Labels
+          </label>
+        </div>
+        <div id="type-filters" aria-label="Entity type filters"></div>
+        <div id="graph-wrap">
+          <div id="first-run-panel" class="first-run-overlay">
+            <div class="first-run-card">
+              <h3>No Graph Data Yet</h3>
+              <p class="muted" style="margin:0 0 12px;font-size:12.5px">
+                Load the synthetic Aurora Meridian demo case or launch a new investigation to explore the entity-resolved knowledge graph.
+              </p>
+              <div class="row">
+                <button class="js-load-demo" type="button">Load Interactive Demo Case</button>
+                <button id="btn-graph-new-inv" class="secondary" type="button">+ New Investigation</button>
+              </div>
+            </div>
+          </div>
+          <div id="cy-graph" class="graph-hidden" aria-label="Interactive Cytoscape knowledge graph"></div>
+          <svg id="graph" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"
+               role="img" aria-label="Entity-resolved knowledge graph"></svg>
+        </div>
+      </div>
+
+      <div id="tab-timeline" class="tab-panel">
+        <div class="dl-row">
+          <button id="refresh-timeline-btn" class="secondary compact" type="button">Refresh Timeline</button>
+          <span id="timeline-summary" class="muted mono" style="font-size:12px"></span>
+        </div>
+        <div class="panel-body">
+          <div class="telemetry-section">
+            <h3>Chronological Investigation Timeline</h3>
+            <ul id="timeline-list" class="telemetry-list">
+              <li class="muted">Start or select an investigation to inspect timeline events.</li>
+            </ul>
+          </div>
+          <div class="telemetry-section">
+            <h3>Case Diff Comparison</h3>
+            <div id="diff-results" class="muted" style="font-size:12px">Select a comparison case in the left rail and click Diff.</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-dossier" class="tab-panel">
+        <div class="dl-row">
+          <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
+          <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
+          <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
+          <button id="dossier-export-bundle" class="secondary compact" type="button">Export .osintcase.zip</button>
+          <span class="spacer"></span>
+          <div class="seg-toggle" role="group" aria-label="Dossier view mode">
+            <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
+            <button id="dossier-mode-raw" type="button">Raw</button>
+          </div>
+          <button id="dossier-print-btn" class="secondary compact" type="button">Print / Save PDF</button>
+        </div>
+        <div class="panel-body">
+          <article id="dossier-rendered" class="dossier-rendered" aria-label="Rendered intelligence dossier">
+            <p class="muted">No dossier yet. Load the Demo Case or start an investigation.</p>
+          </article>
+          <pre id="dossier-text" class="dossier-pre" hidden>No dossier yet.</pre>
+        </div>
+      </div>
+
+      <div id="tab-telemetry" class="tab-panel">
+        <div class="panel-body">
+          <div class="ai-box">
+            <div class="row">
+              <strong style="color:var(--text)">AI Case Reflection (Quarantined)</strong>
+              <span class="badge AI_INFERRED">AI_INFERRED</span>
+              <span id="ai-lab-badge" class="badge">off</span>
+              <span class="spacer"></span>
+              <button id="run-reflect-btn" class="compact" type="button">Run Reflection</button>
+            </div>
+            <div id="ai-insights-list" style="margin-top:8px"></div>
+          </div>
+          <div id="telemetry">
+            <p class="muted">Start an investigation to see ledger, hypotheses, pivots, analytics and contradictions.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel inspector-panel" aria-label="Artifact inspector">
+      <h2>Artifact Inspector</h2>
+      <div class="panel-body" id="inspector">
+        <div class="row">
+          <span id="epistemic-badge" class="badge">—</span>
+          <span id="inspector-title" class="muted" style="font-size:12px">select a node, card, or image</span>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button id="inspect-pivot-btn" class="compact" type="button" disabled>Pivot Entity</button>
+          <button id="set-path-source-btn" class="secondary compact" type="button" disabled>Set Path Source</button>
+          <button id="find-path-btn" class="secondary compact" type="button" disabled>Shortest Path</button>
+        </div>
+        <div id="path-status-line" class="muted mono" style="font-size:11px;margin-top:4px"></div>
+        <dl>
+          <dt>SHA-256</dt><dd id="artifact-sha">—</dd>
+          <dt>Source tool</dt><dd id="artifact-tool">—</dd>
+          <dt>Confidence</dt><dd id="artifact-confidence">—</dd>
+          <dt>Evidence snippet</dt><dd><pre id="artifact-snippet">Select a graph node, overview card, or visual asset to inspect its cited evidence artifact.</pre></dd>
+        </dl>
+        <div id="inspector-quarantine"></div>
+        <div id="inspector-contradictions"></div>
+        <div id="inspector-claims"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="new-investigation-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="new-inv-title">
+    <div class="modal-card wide">
+      <div class="row" style="margin-bottom:10px">
+        <h2 id="new-inv-title" style="margin:0">New Investigation</h2>
+        <span class="spacer"></span>
+        <button id="close-new-investigation" class="secondary compact" type="button">Close</button>
+      </div>
+      <div id="intake-presets" class="preset-bar" role="group" aria-label="Guided intake presets">
+        <button type="button" class="preset-pill active" data-preset="person">Person / Handle</button>
+        <button type="button" class="preset-pill" data-preset="domain">Domain / Org</button>
+        <button type="button" class="preset-pill" data-preset="media">Image / Media</button>
+        <button type="button" class="preset-pill" data-preset="custom">Custom Clue</button>
+      </div>
+      <p id="intake-preset-hint" class="muted" style="font-size:11.5px;margin:0 0 8px">
+        Preset: Person / Handle — provide a name, handle, or email to trace cross-platform identity.
+      </p>
+      <form id="intake" autocomplete="off">
+        <label for="in-raw">Primary clue or intelligence notes</label>
+        <textarea id="in-raw" placeholder="Name, username, email, phone, domain, or free-form OSINT clues…"></textarea>
+        <div class="grid2">
+          <div><label for="in-name">Full name</label><input id="in-name" type="text" placeholder="Target display name"></div>
+          <div><label for="in-usernames">Usernames</label><input id="in-usernames" type="text" placeholder="comma or space separated"></div>
+          <div><label for="in-emails">Emails</label><input id="in-emails" type="text" placeholder="comma separated"></div>
+          <div><label for="in-domains">Domains</label><input id="in-domains" type="text" placeholder="comma separated"></div>
+          <div><label for="in-phones">Phones</label><input id="in-phones" type="text" placeholder="comma separated"></div>
+          <div><label for="in-org">Organization</label><input id="in-org" type="text" placeholder="name or list"></div>
+          <div><label for="in-location">Location</label><input id="in-location" type="text" placeholder="city, country"></div>
+          <div><label for="in-urls">URLs</label><input id="in-urls" type="text" placeholder="comma separated"></div>
+          <div><label for="in-ips">IPs</label><input id="in-ips" type="text" placeholder="comma separated"></div>
+          <div><label for="in-allow-domains">Scope allow-domains</label><input id="in-allow-domains" type="text" placeholder="optional boundary"></div>
+          <div>
+            <label for="in-profile">Operational profile</label>
+            <select id="in-profile">
+              <option value="standard" selected>STANDARD (Default)</option>
+              <option value="passive">PASSIVE (Zero Target Touch)</option>
+              <option value="deep">DEEP (Max Authorized Depth)</option>
+            </select>
+          </div>
+          <div><label for="in-default-region">Default phone region</label><input id="in-default-region" type="text" placeholder="optional ISO e.g. US, GB"></div>
+        </div>
+        <div style="margin-top:8px">
+          <label for="in-seed-images">Seed photos (EXIF / OCR / pHash Intake)</label>
+          <input id="in-seed-images" type="file" multiple accept="image/png,image/jpeg,image/webp">
+        </div>
+        <div class="row" style="margin-top:10px">
+          <label class="row" style="margin:0;text-transform:none;letter-spacing:0">
+            <input id="in-active" type="checkbox" style="width:auto;margin-right:6px"> Allow active recon
+          </label>
+          <label class="row" style="margin:0;text-transform:none;letter-spacing:0">
+            <input id="in-wait" type="checkbox" style="width:auto;margin-right:6px"> Wait for completion
+          </label>
+        </div>
+        <details style="margin-top:10px">
+          <summary class="muted" style="cursor:pointer;font-size:12px">Budgets &amp; thresholds</summary>
+          <div class="grid2" style="margin-top:8px">
+            <div><label for="in-max-iterations">Max iterations</label><input id="in-max-iterations" type="number" value="16" min="1" max="500"></div>
+            <div><label for="in-max-tool-calls">Max tool calls</label><input id="in-max-tool-calls" type="number" value="20" min="1" max="1000"></div>
+            <div><label for="in-timeout">Wall clock (s)</label><input id="in-timeout" type="number" value="600" min="5"></div>
+            <div><label for="in-threshold">Min pivot score</label><input id="in-threshold" type="number" value="0.12" min="0" max="1" step="0.01"></div>
+          </div>
+        </details>
+        <div class="row" style="margin-top:16px">
+          <button id="run-investigation" type="submit">Start Investigation</button>
+          <button id="clear-form" class="secondary compact" type="button">Clear Form</button>
+        </div>
+        <p id="ui-message" role="alert"></p>
+      </form>
+    </div>
+  </div>
+
+  <div id="tools-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="tools-modal-title">
+    <div class="modal-card wide">
+      <div class="row" style="margin-bottom:8px">
+        <h2 id="tools-modal-title" style="margin:0">Tools &amp; Policy Matrix</h2>
+        <span class="spacer"></span>
+        <button id="tools-modal-keys-btn" class="secondary compact" type="button">Configure API Keys</button>
+        <button id="close-tools-modal" class="secondary compact" type="button">Close</button>
+      </div>
+      <p class="muted" style="margin:0 0 10px;font-size:12px">
+        Intrusive credential attacks (such as Hydra) are strictly policy-blocked (<code>BLOCKED</code>) and never spawn. API-backed collectors show <code>NEEDS KEY</code> until configured.
+      </p>
+      <div id="tools-health-list" style="max-height:58vh;overflow:auto"></div>
+    </div>
+  </div>
+
+  <div id="api-keys-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="api-keys-title">
+    <div class="modal-card">
+      <h2 id="api-keys-title">API Keys</h2>
+      <p class="muted" style="margin:0 0 8px;font-size:12px">
+        Stored locally in the credential vault and synced to theHarvester. Secrets are
+        never shown again after saving.
+      </p>
+      <div class="modal-grid">
+        <div class="full">
+          <label for="key-github">GitHub Token</label>
+          <input id="key-github" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="github_pat_…">
+          <div class="cred-row"><span>GitHub</span><span id="cred-status-github" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="github">Test</button><button class="secondary compact" type="button" data-cred-delete="github">Delete</button></div>
+        </div>
+        <div>
+          <label for="key-virustotal">VirusTotal API Key</label>
+          <input id="key-virustotal" type="password" autocomplete="off" spellcheck="false">
+          <div class="cred-row"><span>VirusTotal</span><span id="cred-status-virustotal" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="virustotal">Test</button><button class="secondary compact" type="button" data-cred-delete="virustotal">Delete</button></div>
+        </div>
+        <div>
+          <label for="key-shodan">Shodan API Key</label>
+          <input id="key-shodan" type="password" autocomplete="off" spellcheck="false">
+          <div class="cred-row"><span>Shodan</span><span id="cred-status-shodan" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="shodan">Test</button><button class="secondary compact" type="button" data-cred-delete="shodan">Delete</button></div>
+        </div>
+        <div>
+          <label for="key-censys-id">Censys API ID</label>
+          <input id="key-censys-id" type="password" autocomplete="off" spellcheck="false">
+        </div>
+        <div>
+          <label for="key-censys-secret">Censys API Secret</label>
+          <input id="key-censys-secret" type="password" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="full">
+          <div class="cred-row"><span>Censys (ID + Secret, or PAT)</span><span id="cred-status-censys" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="censys">Test</button><button class="secondary compact" type="button" data-cred-delete="censys">Delete</button></div>
+        </div>
+        <div class="full">
+          <label for="key-hunter">Hunter.io API Key</label>
+          <input id="key-hunter" type="password" autocomplete="off" spellcheck="false">
+          <div class="cred-row"><span>Hunter.io</span><span id="cred-status-hunter" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="hunter">Test</button><button class="secondary compact" type="button" data-cred-delete="hunter">Delete</button></div>
+        </div>
+        <div>
+          <label for="key-serpapi">SerpApi API Key (BYOK Lens)</label>
+          <input id="key-serpapi" type="password" autocomplete="off" spellcheck="false">
+          <div class="cred-row"><span>SerpApi</span><span id="cred-status-serpapi" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="serpapi">Test</button><button class="secondary compact" type="button" data-cred-delete="serpapi">Delete</button></div>
+        </div>
+        <div>
+          <label for="key-tineye">TinEye API Key (BYOK)</label>
+          <input id="key-tineye" type="password" autocomplete="off" spellcheck="false">
+          <div class="cred-row"><span>TinEye</span><span id="cred-status-tineye" class="cred-badge info">—</span><button class="secondary compact" type="button" data-cred-test="tineye">Test</button><button class="secondary compact" type="button" data-cred-delete="tineye">Delete</button></div>
+        </div>
+      </div>
+      <div class="row" style="margin-top:16px">
+        <button id="save-api-keys" type="button">Save &amp; Sync Keys</button>
+        <button id="close-api-keys" class="secondary" type="button">Close</button>
+      </div>
+      <p id="api-keys-message" role="alert" style="font-size:12px"></p>
+    </div>
+  </div>
+  <div id="reverse-image-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="rev-modal-title">
+    <div class="modal-card">
+      <h2 id="rev-modal-title">Consent-Gated Reverse Image Search</h2>
+      <p class="muted" style="margin:6px 0;font-size:12.5px">
+        Local images are NEVER uploaded automatically. Submitting sends an EXIF/GPS-stripped PNG copy to your configured BYOK provider. Results are investigative leads only.
+      </p>
+      <div class="mono muted" id="rev-modal-filename" style="margin:6px 0"></div>
+      <label for="rev-provider-select">BYOK Provider</label>
+      <select id="rev-provider-select">
+        <option value="">Auto (SerpApi / TinEye)</option>
+        <option value="serpapi">SerpApi (Google Lens)</option>
+        <option value="tineye">TinEye</option>
+      </select>
+      <label class="row" style="margin-top:10px;text-transform:none;letter-spacing:0">
+        <input id="rev-consent-checkbox" type="checkbox" style="width:auto;margin-right:6px"> I explicitly consent to upload this metadata-stripped image externally
+      </label>
+      <div class="row" style="margin-top:14px">
+        <button id="confirm-reverse-search" type="button">Search External Provider</button>
+        <button id="cancel-reverse-search" class="secondary" type="button">Cancel</button>
+      </div>
+      <p id="rev-modal-status" role="alert" style="font-size:12px"></p>
+    </div>
+  </div>
+  <div id="scope-auth-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="scope-auth-title">
+    <div class="modal-card">
+      <h2 id="scope-auth-title">Scope &amp; Authorization Acknowledgment</h2>
+      <p style="margin:8px 0;font-size:13px">
+        Enabling <strong>Allow Active Recon</strong> permits direct network probes (e.g., port scanning, HTTP fingerprinting, directory enumeration) against target hosts.
+      </p>
+      <ul style="margin:8px 0;padding-left:20px;font-size:12.5px">
+        <li>Verify that all target domains/IPs are listed in <code>Scope allow-domains</code> or explicitly authorized.</li>
+        <li>Confirm you hold written authorization to perform active reconnaissance against these targets.</li>
+        <li>Intrusive credential attacks remain strictly blocked by default.</li>
+      </ul>
+      <div class="row" style="margin-top:16px">
+        <button id="confirm-scope-auth" type="button">I Confirm Authorization</button>
+        <button id="cancel-scope-auth" class="secondary" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+  <div id="cmd-palette-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="cmd-palette-title">
+    <div class="modal-card">
+      <div class="row" style="margin-bottom:8px">
+        <h2 id="cmd-palette-title" style="margin:0">Command Palette</h2>
+        <span class="spacer"></span>
+        <span class="kbd-hint mono">↑↓ · Enter · Esc</span>
+      </div>
+      <input id="cmd-palette-input" type="search" autocomplete="off"
+             placeholder="Jump to entity, switch tab, load demo, export bundle, switch theme…">
+      <ul id="cmd-palette-results" class="cmd-list" role="listbox"></ul>
+      <div class="row" style="margin-top:12px">
+        <span class="spacer"></span>
+        <button id="close-cmd-palette" class="secondary compact" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+  <div id="mcp-setup-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="mcp-setup-title">
+    <div class="modal-card">
+      <h2 id="mcp-setup-title">10-Second MCP Setup</h2>
+      <p class="muted" style="margin:0 0 12px;font-size:12px">
+        Connect AI OSINT Hub to your AI IDE or desktop agent via stdio MCP.
+      </p>
+      <div id="mcp-client-tabs" class="preset-bar" role="group" aria-label="MCP Client">
+        <button type="button" class="preset-pill active" data-mcp-client="antigravity">Antigravity</button>
+        <button type="button" class="preset-pill" data-mcp-client="claude">Claude Desktop</button>
+        <button type="button" class="preset-pill" data-mcp-client="cursor">Cursor</button>
+        <button type="button" class="preset-pill" data-mcp-client="vscode">VS Code</button>
+      </div>
+      <div class="muted mono" style="font-size:11.5px;margin-bottom:6px">
+        Config path: <span id="mcp-config-path">—</span>
+      </div>
+      <pre id="mcp-config-pre" class="dossier-pre" style="min-height:140px"></pre>
+      <div class="row" style="margin-top:12px">
+        <button id="copy-mcp-config-btn" type="button">Copy JSON Config</button>
+        <button id="close-mcp-setup" class="secondary" type="button">Close</button>
+        <span id="mcp-copy-status" class="muted" style="font-size:12px"></span>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+/* __WORKBENCH_JS__ */
+</script>
+<script id="cytoscape-vendor-script" src="/static/vendor/cytoscape.min.js" defer></script>
+</body>
+</html>

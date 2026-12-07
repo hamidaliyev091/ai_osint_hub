@@ -1,7 +1,6 @@
 """Evidence-cited dossier tests."""
 
 import json
-from pathlib import Path
 
 import pytest
 

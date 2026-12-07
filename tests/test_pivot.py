@@ -2,10 +2,9 @@
 
 import pytest
 
-from hub.investigation.pivot import EntitySignal, PivotScorer, entity_signals
+from hub.investigation.pivot import PivotScorer, entity_signals
 from hub.models import (
     EntityType,
-    EpistemicStatus,
     Hypothesis,
     HypothesisStatus,
     HypothesisType,
@@ -39,7 +38,6 @@ def weights(**kwargs) -> PivotWeights:
 
 def build_graph(store, *, seed=True):
     """Seed email 0 hops, service 1 hop, username 2 hops, domain 3 hops."""
-    inv = support.DEFAULT_INV
     support.bootstrap(store)
     seed_entity = support.entity(store, EntityType.EMAIL, "seed@example.com")
     service = support.entity(store, EntityType.SERVICE, "github")

@@ -1,53 +1,50 @@
-# AI OSINT Hub v2.1 Architecture
+# AI OSINT Hub v2.2 Architecture
 
-AI OSINT Hub is an autonomous, offline-first OSINT collection, Entity-Resolved Knowledge Graph (ERKG), visual forensics, and reporting workbench built around a **deterministic zero-LLM core** and code-enforced defensive boundaries.
+AI OSINT Hub is an autonomous, offline-first OSINT & authorized Red Team reconnaissance engine, Entity-Resolved Knowledge Graph (ERKG), visual forensics pipeline, and reporting workbench built around a **deterministic zero-LLM core** and code-enforced defensive boundaries.
 
 ## High-Level System Architecture
 
 ```mermaid
 flowchart LR
-    Intake["Multi-Clue Intake\n(hub/intake.py)"] --> Engine["Autonomous Engine\n(hub/investigation/)"]
-    Engine -->|Check Scope & Mode| Policy["Policy & SSRF Gate\n(hub/security/policy.py)"]
-    Policy --> Locator["32-Tool Locator\n(hub/tools/locator.py)"]
+    Intake["Text, Structured & --image Seeds\n(hub/intake.py, hub/extractors.py)"] --> Engine["Autonomous Engine\n(hub/investigation/)"]
+    Engine -->|Profile & Scope Gate| Policy["Policy & SSRF Gate\n(hub/security/policy.py)"]
+    Policy --> Locator["36-Tool Locator\n(hub/tools/locator.py)"]
     Locator --> Runtime["Hardened Runtime & Builtins\n(shell=False / fetch_safe)"]
     Runtime --> Parsers["Deterministic Parsers\n(hub/tools/parsers/)"]
-    Runtime -->|SSRF-safe images| Visuals["Visual Harvester & Forensics\n(hub/tools/visual_harvester.py)"]
+    Runtime -->|SSRF-safe images| Visuals["Visual Harvester & Reverse Search\n(hub/tools/visual_harvester.py, reverse_image.py)"]
     Parsers --> Ingest["ERKG Resolution & Ingestion\n(hub/erkg/)"]
     Visuals --> Ingest
     Ingest --> Store[("SQLite WAL ERKG\n+ Artifacts + media/")]
     Store --> Service["Shared Service Layer\n(hub/service.py)"]
     Service --> CLI["CLI (`hub/cli.py`)"]
     Service --> MCP["Stdio MCP + App (`hub/mcp_server.py`)"]
-    Service --> Web["4-Theme Workbench (`hub/web.py`)"]
-    Service --> Reports["Markdown / JSON / HTML Dossier\n(hub/reporting.py)"]
+    Service --> Web["Modular FastAPI (`hub/api/`)\n+ Static Workbench (`hub/static/workbench/`)"]
+    Service --> Reports["Markdown / JSON / CSP HTML Dossier\n(hub/reporting.py)"]
     Store -.->|"Quarantined & Opt-In Only"| AI["Optional Hybrid AI\n(Off | fastembed ONNX | Ollama | Cloud)"]
 ```
 
 ## Core Subsystems
 
-### 1. Multi-Clue Intake & Deterministic ERKG (`hub/intake.py`, `hub/erkg/`)
-- **Closed Epistemic Status (`hub/models.py`):** Every claim carries exactly one of `CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, or `COLLECTION_FAILURE`.
-- **Entity Resolution & Person Unification (`hub/erkg/resolution.py`, `ingestion.py`, `store.py`):** Normalizes domains/subdomains with multi-label public suffixes, filters generic/path-fragment usernames (`members`, `about`, `login`), tags freemail and `*@users.noreply.github.com` provider infrastructure, and automatically merges duplicate `PERSON` nodes sharing verified unique handles or non-role emails.
-- **Multi-Valued vs. Functional Predicates:** `HAS_EMAIL` and `LOCATED_IN` are multi-valued (never triggering false contradictions when a subject has personal + commit emails or city + country records), while `HAS_PHONE` and `REGISTERED_BY` remain functional.
-- **Atomic SQLite WAL Store (`hub/erkg/store.py`):** One engine iteration executes inside a single SQLite transaction recording artifacts (with SHA-256 raw hashes), claims, contradictions, execution ledger entries, hypotheses, and iteration records.
+### 1. Multi-Clue & Photo Intake + Deterministic ERKG (`hub/intake.py`, `hub/extractors.py`, `hub/erkg/`)
+- **Closed Epistemic Status (`hub/models.py`):** Every claim carries exactly one of `CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, or `COLLECTION_FAILURE`. `SEED_SOURCE` (`"seed"`) is excluded from collector corroboration counts (`>= 2` independent non-seed collectors required for `CORROBORATED`/`CONFIRMED`).
+- **Global Neutrality & Boundary Safety:** Whole-word person extraction eliminates false substring matches; E.164 `normalize_phone(value, default_region=None)` avoids regional assumptions unless `--default-region` is specified.
+- **Entity Types & Predicates:** Includes `EntityType.VULNERABILITY` and `EdgeType.HAS_VULNERABILITY` alongside domain, IP, ASN, email, phone, person, social profile, repository, hash, and location nodes.
+- **Atomic SQLite WAL Store (`hub/erkg/store.py`):** One engine iteration executes inside one transaction (`_claim_pivot_execution`, `_prepare_execution_outcome`, `_commit_pivot_iteration`), with idempotent schema migrations (`title`, `Contradiction.{winning_claim_id, resolution_note, resolved_at}`) and crash-recoverable `in_flight:` claim leases.
 
-### 2. Hardened 32-Tool Runtime, Cross-Platform Locator & Policy (`hub/tools/`, `hub/security/`)
-- **Resolution Order (`hub/tools/locator.py`):** Managed launcher descriptors -> `~/.ai_osint_hub/bin` -> `.venv*` script entry-points (bypassing Windows `0xC0000142` trampolines) -> host `PATH` -> shell-free WSL2 (`wsl.exe -d <distro> --exec`) -> managed Python wrapper.
-- **No Shell Interpolation (`hub/tools/runtime.py`):** Every external command executes via `create_subprocess_exec(*argv)` (`shell=False`, `stdin=subprocess.DEVNULL`) with scrubbed env and isolated scratch/toolhome folders.
-- **Code-Enforced Policy (`hub/security/policy.py`):** `ACTIVE_RECON` requires `allow_active_recon=True`; `INTRUSIVE_BLOCKED` tools (`hydra`) never spawn without explicit override and surface honestly in Workbench/Doctor as `policy_blocked=True` (`ui_status="blocked"`).
-- **Rate-Limit & Duplicate Guards:** 24h provider cooldown cache (`hub/tools/cooldown.py`) + same-case duplicate `github_osint` handle suppression (`hub/investigation/pivot.py`, `engine.py`).
+### 2. Operational Profiles, 36-Tool Runtime & Policy (`hub/tools/`, `hub/security/`)
+- **3 Operator Profiles (`OperationalProfile`):**
+  - `PASSIVE`: Strictly zero target contact (`touches_target=False`).
+  - `STANDARD` *(default)*: Passive sources plus direct SSRF-guarded HTTP/TLS/crawl probes; active recon opt-in.
+  - `DEEP`: Enables authorized active recon and vulnerability scanning (`subfinder`, `nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) within explicit scope while keeping deny rules and `INTRUSIVE_BLOCKED` (`hydra`) intact.
+- **7-State `AvailabilityReason`:** Distinguishes `available`, `not_implemented`, `dependency_missing`, `provider_unavailable`, `config_missing`, `policy_blocked`, and `execution_failed`.
+- **SSRF & Process Isolation:** `fetch_safe` checks resolved DNS IPs on initial connect and every manual redirect hop (`allow_redirects=False`); `create_subprocess_exec` runs with `shell=False`, `stdin=DEVNULL`, minimal env allowlists, and process-tree kill on timeout; `tool_home()` defaults under `$AI_OSINT_HUB_HOME/toolhome/<tool_id>`.
 
-### 3. SSRF-Safe Visual Harvesting & Perceptual Correlation (`hub/tools/visual_harvester.py`)
-- Automatically discovers and caches safe public images (`avatar_url`, Gravatar `d=404` probes, `og:image` / `twitter:image`, site favicons) into `<case_dir>/media/`.
-- Enforces `fetch_safe` + `assert_safe_host` (blocking private/loopback/link-local IPs across redirect hops), 5 MB size cap, 8s timeout, MIME + Pillow magic-byte validation, and explicit rejection of SVG/HTML active markup.
-- Extracts SHA-256, dimensions, quarantined EXIF/XMP/IPTC/GPS metadata (`sanitize_visual_text`), 64-bit `dHash`/`pHash` for automatic cross-platform avatar matching, and optional CLIP embeddings when `[local-ai]` is active.
+### 3. Visual Forensics & Consent-Gated BYOK Reverse-Image Search (`hub/tools/visual_harvester.py`, `reverse_image.py`, `hub/erkg/analytics.py`)
+- Seed photos (`--image`, UI dropzone, REST/MCP) and uploads persist immutable `HASH` artifacts, sanitized EXIF/GPS `LOCATION`, sandboxed OCR leads, 64-bit `dHash`/`pHash`, and optional CLIP vectors.
+- `correlate_visual_assets()` correlates assets across `exact_sha256`, `perceptual_hash`, and `clip_visual_similarity` with mandatory `lead_disclaimer`.
+- External BYOK reverse-image search (`serpapi`, `tineye`, `reverse_image_search` collector) requires `allow_external_upload=True` per image, strips EXIF/XMP/GPS metadata via Pillow (`strip_image_metadata`), blocks biometric face-search providers, and emits leads only (`direct=False`, confidence <= 0.45).
 
-### 4. Parity Interfaces (`hub/service.py`, `hub/cli.py`, `hub/web.py`, `hub/mcp_server.py`, `hub/reporting.py`)
-- **Shared Service Operations:** `investigate`, `step`, `overview`, `visuals`, `upload_visual`, `graph`, `analytics`, `timeline`, `diff`, `tools`, `report`, `doctor`, `export_bundle`, `import_bundle`.
-- **Responsive 4-Theme Workbench (`hub/web.py`):** Enterprise `clean-light` default plus `warm-paper`, `midnight-slate`, and `gruvbox-dark`; `Overview` (subject card, grouped accounts/emails/phones/domains/repos, alerts), `Visuals & Photos` (gallery, EXIF/GPS, perceptual match clusters, forensic upload), readable `cose` Cytoscape graph with matte label pills & auto-selected primary subject, `Timeline`, `Dossier`, and `Logs & Telemetry`.
-- **Strict XSS & Bundle Hardening:** Zero `innerHTML` / `outerHTML` / `document.write` / `eval` / `backdrop-filter`; URL scheme allowlist (`http:`, `https:`, `mailto:`); Zip-Slip/ratio/SHA-256/extension-allowlist bundle verification (`hub/bundle.py`).
-
-### 5. Optional Hybrid AI (`hub/ai/`)
-- Zero-LLM deterministic core default (`mode="off"`, `enabled=False`).
-- Four clear user modes: `off` | `local_embedded` (`fastembed` ONNX `BAAI/bge-small-en-v1.5` + optional CLIP vision with deterministic offline fallback) | `ollama` | `cloud`.
-- All external inputs sent to models pass through `<untrusted_osint_data>` / `<untrusted_visual_data>` quarantine and outputs carry `PROVENANCE_AI_INFERRED` (`direct=False`, bounded confidence <= 0.35 / 0.45) so AI never fabricates `CONFIRMED` findings.
+### 4. Parity Interfaces & Hardened Bundles (`hub/service.py`, `hub/api/`, `hub/cli.py`, `hub/mcp_server.py`, `hub/bundle.py`)
+- **Modular FastAPI (`hub/api/{deps,cases,tools,visuals,ai,bundles}.py`) & Extracted Workbench (`hub/static/workbench/`):** Host/Origin CSRF checks, optional `AI_OSINT_HUB_API_TOKEN` Bearer auth, strict CSP/nosniff/DENY headers, streaming upload byte caps, `/healthz`, and disabled web `provision=True` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`.
+- **Lifecycle & Case Parity:** CLI, REST, MCP, and Workbench share `investigate`, `step`, `status`, `graph`, `tools`, `doctor`, `report` (MD/JSON/CSP HTML `## 9` Vulns & `## 10` Visuals), `overview`, `visuals`, `upload_visual`, `reverse_image_search`, `cancel`, `rename`, `delete`, `resolve`, `auth {status,set,delete,test}`, `analytics`, `timeline`, `diff`, `demo`, `export`, and `import`.
+- **Portable `.osintcase.zip` (`hub/bundle.py`):** Export-only `redact_pii=True` scrubs `PERSON`, GPS `LOCATION`, `EMAIL`, `PHONE`, secrets, and titles inside a temporary SQLite snapshot (omitting raw media unless `--keep-stripped-media`, which re-encodes via `strip_image_metadata`); imports re-validate every extracted image with Pillow.

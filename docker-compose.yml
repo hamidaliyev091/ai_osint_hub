@@ -4,12 +4,16 @@ services:
       context: .
       target: core
     profiles: ["core"]
+    # Host port is bound strictly to 127.0.0.1 loopback.
+    # For any non-loopback exposure, remove --unsafe-no-auth and set AI_OSINT_HUB_API_TOKEN.
+    command: ["ai-osint-hub", "serve", "--host", "0.0.0.0", "--port", "8000", "--unsafe-no-auth"]
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - osint_data:/data
     environment:
       AI_OSINT_HUB_HOME: /data
+      AI_OSINT_HUB_API_TOKEN: ${AI_OSINT_HUB_API_TOKEN:-}
       OLLAMA_HOST: "http://host.docker.internal:11434"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -20,12 +24,14 @@ services:
       context: .
       target: full
     profiles: ["full"]
+    command: ["ai-osint-hub", "serve", "--host", "0.0.0.0", "--port", "8000", "--unsafe-no-auth"]
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - osint_data:/data
     environment:
       AI_OSINT_HUB_HOME: /data
+      AI_OSINT_HUB_API_TOKEN: ${AI_OSINT_HUB_API_TOKEN:-}
       OLLAMA_HOST: "http://host.docker.internal:11434"
     extra_hosts:
       - "host.docker.internal:host-gateway"

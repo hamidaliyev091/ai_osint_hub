@@ -1,6 +1,5 @@
 """Deterministic epistemic scoring tests."""
 
-import pytest
 
 from hub.erkg.confidence import (
     CONTRADICTED_CONFIDENCE,
@@ -72,6 +71,21 @@ class TestCorroboration:
         status, confidence = assess(sources)
         assert confidence <= 0.99
         assert status in (EpistemicStatus.CORROBORATED, EpistemicStatus.CONFIRMED)
+
+    def test_seed_excluded_from_collector_corroboration(self):
+        status_seed_only, conf_seed = assess([source("seed", 0.90)])
+        assert status_seed_only == EpistemicStatus.SINGLE_SOURCE_LEAD
+        assert conf_seed <= 0.65
+
+        status_one_tool, conf_one = assess([source("seed", 0.90), source("sherlock", 0.70)])
+        assert status_one_tool == EpistemicStatus.SINGLE_SOURCE_LEAD
+        assert conf_one <= 0.65
+
+        status_two_tools, conf_two = assess([
+            source("seed", 0.90), source("sherlock", 0.70), source("maigret", 0.75)
+        ])
+        assert status_two_tools in (EpistemicStatus.CORROBORATED, EpistemicStatus.CONFIRMED)
+        assert conf_two >= 0.85
 
 
 class TestHypothesisAndFailure:

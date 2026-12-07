@@ -11,8 +11,6 @@ import hashlib
 import io
 import json
 import shutil
-import struct
-import zlib
 from pathlib import Path
 from typing import Any
 

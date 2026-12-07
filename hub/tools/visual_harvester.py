@@ -33,20 +33,22 @@ from hub.models import (
     EntityType,
     EpistemicStatus,
     EvidenceArtifact,
+    OperationalProfile,
     ScopeConfig,
     param_hash,
     short_id,
     utc_now,
 )
-from hub.security.policy import assert_safe_host
+from hub.security.policy import assert_safe_host, url_in_scope
 from hub.security.quarantine import sanitize_visual_text
 from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
 from hub.tools.builtin import _http
-from hub.tools.builtin.media_forensics import _extract_exif_and_hashes
+from hub.tools.builtin.media_forensics import _extract_exif_and_hashes, _run_local_ocr_sync
 
 MAX_VISUAL_BYTES = 5 * 1024 * 1024
 VISUAL_FETCH_TIMEOUT_SEC = 8
 MAX_CANDIDATES_PER_RUN = 5
+SEED_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP"})
 
 ALLOWED_IMAGE_MIME_TYPES = frozenset({
     "image/png",
@@ -156,6 +158,37 @@ def validate_image_bytes(
         return False, f"invalid or unsupported image data: {type(exc).__name__}", "", ""
 
     return True, "", fmt, PIL_FORMAT_TO_EXT[fmt]
+
+
+def strip_image_metadata(raw_bytes: bytes, *, fmt: Optional[str] = None) -> bytes:
+    """Re-encode pixel data through Pillow to remove EXIF/XMP/IPTC/GPS/comments."""
+    ok, reason, detected_fmt, _ = validate_image_bytes(raw_bytes)
+    if not ok:
+        raise ValueError(reason)
+    target_fmt = (fmt or detected_fmt or "PNG").upper()
+    if target_fmt not in {"PNG", "JPEG", "WEBP"}:
+        target_fmt = "PNG"
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        mode = "RGB" if target_fmt == "JPEG" else ("RGBA" if "A" in img.getbands() else "RGB")
+        converted = img.convert(mode)
+        clean = Image.new(converted.mode, converted.size)
+        pixels = (
+            list(converted.get_flattened_data())
+            if hasattr(converted, "get_flattened_data")
+            else list(converted.getdata())
+        )
+        clean.putdata(pixels)
+        out = io.BytesIO()
+        if target_fmt == "JPEG":
+            clean.save(out, format="JPEG", quality=92)
+        elif target_fmt == "WEBP":
+            clean.save(out, format="WEBP", quality=92)
+        else:
+            clean.save(out, format="PNG")
+        return out.getvalue()
 
 
 def inspect_image_bytes(
@@ -319,7 +352,7 @@ def extract_visual_candidates(
         for ent in parse_output.entities:
             if ent.type == EntityType.EMAIL:
                 addr = ent.value.strip().lower()
-                if addr and "@" in addr and not is_noreply_email(addr) and not "[bot]" in addr:
+                if addr and "@" in addr and not is_noreply_email(addr) and "[bot]" not in addr:
                     md5 = hashlib.md5(addr.encode("utf-8")).hexdigest()
                     push(
                         f"https://www.gravatar.com/avatar/{md5}?s=256&d=404",
@@ -346,9 +379,9 @@ async def fetch_and_save_visual(
     """SSRF-guarded download, validation, forensic inspection, and save to ``media_dir``."""
     if not _is_candidate_image_url(url):
         return None
-    host = _http.extract_host(url)
-    if scope is not None and scope.deny_domains:
-        if any(host == d.lower() or host.endswith("." + d.lower()) for d in scope.deny_domains):
+    if scope is not None:
+        in_scope, _ = url_in_scope(url, scope, enforce_allowlist=False)
+        if not in_scope:
             return None
 
     eff_timeout = min(max(1, int(timeout_sec)), VISUAL_FETCH_TIMEOUT_SEC)
@@ -368,6 +401,7 @@ async def fetch_and_save_visual(
             client,
             url,
             validate=assert_safe_host,
+            scope=scope,
             max_bytes=MAX_VISUAL_BYTES,
         )
     if not fetched.ok or not (200 <= fetched.status_code < 300):
@@ -413,7 +447,28 @@ async def harvest_from_tool_output(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """Harvest candidate images from a live tool run and record them in ERKG."""
+    if scope is not None and scope.profile == OperationalProfile.PASSIVE:
+        # Strict PASSIVE profile: block target-touching media harvesting; allow
+        # third-party avatars (github/gravatar) unless host matches allow_domains.
+        from hub.tools.capabilities import get_tool
+
+        cap = get_tool(tool_id)
+        if cap is not None and cap.touches_target:
+            return []
+
     candidates = extract_visual_candidates(tool_id, stdout, parse_output)[:max_images]
+    if scope is not None and scope.profile == OperationalProfile.PASSIVE and candidates:
+        candidates = [
+            c for c in candidates
+            if c.get("source_label") not in {"site_favicon"}
+            and not str(c.get("source_label") or "").endswith("_og_image")
+            and not any(
+                _http.extract_host(c["url"]) == d.lower().lstrip("*.")
+                or _http.extract_host(c["url"]).endswith("." + d.lower().lstrip("*."))
+                for d in scope.allow_domains
+                if d
+            )
+        ]
     if not candidates:
         return []
 
@@ -579,15 +634,337 @@ async def harvest_from_tool_output(
     return saved
 
 
+def ingest_seed_image(
+    store: ERKGStore,
+    target_id: str,
+    media_dir: Path,
+    image_bytes: bytes,
+    filename: str = "seed_image.png",
+    *,
+    source_label: str = "seed_image",
+    source_tool: str = "seed_image",
+    link_to_entity_id: Optional[str] = None,
+    run_ocr: bool = True,
+    vlm_payload: Optional[dict[str, Any]] = None,
+    timestamp: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate, persist, inspect, OCR-extract, and ingest a local photo seed/upload."""
+    from hub.extractors import extract_domains, extract_emails, extract_phones, extract_urls
+
+    ok, reason, fmt, ext = validate_image_bytes(image_bytes)
+    if not ok:
+        raise ValueError(reason)
+    if fmt not in SEED_IMAGE_FORMATS:
+        raise ValueError(
+            f"seed image format {fmt} is not allowed (expected JPG/JPEG/PNG/WebP)"
+        )
+
+    info = inspect_image_bytes(
+        image_bytes,
+        source_url="",
+        source_label=source_label or "seed_image",
+        compute_clip=True,
+    )
+    media_dir.mkdir(parents=True, exist_ok=True)
+    slug = Path(Path(filename or "seed").name).stem or source_label or "seed"
+    safe_name = safe_media_filename(info["sha256"], ext, slug=slug)
+    dest = (media_dir / safe_name).resolve()
+    if not dest.is_relative_to(media_dir.resolve()):
+        raise ValueError("invalid media destination path")
+    tmp = dest.with_name(f".{safe_name}.tmp.{os.getpid()}")
+    tmp.write_bytes(image_bytes)
+    os.replace(tmp, dest)
+
+    ocr_text = ""
+    if run_ocr:
+        _ocr_avail, raw_ocr, _ocr_err = _run_local_ocr_sync(image_bytes, 15)
+        if raw_ocr:
+            ocr_text = sanitize_visual_text(raw_ocr, max_len=2000)
+
+    stamp = timestamp or utc_now()
+    sha256 = info["sha256"]
+    hash_attrs: dict[str, Any] = {"sha256": sha256}
+    if info["phash"]:
+        hash_attrs["phash"] = info["phash"]
+    if info["dhash"]:
+        hash_attrs["dhash"] = info["dhash"]
+
+    meta: dict[str, Any] = {
+        "provenance": "MEDIA_FORENSICS",
+        "media_asset": True,
+        "kind": "MEDIA_ASSET",
+        "media_file": f"media/{safe_name}",
+        "filename": safe_name,
+        "source_tool": source_tool,
+        "source_label": info["source_label"],
+        "content_type": info["content_type"],
+        "width": info["width"],
+        "height": info["height"],
+        "sha256": sha256,
+        "phash": info["phash"],
+        "dhash": info["dhash"],
+        "exif": info["exif"],
+        "xmp": info["xmp"],
+        "iptc": info["iptc"],
+        "png_text": info["png_text"],
+        "gps": info["gps"],
+        "has_gps": info["has_gps"],
+        "ocr_text": ocr_text,
+        "injection_detected": info["injection_detected"],
+        "visual_injection_flags": info["visual_injection_flags"],
+        "clip_embedding_available": info["clip_embedding_available"],
+    }
+    if info.get("clip_embedding"):
+        meta["clip_embedding"] = info["clip_embedding"]
+
+    evidence = (
+        f"Image evidence {safe_name} ({info['width']}x{info['height']}, "
+        f"sha256={sha256[:12]})"
+    )
+    entities: list[EntityCandidate] = [
+        EntityCandidate(
+            type=EntityType.HASH,
+            value=sha256,
+            confidence=0.95,
+            metadata=meta,
+            attributes=hash_attrs,
+            evidence=evidence,
+            direct=True,
+        )
+    ]
+    relations: list[RelationCandidate] = []
+    if link_to_entity_id:
+        anchor = store.get_entity(link_to_entity_id)
+        if anchor is not None:
+            relations.append(
+                RelationCandidate(
+                    subject_type=anchor.type,
+                    subject_value=anchor.canonical_value,
+                    predicate=EdgeType.ASSOCIATED_WITH,
+                    object_type=EntityType.HASH,
+                    object_value=sha256,
+                    confidence=0.80,
+                    evidence=evidence,
+                    direct=True,
+                )
+            )
+
+    if info["gps"] and info["gps"].get("coords"):
+        coords = str(info["gps"]["coords"])
+        entities.append(
+            EntityCandidate(
+                type=EntityType.LOCATION,
+                value=coords,
+                confidence=0.85,
+                metadata={"provenance": "MEDIA_FORENSICS", "source": "exif_gps"},
+                evidence=f"EXIF GPS coordinates in {safe_name}: {coords}",
+                direct=True,
+            )
+        )
+        relations.append(
+            RelationCandidate(
+                subject_type=EntityType.HASH,
+                subject_value=sha256,
+                predicate=EdgeType.LOCATED_IN,
+                object_type=EntityType.LOCATION,
+                object_value=coords,
+                confidence=0.85,
+                evidence=f"EXIF GPS coordinates in {safe_name}: {coords}",
+                direct=True,
+            )
+        )
+
+    # Extract sanitized EXIF author/copyright hints if present.
+    exif = info.get("exif") or {}
+    author = sanitize_visual_text(str(exif.get("Artist") or exif.get("Creator") or ""), max_len=120)
+    if author and len(author) >= 3:
+        entities.append(
+            EntityCandidate(
+                type=EntityType.PERSON,
+                value=author,
+                confidence=0.55,
+                metadata={"provenance": "MEDIA_FORENSICS", "source": "exif_artist"},
+                evidence=f"EXIF Artist/Creator in {safe_name}: {author}",
+                direct=False,
+            )
+        )
+        relations.append(
+            RelationCandidate(
+                subject_type=EntityType.HASH,
+                subject_value=sha256,
+                predicate=EdgeType.ASSOCIATED_WITH,
+                object_type=EntityType.PERSON,
+                object_value=author,
+                confidence=0.55,
+                evidence=f"EXIF Artist/Creator in {safe_name}: {author}",
+                direct=False,
+            )
+        )
+
+    # Extract deterministic OSINT leads from OCR + PNG/EXIF text chunks.
+    text_sources = [ocr_text] + [str(v) for v in (info.get("png_text") or {}).values()]
+    combined_text = "\n".join(t for t in text_sources if t)
+    extracted_clues: dict[str, list[str]] = {"emails": [], "urls": [], "domains": [], "phones": []}
+    if combined_text:
+        for email in extract_emails(combined_text)[:10]:
+            extracted_clues["emails"].append(email)
+            entities.append(
+                EntityCandidate(
+                    type=EntityType.EMAIL,
+                    value=email,
+                    confidence=0.60,
+                    metadata={"provenance": "VISUAL_OCR"},
+                    evidence=f"OCR text in {safe_name}: {email}",
+                    direct=False,
+                )
+            )
+            relations.append(
+                RelationCandidate(
+                    subject_type=EntityType.HASH,
+                    subject_value=sha256,
+                    predicate=EdgeType.MENTIONED_IN,
+                    object_type=EntityType.EMAIL,
+                    object_value=email,
+                    confidence=0.60,
+                    evidence=f"OCR text in {safe_name}: {email}",
+                    direct=False,
+                )
+            )
+        for url in extract_urls(combined_text)[:10]:
+            extracted_clues["urls"].append(url)
+            entities.append(
+                EntityCandidate(
+                    type=EntityType.URL,
+                    value=url,
+                    confidence=0.60,
+                    metadata={"provenance": "VISUAL_OCR"},
+                    evidence=f"OCR text in {safe_name}: {url}",
+                    direct=False,
+                )
+            )
+            relations.append(
+                RelationCandidate(
+                    subject_type=EntityType.HASH,
+                    subject_value=sha256,
+                    predicate=EdgeType.MENTIONED_IN,
+                    object_type=EntityType.URL,
+                    object_value=url,
+                    confidence=0.60,
+                    evidence=f"OCR text in {safe_name}: {url}",
+                    direct=False,
+                )
+            )
+        for dom in extract_domains(combined_text)[:10]:
+            extracted_clues["domains"].append(dom)
+            entities.append(
+                EntityCandidate(
+                    type=EntityType.DOMAIN,
+                    value=dom,
+                    confidence=0.55,
+                    metadata={"provenance": "VISUAL_OCR"},
+                    evidence=f"OCR domain in {safe_name}: {dom}",
+                    direct=False,
+                )
+            )
+        for phone in extract_phones(combined_text)[:5]:
+            extracted_clues["phones"].append(phone)
+            entities.append(
+                EntityCandidate(
+                    type=EntityType.PHONE,
+                    value=phone,
+                    confidence=0.55,
+                    metadata={"provenance": "VISUAL_OCR"},
+                    evidence=f"OCR phone in {safe_name}: {phone}",
+                    direct=False,
+                )
+            )
+
+    if isinstance(vlm_payload, dict):
+        vlm_conf = min(0.45, max(0.10, float(vlm_payload.get("confidence") or 0.35)))
+        for key, etype in (
+            ("usernames", EntityType.USERNAME),
+            ("emails", EntityType.EMAIL),
+            ("domains", EntityType.DOMAIN),
+            ("organizations", EntityType.ORGANIZATION),
+            ("locations", EntityType.LOCATION),
+        ):
+            for val in (vlm_payload.get(key) or [])[:5]:
+                clean_val = sanitize_visual_text(str(val), max_len=150)
+                if clean_val:
+                    entities.append(
+                        EntityCandidate(
+                            type=etype,
+                            value=clean_val,
+                            confidence=vlm_conf,
+                            metadata={"provenance": "AI_INFERRED", "source": "VLM_EXTRACTED"},
+                            evidence=f"VLM cue in {safe_name}: {clean_val}",
+                            direct=False,
+                        )
+                    )
+
+    raw_summary = json.dumps(
+        {k: v for k, v in meta.items() if k != "clip_embedding"},
+        sort_keys=True,
+    )
+    artifact = EvidenceArtifact(
+        artifact_id=short_id("art", target_id, source_tool, safe_name, stamp),
+        investigation_id=target_id,
+        source_tool=source_tool,
+        invocation_params_hash=param_hash(source_tool, {"filename": safe_name, "sha256": sha256}),
+        timestamp_utc=stamp,
+        raw_evidence_snippet=evidence,
+        raw_output_sha256=hashlib.sha256(raw_summary.encode("utf-8")).hexdigest(),
+        parser_version="2.2.0",
+        epistemic_status=EpistemicStatus.SINGLE_SOURCE_LEAD,
+        confidence=0.95,
+        stdout_bytes=len(raw_summary.encode("utf-8")),
+    )
+    with store.transaction():
+        store.add_artifact(artifact)
+        ingest = EvidenceIngestor(store).ingest(
+            target_id,
+            ParseOutput(
+                entities=entities,
+                relations=relations,
+                parser_version="visual_harvester-2.2.0",
+            ),
+            artifact_id=artifact.artifact_id,
+            tool_id=source_tool,
+            accepted_types=[EntityType.HASH, EntityType.LOCATION, EntityType.URL],
+            timestamp=stamp,
+        )
+    return {
+        "filename": safe_name,
+        "media_file": f"media/{safe_name}",
+        "artifact_id": artifact.artifact_id,
+        "sha256": sha256,
+        "phash": info["phash"],
+        "dhash": info["dhash"],
+        "width": info["width"],
+        "height": info["height"],
+        "content_type": info["content_type"],
+        "exif": info["exif"],
+        "gps": info["gps"],
+        "has_gps": info["has_gps"],
+        "ocr_text": ocr_text,
+        "extracted_clues": extracted_clues,
+        "clip_embedding_available": info["clip_embedding_available"],
+        "new_entity_ids": ingest.new_entity_ids,
+    }
+
+
 __all__ = [
     "MAX_VISUAL_BYTES",
     "VISUAL_FETCH_TIMEOUT_SEC",
     "ALLOWED_IMAGE_MIME_TYPES",
     "ALLOWED_IMAGE_EXTENSIONS",
+    "SEED_IMAGE_FORMATS",
     "validate_image_bytes",
+    "strip_image_metadata",
     "safe_media_filename",
     "inspect_image_bytes",
     "extract_visual_candidates",
     "fetch_and_save_visual",
     "harvest_from_tool_output",
+    "ingest_seed_image",
 ]

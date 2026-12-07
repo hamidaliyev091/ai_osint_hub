@@ -19,14 +19,9 @@ available interpreters. It is idempotent: healthy tools are never reinstalled.
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
 import subprocess
-import sys
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from hub.tools import capabilities, locator
@@ -52,12 +47,16 @@ SMOKE_ARGS: dict[str, list[str]] = {
     "nmap": ["--version"],
     "amass": ["--version"],
     "gobuster": ["version"],
+    "subfinder": ["-version"],
+    "nuclei_scan": ["-version"],
+    "ffuf_fuzz": ["-V"],
     "dns_lookup": [],
     "http_headers": [],
     "tls_cert": [],
+    "reverse_image_search": [],
 }
 
-_BUILTIN_TOOLS = {"dns_lookup", "http_headers", "tls_cert"}
+_BUILTIN_TOOLS = {"dns_lookup", "http_headers", "tls_cert", "reverse_image_search"}
 
 
 @dataclass
@@ -77,6 +76,10 @@ class ToolCheck:
     install_hint: str = ""
     policy_blocked: bool = False
     ui_status: str = "ready"
+    availability_reason: str = "ready"
+    availability_detail: str = ""
+    impact_level: str = "passive"
+    touches_target: bool = False
 
     @property
     def auth_ready(self) -> bool:
@@ -99,6 +102,10 @@ class ToolCheck:
             "install_hint": self.install_hint,
             "policy_blocked": self.policy_blocked,
             "ui_status": self.ui_status,
+            "availability_reason": self.availability_reason,
+            "availability_detail": self.availability_detail,
+            "impact_level": self.impact_level,
+            "touches_target": self.touches_target,
             "ok": bool(self.available and self.smoke_ok),
         }
 
@@ -156,21 +163,31 @@ def _ui_status(available: bool, auth_status: str, policy_blocked: bool) -> str:
         return "missing"
     if auth_status in {"MISSING_KEY", "PARTIAL"}:
         return "needs_key"
+    if auth_status == "OPTIONAL_UNCONFIGURED":
+        return "config_missing"
     return "ready"
 
 
 def check_tool(tool_id: str, *, force: bool = True, smoke: bool = True) -> ToolCheck:
-    from hub.models import ExecutionMode
+    from hub.models import AvailabilityReason, ExecutionMode
 
     capability = capabilities.get_tool(tool_id)
     if capability is None:
-        return ToolCheck(tool_id=tool_id, available=False, detail="unknown tool",
-                         install_hint=install_hint(tool_id), ui_status="missing")
+        return ToolCheck(
+            tool_id=tool_id, available=False, detail="unknown tool",
+            install_hint=install_hint(tool_id), ui_status="missing",
+            availability_reason=AvailabilityReason.NOT_IMPLEMENTED.value,
+            availability_detail="capability is not registered or implemented",
+        )
     policy_blocked = capability.execution_mode == ExecutionMode.INTRUSIVE_BLOCKED
     auth_status, auth_detail = capabilities.capability_auth(capability)
     if tool_id.lower() in _BUILTIN_TOOLS or capability.invocation.kind == "builtin":
         status = capabilities.health_check(tool_id, force=force)
         avail = bool(status and status.available)
+        reason, reason_detail = capabilities.capability_availability_reason(
+            capability, available=avail, smoke_ok=avail, auth_status=auth_status,
+            detail=status.detail if status else "",
+        )
         return ToolCheck(
             tool_id=tool_id,
             available=avail,
@@ -185,6 +202,10 @@ def check_tool(tool_id: str, *, force: bool = True, smoke: bool = True) -> ToolC
             install_hint="" if avail else install_hint(tool_id),
             policy_blocked=policy_blocked,
             ui_status=_ui_status(avail, auth_status, policy_blocked),
+            availability_reason=reason.value,
+            availability_detail=reason_detail,
+            impact_level=capability.impact_level.value,
+            touches_target=capability.touches_target,
         )
     binary = capability.invocation.binary or tool_id
     resolved = locator.resolve_tool(tool_id, binary, force=force)
@@ -194,6 +215,10 @@ def check_tool(tool_id: str, *, force: bool = True, smoke: bool = True) -> ToolC
         smoke_ok = resolved.available
         exit_code = None
         output = "smoke skipped (--no-smoke)" if resolved.available else ""
+    reason, reason_detail = capabilities.capability_availability_reason(
+        capability, available=resolved.available, smoke_ok=smoke_ok,
+        auth_status=auth_status, detail=output or resolved.detail,
+    )
     return ToolCheck(
         tool_id=tool_id,
         available=resolved.available,
@@ -208,6 +233,10 @@ def check_tool(tool_id: str, *, force: bool = True, smoke: bool = True) -> ToolC
         install_hint="" if resolved.available else install_hint(tool_id),
         policy_blocked=policy_blocked,
         ui_status=_ui_status(resolved.available, auth_status, policy_blocked),
+        availability_reason=reason.value,
+        availability_detail=reason_detail,
+        impact_level=capability.impact_level.value,
+        touches_target=capability.touches_target,
     )
 
 
@@ -260,7 +289,10 @@ def render_doctor_table(rows: list[dict[str, Any]]) -> str:
         "|---|------|-----------|-------|------|----------|----------|",
     ]
     for index, row in enumerate(rows, start=1):
-        available = "✅ AVAILABLE" if row["available"] else "❌ MISSING"
+        if row.get("policy_blocked") and row.get("available"):
+            available = "⛔ BLOCKED"
+        else:
+            available = "✅ AVAILABLE" if row["available"] else "❌ MISSING"
         smoke = "✅ ok" if row["smoke_ok"] else "❌ fail"
         auth = row.get("auth_status", "NOT_REQUIRED")
         auth_icon = {"CONFIGURED": "🔑 ", "KEYLESS_LIMITED": "🔓 ",

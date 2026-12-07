@@ -23,7 +23,7 @@ import ipaddress
 import re
 from typing import Optional
 
-from hub.cooking import extract_domains, extract_emails, extract_urls
+from hub.extractors import extract_domains, extract_emails, extract_urls
 from hub.models import EdgeType, EntityType
 from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
 

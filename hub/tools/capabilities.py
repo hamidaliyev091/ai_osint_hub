@@ -11,15 +11,15 @@ Python before any subprocess is spawned.
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 from hub.models import (
+    AvailabilityReason,
     EntityType,
     ExecutionMode,
     HealthStatus,
+    ImpactLevel,
     InvocationSpec,
     ParameterSpec,
     ToolCapability,
@@ -27,11 +27,16 @@ from hub.models import (
 )
 from pathlib import Path
 
+from hub.erkg.store import default_home
 from hub.tools import cooldown, locator
 from hub.tools.base import load_parser
 
 __all__ = [
     "ToolCapability",
+    "tool_home",
+    "capability_auth",
+    "capability_auth_ready",
+    "capability_availability_reason",
     "register",
     "unregister",
     "get_tool",
@@ -183,13 +188,11 @@ def _expected_entity_types(param: ParameterSpec) -> set[EntityType]:
 
 
 def tool_home(tool_id: str) -> Path:
-    """Writable per-tool home directory (state/config for sandboxed children)."""
-    from pathlib import Path
-
+    """Writable per-tool home directory under ``$AI_OSINT_HUB_HOME/toolhome``."""
     override = os.environ.get("AI_OSINT_HUB_TOOL_HOME")
     if override:
         return Path(override).expanduser().resolve() / tool_id
-    return (locator.repo_root() / ".toolhome" / tool_id).resolve()
+    return (default_home() / "toolhome" / tool_id).resolve()
 
 
 def _trusted_placeholders(capability: ToolCapability) -> dict[str, str]:
@@ -224,7 +227,8 @@ def invocation_env(capability: ToolCapability) -> dict[str, str]:
 def build_params_for_entity(capability: ToolCapability,
                             entity_type: EntityType | str,
                             entity_value: str,
-                            extras: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+                            extras: Optional[dict[str, Any]] = None,
+                            *, default_region: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Build a valid parameter dict for a target entity, or None if unsatisfiable.
 
     Required parameters must be fillable from the entity (or ``extras``).
@@ -235,7 +239,7 @@ def build_params_for_entity(capability: ToolCapability,
         try:
             from hub.erkg.resolution import normalize_phone
 
-            entity_value = normalize_phone(entity_value)
+            entity_value = normalize_phone(entity_value, default_region=default_region)
         except Exception:  # noqa: BLE001 - normalization must never block a pivot
             pass
     extras = extras or {}
@@ -366,16 +370,20 @@ def _provider_auth(provider: str) -> tuple[str, str]:
 def _optional_session_auth(cap: ToolCapability) -> tuple[str, str]:
     """ghunt/h8mail are skipped cleanly until their local session/config exists."""
     tool_id = cap.tool_id
-    home = tool_home(tool_id)
+    homes = [tool_home(tool_id)]
+    if not os.environ.get("AI_OSINT_HUB_TOOL_HOME") and not os.environ.get("AI_OSINT_HUB_HOME"):
+        homes.append((locator.repo_root() / ".toolhome" / tool_id).resolve())
     candidates: list[Path] = []
     if tool_id == "ghunt":
-        candidates = [home / ".ghunt" / "creds.m",
-                      home / "ghunt" / ".ghunt" / "creds.m"]
+        for home in homes:
+            candidates.extend([home / ".ghunt" / "creds.m",
+                               home / "ghunt" / ".ghunt" / "creds.m"])
         configured_detail = "Google session loaded"
         missing_detail = ("no ghunt session (run 'ghunt login'); skipped until configured")
     elif tool_id == "h8mail":
-        candidates = [home / "config.ini", home / ".h8mail" / "config.ini",
-                      home / "h8mail" / "config.ini"]
+        for home in homes:
+            candidates.extend([home / "config.ini", home / ".h8mail" / "config.ini",
+                               home / "h8mail" / "config.ini"])
         configured_detail = "breach config loaded"
         missing_detail = ("no h8mail config.ini; skipped until configured")
     else:
@@ -388,12 +396,30 @@ def _optional_session_auth(cap: ToolCapability) -> tuple[str, str]:
     return "OPTIONAL_UNCONFIGURED", missing_detail
 
 
+def _optional_reverse_image_auth() -> tuple[str, str]:
+    """reverse_image_search requires either SerpApi or TinEye BYOK key."""
+    try:
+        from hub.credentials import provider_status
+    except Exception:  # noqa: BLE001
+        return "OPTIONAL_UNCONFIGURED", "configure serpapi or tineye key for reverse-image search"
+    for pid in ("serpapi", "tineye"):
+        info = provider_status(pid)
+        if info.get("auth_status") == "CONFIGURED":
+            return "CONFIGURED", f"{info['label']} configured"
+    return (
+        "OPTIONAL_UNCONFIGURED",
+        "optional BYOK provider not configured (serpapi or tineye)",
+    )
+
+
 def capability_auth(cap: ToolCapability) -> tuple[str, str]:
     """Return (auth_status, auth_detail) for a capability without network calls."""
     if cap.auth_provider:
         return _provider_auth(cap.auth_provider)
     if cap.tool_id in {"ghunt", "h8mail"}:
         return _optional_session_auth(cap)
+    if cap.tool_id == "reverse_image_search":
+        return _optional_reverse_image_auth()
     return "NOT_REQUIRED", ""
 
 
@@ -401,6 +427,28 @@ def capability_auth_ready(cap: ToolCapability) -> bool:
     """Whether credentials/config allow this tool to run in the pivot planner."""
     status, _ = capability_auth(cap)
     return status not in {"MISSING_KEY", "PARTIAL", "OPTIONAL_UNCONFIGURED"}
+
+
+def capability_availability_reason(
+    cap: ToolCapability,
+    *,
+    available: bool,
+    smoke_ok: bool = True,
+    auth_status: str = "NOT_REQUIRED",
+    detail: str = "",
+) -> tuple[AvailabilityReason, str]:
+    """Transparent 7-state capability availability classification."""
+    if not available:
+        if cap.invocation.kind == "builtin":
+            return AvailabilityReason.PROVIDER_UNAVAILABLE, detail or "builtin collector or parser failed to load"
+        return AvailabilityReason.DEPENDENCY_MISSING, detail or f"binary '{cap.invocation.binary or cap.tool_id}' not found"
+    if not smoke_ok:
+        return AvailabilityReason.EXECUTION_FAILED, detail or "smoke check failed during execution"
+    if cap.execution_mode == ExecutionMode.INTRUSIVE_BLOCKED:
+        return AvailabilityReason.BLOCKED_BY_POLICY, "blocked by explicit policy (INTRUSIVE_BLOCKED)"
+    if auth_status in {"MISSING_KEY", "PARTIAL", "OPTIONAL_UNCONFIGURED"}:
+        return AvailabilityReason.CONFIGURATION_MISSING, detail or f"credentials/session missing ({auth_status})"
+    return AvailabilityReason.READY, detail or "ready"
 
 
 def clear_health_cache() -> None:
@@ -541,7 +589,13 @@ def export_cli_table(*, force_health: bool = False) -> str:
         else:
             source = (status.resolver if status and status.resolver
                       else (cap.invocation.binary or "?"))
-        avail = "✅ AVAILABLE" if status and status.available else "❌ MISSING"
+        avail_ok = bool(status and status.available)
+        if cap.execution_mode == ExecutionMode.INTRUSIVE_BLOCKED and avail_ok:
+            avail = "⛔ BLOCKED"
+        elif avail_ok:
+            avail = "✅ AVAILABLE"
+        else:
+            avail = "❌ MISSING"
         auth = status.auth_status if status else "NOT_REQUIRED"
         rows.append(
             f"| {cap.tool_id} | {cap.execution_mode.value} | "
@@ -559,18 +613,29 @@ def export_cli_table_rows(*, force_health: bool = False) -> list[dict[str, Any]]
         avail = bool(status and status.available)
         auth_status = status.auth_status if status else "NOT_REQUIRED"
         policy_blocked = cap.execution_mode == ExecutionMode.INTRUSIVE_BLOCKED
+        reason, reason_detail = capability_availability_reason(
+            cap,
+            available=avail,
+            smoke_ok=True,
+            auth_status=auth_status,
+            detail=status.detail if status else "",
+        )
         if policy_blocked:
             ui_status = "blocked"
         elif not avail:
             ui_status = "missing"
         elif auth_status in {"MISSING_KEY", "PARTIAL"}:
             ui_status = "needs_key"
+        elif auth_status == "OPTIONAL_UNCONFIGURED":
+            ui_status = "config_missing"
         else:
             ui_status = "ready"
         rows.append({
             "tool_id": cap.tool_id,
             "display_name": cap.display_name,
             "mode": cap.execution_mode.value,
+            "impact_level": cap.impact_level.value,
+            "touches_target": cap.touches_target,
             "accepted": [e.value for e in cap.accepted_entity_types],
             "produced": [e.value for e in cap.produced_entity_types],
             "reliability": cap.reliability,
@@ -587,6 +652,8 @@ def export_cli_table_rows(*, force_health: bool = False) -> list[dict[str, Any]]
             "authorization_required": cap.authorization_required,
             "policy_blocked": policy_blocked,
             "ui_status": ui_status,
+            "availability_reason": reason.value,
+            "availability_detail": reason_detail,
         })
     return rows
 
@@ -597,10 +664,12 @@ def export_cli_table_rows(*, force_health: bool = False) -> list[dict[str, Any]]
 
 def _param(name: str, *, type_: str = "string", required: bool = True,
            description: str = "", format_: str = "", cli_flag: Optional[str] = None,
-           positional: bool = False, items_type: str = "string") -> ParameterSpec:
+           positional: bool = False, items_type: str = "string",
+           enum: Optional[list[str]] = None) -> ParameterSpec:
     return ParameterSpec(
         name=name, type=type_, required=required, description=description,
-        format=format_, cli_flag=cli_flag, positional=positional, items_type=items_type,
+        format=format_, cli_flag=cli_flag, positional=positional,
+        items_type=items_type, enum=list(enum or []),
     )
 
 
@@ -690,19 +759,16 @@ def _install_default_registry() -> None:
         invocation=InvocationSpec(
             kind="binary", binary="theHarvester",
             cli_map={"domain": "-d"},
-            # crtsh is a keyless, reliable certificate-transparency source; `-q`
-            # suppresses missing-API-key noise. Config is redirected to a
-            # workspace-writable tool home so the sandboxed managed venv can
-            # create its SQLite stash/config files.
-            extra_flags=["-b", "crtsh", "-q"],
+            # Multi-source passive engines supported out-of-the-box by theHarvester 4.11.1.
+            extra_flags=["-b", "crtsh,hackertarget,rapiddns,subdomaincenter,urlscan", "-q"],
             api_key_envs=["GOOGLE_API_KEY", "GOOGLE_CX"],
             env={"USERPROFILE": "{tool_home}", "HOME": "{tool_home}"},
         ),
         parser_ref=_legacy("theharvester"),
         invocation_verified=True,
         notes=("argv verified on theHarvester 4.11.1 (Python 3.14 managed venv): "
-               "theHarvester -d <domain> -b crtsh -q. Config/state redirected via "
-               "USERPROFILE={tool_home}. Optional API keys unlock more sources."),
+               "theHarvester -d <domain> -b crtsh,hackertarget,rapiddns,subdomaincenter,urlscan -q. "
+               "Config/state redirected via USERPROFILE={tool_home}."),
     ))
     register(_cap(
         tool_id="sherlock", display_name="Sherlock Username Search",
@@ -774,6 +840,8 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.IP, EntityType.DOMAIN, EntityType.SUBDOMAIN],
         produced_entity_types=[EntityType.IP, EntityType.PORT, EntityType.SERVICE],
         execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=True,
+        impact_level=ImpactLevel.ACTIVE_SCAN,
         parameters={"target": _param("target", format_="hostname", description="Host or IP")},
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.95, prior_yield=0.70,
         invocation=InvocationSpec(kind="binary", binary="nmap", cli_map={"target": None},
@@ -786,7 +854,9 @@ def _install_default_registry() -> None:
         description="Passive DNS enumeration for subdomains of a domain.",
         accepted_entity_types=[EntityType.DOMAIN],
         produced_entity_types=[EntityType.SUBDOMAIN, EntityType.IP],
-        execution_mode=ExecutionMode.ACTIVE_RECON,
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
         parameters={"domain": _param("domain", format_="domain", cli_flag="-d")},
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.85, prior_yield=0.55,
         invocation=InvocationSpec(kind="binary", binary="amass", cli_map={"domain": "-d"},
@@ -795,8 +865,7 @@ def _install_default_registry() -> None:
         parser_ref=_legacy("amass"),
         invocation_verified=True,
         notes=("argv verified on amass v4.2.0: amass enum -passive -d <domain> -timeout 2. "
-               "Default stdout is the OAM graph text format, parsed deterministically. "
-               "Passive enumeration took ~128s for example.com; timeout is a collection gap."),
+               "Runs in passive mode without sending direct packets to the target."),
     ))
     register(_cap(
         tool_id="gobuster", display_name="Gobuster Directory Buster",
@@ -804,16 +873,20 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.URL, EntityType.DOMAIN],
         produced_entity_types=[EntityType.URL],
         execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=True,
+        impact_level=ImpactLevel.ACTIVE_SCAN,
         parameters={
             "url": _param("url", format_="url", cli_flag="-u"),
             "wordlist": _param("wordlist", required=False, cli_flag="-w",
-                               description="Path to wordlist (required for execution)"),
+                               description="Path to wordlist (defaults to built-in common_web.txt)"),
         },
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.70, prior_yield=0.35,
         invocation=InvocationSpec(kind="binary", binary="gobuster", cli_map={"url": "-u", "wordlist": "-w"},
-                                  prefix_args=["dir"]),
+                                  prefix_args=["dir"],
+                                  extra_flags=["-q", "--no-error"]),
         parser_ref=_legacy("gobuster"),
-        invocation_verified=False, notes="Requires an explicit wordlist parameter.",
+        invocation_verified=True,
+        notes="Uses explicit wordlist or bundled static/wordlists/common_web.txt fallback.",
     ))
     register(_cap(
         tool_id="whatweb", display_name="WhatWeb Technology Fingerprinter",
@@ -821,6 +894,8 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.DOMAIN, EntityType.URL],
         produced_entity_types=[EntityType.SERVICE, EntityType.URL],
         execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=True,
+        impact_level=ImpactLevel.ACTIVE_SCAN,
         parameters={"target": _param("target", format_="hostname")},
         timeout_sec=120, rate_limit_rps=0.2, reliability=0.80, prior_yield=0.50,
         invocation=InvocationSpec(kind="binary", binary="whatweb", cli_map={"target": None},
@@ -833,16 +908,23 @@ def _install_default_registry() -> None:
     # ── Credential tooling (gated) ──────────────────────────────────
     register(_cap(
         tool_id="hashcat", display_name="Hashcat Offline Cracker",
-        description="Offline password-hash cracking (wordlist/rule/mask attacks).",
+        description="Offline password-hash potfile/audit lookup (authorization gated).",
         accepted_entity_types=[EntityType.HASH],
         produced_entity_types=[EntityType.CREDENTIAL],
         execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=False,
+        impact_level=ImpactLevel.CREDENTIAL_AUDIT,
         parameters={"hash": _param("hash", format_="hash", description="Hash file or hash string")},
         timeout_sec=600, rate_limit_rps=0.1, reliability=0.90, prior_yield=0.40,
-        invocation=InvocationSpec(kind="binary", binary="hashcat", cli_map={"hash": None}),
+        invocation=InvocationSpec(
+            kind="binary", binary="hashcat", cli_map={"hash": None},
+            extra_flags=["--show", "--potfile-path", "{tool_home}/hashcat.potfile"],
+            env={"USERPROFILE": "{tool_home}", "HOME": "{tool_home}"},
+            tolerate_nonzero_with_stdout=True,
+        ),
         parser_ref=_legacy("hashcat"),
-        authorization_required=True, invocation_verified=False,
-        notes="Requires explicit authorization (allow_authorized_tools); offline only.",
+        authorization_required=True, invocation_verified=True,
+        notes="Requires explicit authorization (allow_authorized_tools); offline only; materializes raw hash literals into scratch file.",
     ))
     register(_cap(
         tool_id="hydra", display_name="Hydra Online Brute-Force",
@@ -850,32 +932,47 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.SERVICE],
         produced_entity_types=[EntityType.CREDENTIAL],
         execution_mode=ExecutionMode.INTRUSIVE_BLOCKED,
+        touches_target=True,
+        impact_level=ImpactLevel.HIGH_IMPACT,
         parameters={
-            "service": _param("service", format_="service"),
-            "username": _param("username", required=False, cli_flag="-l"),
-            "password": _param("password", required=False, cli_flag="-p"),
+            "username": _param("username", required=False, cli_flag="-l",
+                               description="Single username to test"),
+            "password": _param("password", required=False, cli_flag="-p",
+                               description="Single password to test"),
+            "host": _param("host", format_="hostname", required=True,
+                           description="In-scope target hostname or IP address"),
+            "service": _param("service", format_="service",
+                              description="Target service protocol (e.g. ssh, ftp, http-get)"),
         },
         timeout_sec=300, rate_limit_rps=0.05, reliability=0.50, prior_yield=0.20,
-        invocation=InvocationSpec(kind="binary", binary="hydra", cli_map={"service": None,
-                                                                          "username": "-l",
-                                                                          "password": "-p"}),
+        invocation=InvocationSpec(
+            kind="binary",
+            binary="hydra",
+            cli_map={"username": "-l", "password": "-p", "host": None, "service": None},
+        ),
         parser_ref=_legacy("hydra"),
         authorization_required=True, invocation_verified=False,
-        notes="BLOCKED by policy: INTRUSIVE_BLOCKED never spawns a subprocess.",
+        notes=("BLOCKED by default (INTRUSIVE_BLOCKED): runnable only when both "
+               "allow_intrusive=True and allow_authorized_tools=True with an in-scope host."),
     ))
     # ── Python-native passive collectors (always available) ─────────
     register(_cap(
         tool_id="dns_lookup", display_name="Builtin DNS Resolver",
-        description="Resolve A/AAAA records for a domain using the host resolver (no third party).",
-        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN],
-        produced_entity_types=[EntityType.IP],
+        description=(
+            "Resolve A/AAAA, MX, TXT (SPF/DMARC/verification), NS, SOA, CAA, "
+            "CNAME, and PTR records using host resolver + DoH JSON."
+        ),
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP],
+        produced_entity_types=[
+            EntityType.IP, EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.SERVICE
+        ],
         execution_mode=ExecutionMode.PASSIVE,
         parameters={"target": _param("target", format_="hostname")},
         timeout_sec=15, rate_limit_rps=2.0, reliability=0.90, prior_yield=0.50,
         invocation=InvocationSpec(kind="builtin",
                                   builtin_ref="hub.tools.builtin.dns_lookup:collect"),
         parser_ref="hub.tools.parsers.dns_lookup:parse",
-        notes="Python-native; works with no external binaries.",
+        notes="Python-native A/AAAA + DoH (MX/TXT/DMARC/NS/SOA/CAA/CNAME/PTR).",
     ))
     register(_cap(
         tool_id="http_headers", display_name="Builtin HTTP Header Collector",
@@ -883,6 +980,8 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.DOMAIN, EntityType.URL],
         produced_entity_types=[EntityType.URL, EntityType.SERVICE],
         execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
         parameters={"target": _param("target", format_="hostname")},
         timeout_sec=20, rate_limit_rps=1.0, reliability=0.80, prior_yield=0.45,
         invocation=InvocationSpec(kind="builtin",
@@ -896,6 +995,8 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN],
         produced_entity_types=[EntityType.SUBDOMAIN, EntityType.ORGANIZATION],
         execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
         parameters={"target": _param("target", format_="hostname")},
         timeout_sec=15, rate_limit_rps=1.0, reliability=0.90, prior_yield=0.50,
         invocation=InvocationSpec(kind="builtin",
@@ -917,6 +1018,8 @@ def _install_default_registry() -> None:
         produced_entity_types=[EntityType.URL, EntityType.EMAIL, EntityType.SUBDOMAIN,
                                EntityType.SOCIAL_PROFILE, EntityType.SERVICE],
         execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
         parameters={"target": _param("target", format_="hostname")},
         timeout_sec=45, rate_limit_rps=1.0, reliability=0.65, prior_yield=0.60,
         invocation=InvocationSpec(kind="builtin",
@@ -1139,6 +1242,8 @@ def _install_default_registry() -> None:
         accepted_entity_types=[EntityType.DOMAIN, EntityType.URL],
         produced_entity_types=[EntityType.HASH, EntityType.SERVICE, EntityType.URL],
         execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
         parameters={"target": _param("target", format_="hostname",
                                      description="Target domain or URL")},
         timeout_sec=25, rate_limit_rps=1.0, reliability=0.85, prior_yield=0.55,
@@ -1156,9 +1261,13 @@ def _install_default_registry() -> None:
                                EntityType.ORGANIZATION, EntityType.USERNAME,
                                EntityType.EMAIL, EntityType.DOMAIN],
         execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
         parameters={
             "url": _param("url", format_="url", required=False,
                           description="Public image/media URL to inspect"),
+            "file_path": _param("file_path", required=False,
+                                description="Local image/media file path for offline forensic inspection"),
             "use_vlm": _param("use_vlm", type_="boolean", required=False,
                               description="Enable optional quarantined VLM extraction"),
         },
@@ -1167,6 +1276,98 @@ def _install_default_registry() -> None:
                                   builtin_ref="hub.tools.builtin.media_forensics:collect"),
         parser_ref="hub.tools.parsers.media_forensics:parse",
         notes="SSRF-guarded media forensics; VLM outputs carry AI_INFERRED provenance.",
+    ))
+
+    # ══════════════════════════════════════════════════════════════
+    # v2.2.0 Red Team & Visual Expansion — 4 real capabilities (36 total)
+    # ══════════════════════════════════════════════════════════════
+    register(_cap(
+        tool_id="subfinder", display_name="Subfinder Passive Subdomain Enumerator",
+        description="Discover passive subdomains via ProjectDiscovery Subfinder public sources.",
+        accepted_entity_types=[EntityType.DOMAIN],
+        produced_entity_types=[EntityType.SUBDOMAIN, EntityType.DOMAIN],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        parameters={"domain": _param("domain", format_="domain", cli_flag="-d")},
+        timeout_sec=75, rate_limit_rps=0.5, reliability=0.90, prior_yield=0.80,
+        invocation=InvocationSpec(
+            kind="binary", binary="subfinder", cli_map={"domain": "-d"},
+            extra_flags=["-silent", "-json", "-timeout", "15", "-max-time", "1"],
+            env={
+                "USERPROFILE": "{tool_home}", "HOME": "{tool_home}",
+                "APPDATA": "{tool_home}", "LOCALAPPDATA": "{tool_home}",
+            },
+        ),
+        parser_ref="hub.tools.parsers.subfinder:parse",
+        invocation_verified=True,
+        notes="argv verified: subfinder -d <domain> -silent -json -timeout 15 -max-time 1; passive third-party sources only.",
+    ))
+    register(_cap(
+        tool_id="nuclei_scan", display_name="Nuclei Vulnerability Scanner",
+        description="Template-based vulnerability and misconfiguration scanner for authorized in-scope targets.",
+        accepted_entity_types=[EntityType.URL, EntityType.DOMAIN, EntityType.SUBDOMAIN],
+        produced_entity_types=[EntityType.VULNERABILITY, EntityType.URL, EntityType.SERVICE],
+        execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=True,
+        impact_level=ImpactLevel.ACTIVE_SCAN,
+        parameters={"target": _param("target", format_="hostname", cli_flag="-u")},
+        timeout_sec=300, rate_limit_rps=0.1, reliability=0.90, prior_yield=0.75,
+        invocation=InvocationSpec(
+            kind="binary", binary="nuclei", cli_map={"target": "-u"},
+            extra_flags=["-silent", "-jsonl", "-severity", "low,medium,high,critical"],
+            env={
+                "USERPROFILE": "{tool_home}", "HOME": "{tool_home}",
+                "APPDATA": "{tool_home}", "LOCALAPPDATA": "{tool_home}",
+            },
+        ),
+        parser_ref="hub.tools.parsers.nuclei_scan:parse",
+        invocation_verified=True,
+        notes="Active in-scope scanner enabled in DEEP profile or allow_active_recon=True.",
+    ))
+    register(_cap(
+        tool_id="ffuf_fuzz", display_name="ffuf Web Content Fuzzer",
+        description="Fast authorized HTTP directory & endpoint discovery using ffuf.",
+        accepted_entity_types=[EntityType.URL, EntityType.DOMAIN],
+        produced_entity_types=[EntityType.URL, EntityType.SERVICE],
+        execution_mode=ExecutionMode.ACTIVE_RECON,
+        touches_target=True,
+        impact_level=ImpactLevel.ACTIVE_SCAN,
+        parameters={
+            "url": _param("url", format_="url", cli_flag="-u"),
+            "wordlist": _param("wordlist", required=False, cli_flag="-w",
+                               description="Path to wordlist (defaults to built-in common_web.txt)"),
+        },
+        timeout_sec=300, rate_limit_rps=0.1, reliability=0.80, prior_yield=0.60,
+        invocation=InvocationSpec(
+            kind="binary", binary="ffuf", cli_map={"url": "-u", "wordlist": "-w"},
+            extra_flags=["-s", "-json", "-mc", "200,204,301,302,307,401,403"],
+        ),
+        parser_ref="hub.tools.parsers.ffuf_fuzz:parse",
+        invocation_verified=True,
+        notes="Uses explicit wordlist or bundled static/wordlists/common_web.txt; auto-appends /FUZZ.",
+    ))
+    register(_cap(
+        tool_id="reverse_image_search", display_name="Opt-In Reverse Image Search (BYOK)",
+        description="Consent-gated BYOK reverse-image search (SerpApi Google Lens / TinEye) after EXIF strip.",
+        accepted_entity_types=[EntityType.URL, EntityType.HASH],
+        produced_entity_types=[EntityType.URL, EntityType.DOMAIN, EntityType.SOCIAL_PROFILE],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        parameters={
+            "url": _param("url", format_="url", required=False),
+            "hash": _param("hash", format_="hash", required=False),
+            "provider": _param("provider", required=False, enum=["serpapi", "tineye"]),
+            "allow_external_upload": _param("allow_external_upload", type_="boolean", required=False),
+        },
+        timeout_sec=45, rate_limit_rps=0.5, reliability=0.55, prior_yield=0.45,
+        invocation=InvocationSpec(
+            kind="builtin",
+            builtin_ref="hub.tools.builtin.reverse_image_search:collect",
+        ),
+        parser_ref="hub.tools.parsers.reverse_image_search:parse",
+        notes="Strictly opt-in (allow_external_upload=True + BYOK serpapi/tineye key); emits visual leads only.",
     ))
 
 

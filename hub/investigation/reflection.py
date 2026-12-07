@@ -98,18 +98,13 @@ def build_reflection_packet(*, investigation: InvestigationState, graph: GraphVi
             "value": entity.canonical_value,
             "status": _entity_status(graph, entity.entity_id).value,
         })
-    delta_claims = []
-    if ingest is not None:
-        delta_claims = [
-            {"entity_id": entity_id, "notes": "new or strengthened evidence"}
-            for entity_id in new_ids[:40]
-        ]
     normalized_delta = quarantine.sanitize_struct({
         "executed": executed or {},
         "new_entities": delta_entities,
         "new_claims": (ingest.new_claims if ingest else 0),
         "contradictions": (ingest.contradictions if ingest else 0),
         "warnings": (ingest.warnings if ingest else [])[:5],
+        "queued_pivots": len(list(next_pivots or [])),
     }, max_str=300)
 
     neighborhood = graph.local_neighborhood(target_entity_id) if target_entity_id else {
@@ -125,16 +120,6 @@ def build_reflection_packet(*, investigation: InvestigationState, graph: GraphVi
         }
         for hypothesis in (open_hypotheses or [])
         if hypothesis.status == HypothesisStatus.OPEN
-    ][:10]
-    pivot_payload = [
-        {
-            "pivot_id": pivot.pivot_id,
-            "entity_id": pivot.entity_id,
-            "tool_id": pivot.tool_id,
-            "score": pivot.score,
-            "rationale": pivot.rationale,
-        }
-        for pivot in (next_pivots or [])
     ][:10]
 
     external_snippets = []

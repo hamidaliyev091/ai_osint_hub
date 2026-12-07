@@ -196,7 +196,6 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 services.extend(service for service in host["services"]
                                 if isinstance(service, dict))
 
-    host_subject = host_ip or (target_value if target_type is EntityType.DOMAIN else "")
     for item in services[:MAX_ITEMS]:
         if not isinstance(item, dict):
             continue
@@ -271,7 +270,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                              target_value, 0.78, evidence)
 
     if organization:
-        evidence = (f"Censys Platform organization/AS description"
+        evidence = ("Censys Platform organization/AS description"
                     + (f" ({asn})" if asn else "")
                     + f": {organization}")
         add_entity(EntityType.ORGANIZATION, organization, 0.78, evidence,

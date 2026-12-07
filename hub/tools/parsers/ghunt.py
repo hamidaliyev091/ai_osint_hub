@@ -11,10 +11,9 @@ profile URLs become ``social_profile`` entities and discoverable handles become
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Iterable, Optional
 
-from hub.cooking import extract_emails, extract_urls, extract_usernames_from_urls
+from hub.extractors import extract_emails, extract_urls, extract_usernames_from_urls
 from hub.models import EdgeType, EntityType
 from hub.tools.base import (
     EntityCandidate,

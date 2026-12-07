@@ -17,19 +17,16 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from hub.cooking import (
-    extract_emails,
-    extract_phones,
-    extract_urls,
-    parse_raw_input,
-)
+from hub.cooking import parse_raw_input
 from hub.erkg.resolution import (
     PROVIDER_INFRASTRUCTURE_DOMAINS,
     is_noreply_email,
     is_provider_infrastructure_domain,
+    normalize_phone,
 )
+from hub.extractors import extract_urls
 from hub.models import EntityType
-from hub.tools.base import EntityCandidate, infer_value_type
+from hub.tools.base import EntityCandidate
 
 USER_PROVIDED_SEED = "USER_PROVIDED_SEED"
 #: Domain derived from a user-provided email seed (seed-wave coverage, not scope).
@@ -41,9 +38,14 @@ _ROLE_MAILBOX_LOCALPARTS = frozenset({
     "press", "help", "staff", "team", "user", "users", "target", "subject",
     "test", "demo", "sample", "example",
 })
-_AZ_MOBILE_PREFIXES = frozenset({"050", "051", "055", "070", "077", "099", "010"})
-_AZ_LOCATION_MARKERS = frozenset({
-    "az", "baku", "bakı", "azerbaijan", "azərbaycan", "azerbaidjan",
+_NON_LOCATION_TERMS = frozenset({
+    "python", "rust", "java", "javascript", "typescript", "golang", "github",
+    "gitlab", "bitbucket", "json", "yaml", "xml", "html", "sql", "sqlite",
+    "docker", "kubernetes", "windows", "linux", "macos", "ubuntu", "debian",
+    "bash", "powershell", "chrome", "firefox", "google", "microsoft", "apple",
+    "amazon", "aws", "azure", "gcp", "cloudflare", "tor", "vpn", "memory",
+    "english", "arabic", "turkish", "russian", "azerbaijani", "spanish",
+    "french", "german", "japanese", "chinese",
 })
 _FREEMAIL_DOMAINS = set(PROVIDER_INFRASTRUCTURE_DOMAINS) | {
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
@@ -187,9 +189,13 @@ _ORG_CUE_RE = re.compile(
     r"\b(?i:works? (?:at|for)|employed (?:at|by)|organization|organisation|"
     r"company|employer|member of)\s*[:\s]?\s*"
     r"([^\W\d_][\w&'’.\-]*(?:\s+[^\W\d_][\w&'’.\-]*){0,3})", re.UNICODE)
-_LOCATION_CUE_RE = re.compile(
-    r"\b(?i:lives? in|located in|based in|residing in|resides in|from|in)\s+"
+_STRONG_LOCATION_CUE_RE = re.compile(
+    r"\b(?i:lives? in|located in|based in|residing in|resides in)\s+"
     r"([^\W\d_][\w'’.\-]*(?:\s+[^\W\d_][\w'’.\-]*){0,2})", re.UNICODE)
+_WEAK_LOCATION_CUE_RE = re.compile(
+    r"\b(?:from|in)\s+"
+    r"([A-Z\u00C0-\u024F][\w'’.\-]*(?:\s+[A-Z\u00C0-\u024F][\w'’.\-]*){0,2})",
+    re.UNICODE)
 _TITLE_PERSON_RE = re.compile(
     r"^\s*([^\W\d_][\w'’.\-]*(?:\s+[^\W\d_][\w'’.\-]*){1,2})\s*$",
     re.UNICODE)
@@ -307,7 +313,7 @@ class StructuredSeeds:
             subdomains=_as_list(data.get("subdomains") or data.get("subdomain"),
                                 split_whitespace=True),
             phones=_as_list(data.get("phones") or data.get("phone"),
-                            split_whitespace=True),
+                            split_whitespace=False),
             organizations=_as_list(organizations),
             locations=_as_list(locations, split_separators=False),
             urls=_as_list(data.get("urls") or data.get("url"),
@@ -489,29 +495,9 @@ def _email_derived_username(email: str) -> str:
     return ""
 
 
-def _has_az_context(locations: Iterable[str], text: str = "") -> bool:
-    haystack = " ".join([str(item) for item in locations] + [str(text or "")]).lower()
-    return any(marker in haystack for marker in _AZ_LOCATION_MARKERS)
-
-
-def _normalise_phone_number(value: str, *, az_context: bool = False) -> str:
-    """Normalize local/international phone input toward E.164."""
-    text = str(value or "").strip()
-    has_plus = text.startswith("+")
-    digits = re.sub(r"\D", "", text)
-    if not digits:
-        return text.lower()
-    if has_plus:
-        return f"+{digits}"
-    if text.startswith("00") and len(digits) > 2:
-        return f"+{digits[2:]}"
-    if len(digits) == 10 and digits.startswith("0"):
-        if az_context or digits[:3] in _AZ_MOBILE_PREFIXES:
-            return f"+994{digits[1:]}"
-    if len(digits) == 9 and az_context and digits[:2] in {
-            prefix[1:] for prefix in _AZ_MOBILE_PREFIXES}:
-        return f"+994{digits}"
-    return digits
+def _normalise_phone_number(value: str, *, default_region: Optional[str] = None) -> str:
+    """Normalize local/international phone input toward E.164 (global-neutral default)."""
+    return normalize_phone(value, default_region=default_region)
 
 
 def _is_person_like(value: str) -> bool:
@@ -545,7 +531,8 @@ class MultiClueIntake:
 
     # ── extraction ─────────────────────────────────────────────────
     def extract(self, raw_input: str,
-                structured: Optional["StructuredSeeds | dict[str, Any]"] = None
+                structured: Optional["StructuredSeeds | dict[str, Any]"] = None,
+                *, default_region: Optional[str] = None,
                 ) -> list[SeedClue]:
         text = raw_input or ""
         fields = (structured if isinstance(structured, StructuredSeeds)
@@ -608,11 +595,11 @@ class MultiClueIntake:
                 add(EntityType.SUBDOMAIN, cleaned, source="structured",
                     field_name="subdomains", confidence=0.90, metadata=sub_meta)
         for phone in fields.phones:
-            cleaned = _clean_phone(phone,
-                                   az_context=_has_az_context(fields.locations, text))
+            cleaned = _clean_phone(phone, default_region=default_region)
             if cleaned:
                 add(EntityType.PHONE, cleaned, source="structured",
-                    field_name="phones", confidence=0.90)
+                    field_name="phones", confidence=0.90,
+                    metadata={"raw_phone": str(phone).strip()})
         for url in fields.urls:
             cleaned = url.strip()
             if cleaned:
@@ -633,7 +620,6 @@ class MultiClueIntake:
 
         # ── free-text extraction ──
         structured_person = bool(fields.name)
-        az_context = _has_az_context(fields.locations, text)
         parsed = parse_raw_input(text)
         person_first_names = {person["name"].lower() for person in parsed.get("persons", [])}
         email_domains = {email.split("@", 1)[1].lower()
@@ -648,10 +634,11 @@ class MultiClueIntake:
             add(EntityType.EMAIL, email_val, source="free_text",
                 field_name="emails", confidence=0.85, metadata=email_meta)
         for phone in parsed.get("phones", [])[: self.limits[EntityType.PHONE]]:
-            cleaned_phone = _clean_phone(phone, az_context=az_context)
+            cleaned_phone = _clean_phone(phone, default_region=default_region)
             if cleaned_phone:
                 add(EntityType.PHONE, cleaned_phone, source="free_text",
-                    field_name="phones", confidence=0.80)
+                    field_name="phones", confidence=0.80,
+                    metadata={"raw_phone": str(phone).strip()})
         for url in extract_urls(text)[: self.limits[EntityType.URL]]:
             add(EntityType.URL, url.rstrip("/"), source="free_text", field_name="urls",
                 confidence=0.80)
@@ -741,11 +728,17 @@ class MultiClueIntake:
                 if candidate and _is_org_like(candidate):
                     add(EntityType.ORGANIZATION, candidate, source="free_text",
                         field_name="organizations", confidence=0.75)
-        for match in _LOCATION_CUE_RE.finditer(text):
+        location_matches = [
+            *_STRONG_LOCATION_CUE_RE.finditer(text),
+            *_WEAK_LOCATION_CUE_RE.finditer(text),
+        ]
+        for match in location_matches:
             raw_candidate = _title_sequence(match.group(1))
             for candidate in _expand_location_values(raw_candidate):
                 candidate = _clean_person(candidate)
                 if not candidate or not _is_org_like(candidate):
+                    continue
+                if candidate.lower() in _NON_LOCATION_TERMS:
                     continue
                 if any(candidate.lower() == clue.value.lower()
                        for clue in clues
@@ -806,19 +799,22 @@ class MultiClueIntake:
         return bounded
 
     def seed_candidates(self, raw_input: str,
-                        structured: Optional["StructuredSeeds | dict[str, Any]"] = None
+                        structured: Optional["StructuredSeeds | dict[str, Any]"] = None,
+                        *, default_region: Optional[str] = None,
                         ) -> list[EntityCandidate]:
         """EntityCandidates ready for ERKG seed ingestion (with provenance)."""
-        return [clue.to_candidate() for clue in self.extract(raw_input, structured)]
+        return [clue.to_candidate()
+                for clue in self.extract(raw_input, structured, default_region=default_region)]
 
     def primary_person_name(self, raw_input: str,
-                            structured: Optional["StructuredSeeds | dict[str, Any]"] = None
+                            structured: Optional["StructuredSeeds | dict[str, Any]"] = None,
+                            *, default_region: Optional[str] = None,
                             ) -> Optional[str]:
         fields = (structured if isinstance(structured, StructuredSeeds)
                   else StructuredSeeds.from_mapping(structured))
         if fields.name:
             return _clean_person(fields.name)
-        clues = self.extract(raw_input, fields)
+        clues = self.extract(raw_input, fields, default_region=default_region)
         for clue in clues:
             if clue.entity_type == EntityType.PERSON:
                 return clue.value
@@ -828,7 +824,8 @@ class MultiClueIntake:
     def hypothesis_drafts(self, raw_input: str,
                           structured: Optional["StructuredSeeds | dict[str, Any]"] = None,
                           *, max_usernames: int = MAX_HYPOTHESIS_USERNAMES,
-                          max_emails: int = MAX_HYPOTHESIS_EMAILS
+                          max_emails: int = MAX_HYPOTHESIS_EMAILS,
+                          default_region: Optional[str] = None,
                           ) -> list["HypothesisDraft"]:
         """High-precision, deterministic handle/email hypotheses.
 
@@ -842,7 +839,7 @@ class MultiClueIntake:
         """
         fields = (structured if isinstance(structured, StructuredSeeds)
                   else StructuredSeeds.from_mapping(structured))
-        clues = self.extract(raw_input, fields)
+        clues = self.extract(raw_input, fields, default_region=default_region)
         persons = [clue.value for clue in clues if clue.entity_type == EntityType.PERSON]
         if not persons:
             # The bounded permutation engine only fires for a named PERSON subject.
@@ -923,7 +920,7 @@ class MultiClueIntake:
         # Supplied handles may contribute sanitized dot/underscore variants only.
         for handle in sorted(known_usernames):
             base = re.sub(r"[^a-z0-9._\-]", "", handle.lower())
-            if len(base) < 3 or base in known_usernames:
+            if len(base) < 3:
                 continue
             usernames.append(base.replace(".", "_"))
             usernames.append(base.replace("_", "."))
@@ -1041,11 +1038,11 @@ def _clean_domain(value: str) -> str:
     return text if _HOST_CANDIDATE_RE.match(text) else ""
 
 
-def _clean_phone(value: str, *, az_context: bool = False) -> str:
+def _clean_phone(value: str, *, default_region: Optional[str] = None) -> str:
     digits = re.sub(r"\D", "", str(value or ""))
     if len(digits) < 7:
         return ""
-    return _normalise_phone_number(value, az_context=az_context)
+    return _normalise_phone_number(value, default_region=default_region)
 
 
 __all__ = [

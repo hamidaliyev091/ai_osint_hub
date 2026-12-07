@@ -476,6 +476,21 @@ def update_ai_config(data: dict[str, Any]) -> dict[str, Any]:
         persisted.pop("mode", None)
 
     new_config = AIConfig.model_validate(persisted)
+    from hub.ai.providers import validate_provider_url
+
+    for field_name, allow_loopback in (
+        ("ollama_host", True),
+        ("lmstudio_base_url", True),
+        ("gemini_base_url", False),
+        ("deepseek_base_url", False),
+        ("openai_base_url", False),
+    ):
+        if field_name in updates or any(k in updates for k in ("base_url",)):
+            ok_url, reason = validate_provider_url(
+                getattr(new_config, field_name), allow_loopback=allow_loopback, check_dns=False
+            )
+            if not ok_url:
+                raise ValueError(reason)
     save_ai_config(new_config)
     effective = load_ai_config()
     return build_status_report(effective).model_dump(mode="json")

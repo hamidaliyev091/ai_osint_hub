@@ -42,7 +42,8 @@ def objectives_achieved(objectives: list[Objective]) -> bool:
 def evaluate_stop(*, investigation: InvestigationState,
                   elapsed_seconds: float,
                   pivot_generated: Optional[int] = None,
-                  pivot_above_threshold: Optional[int] = None) -> StopDecision:
+                  pivot_above_threshold: Optional[int] = None,
+                  objectives_stop_allowed: bool = True) -> StopDecision:
     """Evaluate all deterministic halt conditions. Pure function."""
     budgets = investigation.config.budgets
     detail: dict[str, Any] = {
@@ -61,7 +62,7 @@ def evaluate_stop(*, investigation: InvestigationState,
     if elapsed_seconds >= budgets.wall_clock_timeout_sec:
         return StopDecision(True, "wall_clock_timeout", detail)
 
-    if objectives_achieved(investigation.objectives):
+    if objectives_stop_allowed and objectives_achieved(investigation.objectives):
         detail["objectives"] = [
             {"objective": o.description, "status": o.status.value, "achieved": o.achieved}
             for o in investigation.objectives

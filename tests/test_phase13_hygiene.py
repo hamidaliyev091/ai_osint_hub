@@ -323,7 +323,7 @@ class TestHypothesisHygiene:
                           object_literal=value, tools=("seed",))
             internal.extend(claim for claim in store.list_claims(support.DEFAULT_INV)
                             if claim.predicate == f"HAS_ATTRIBUTE:{key}")
-        meaningful = support.claim(
+        support.claim(
             store, entity.entity_id, "REGISTERED_ON",
             object_id=support.entity(store, EntityType.SERVICE, "github").entity_id,
             tools=("sherlock",))

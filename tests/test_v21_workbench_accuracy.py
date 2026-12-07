@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 import sys
@@ -18,8 +17,7 @@ from PIL import Image, PngImagePlugin
 
 from hub.ai.config import load_ai_config, update_ai_config
 from hub.ai.embeddings import embed_fastembed_texts, fastembed_availability
-from hub.ai.models import AI_PRESETS_CATALOG, AIConfig, AIProviderKind
-from hub.ai.reflection_runner import run_case_reflection
+from hub.ai.models import AI_PRESETS_CATALOG, AIProviderKind
 from hub.bundle import export_case_bundle, import_case_bundle
 from hub.demo import DEMO_TARGET_ID, seed_demo_case
 from hub.erkg.ingestion import EvidenceIngestor
@@ -30,7 +28,6 @@ from hub.erkg.resolution import (
 )
 from hub.erkg.store import ERKGStore
 from hub.intake import MultiClueIntake, StructuredSeeds
-from hub.investigation.engine import InvestigationEngine
 from hub.investigation.pivot import PivotScorer
 from hub.models import (
     EdgeType,
@@ -38,12 +35,8 @@ from hub.models import (
     EntityType,
     EpistemicStatus,
     EvidenceArtifact,
-    ExecutionRecord,
-    ExecutionStatus,
     InvestigationConfig,
     InvestigationState,
-    RunStatus,
-    ScopeConfig,
     is_functional_predicate,
     utc_now,
 )
@@ -349,8 +342,8 @@ class TestERKGAndParserAccuracyFixes:
         assert rows["hydra"]["policy_blocked"] is True
         assert rows["hydra"]["ui_status"] == "blocked"
         doc = run_doctor()
-        assert doc["total"] == 32
-        assert 0 <= doc["available"] <= 32
+        assert doc["total"] == 36
+        assert 0 <= doc["available"] <= 36
         hydra_check = next(t for t in doc["tools"] if t["tool_id"] == "hydra")
         assert hydra_check["policy_blocked"] is True
         assert hydra_check["ui_status"] == "blocked"

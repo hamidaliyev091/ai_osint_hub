@@ -29,7 +29,6 @@ from hub.investigation.reflection import (
 from hub.models import (
     EdgeType,
     EntityType,
-    EpistemicStatus,
     Hypothesis,
     HypothesisStatus,
     HypothesisType,
@@ -179,7 +178,7 @@ async def _run_local_embedded_reflection(
         proposed_hyps.append({
             "question": f"Verify whether low-similarity profile '{item['label'][:80]}' belongs to subject",
             "target_entity_id": item.get("entity_id") or (focus_entity_id or ""),
-            "proposed_tool_ids": ["snscrape"],
+            "proposed_tool_ids": ["sherlock", "maigret"],
         })
     if vclusters:
         first_ids = vclusters[0].get("entity_ids") or []

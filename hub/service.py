@@ -14,6 +14,7 @@ adapters over these methods.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import sys
@@ -23,9 +24,9 @@ from typing import Any, Callable, Optional
 from hub.erkg.analytics import analyze_graph, build_timeline, diff_investigations
 from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
-from hub.investigation.engine import EngineError, InvestigationEngine, build_config
-from hub.models import EpistemicStatus, ExecutionStatus, HypothesisStatus, utc_now
-from hub.reporting import build_dossier, render_markdown, write_report
+from hub.investigation.engine import EngineError, InvestigationEngine
+from hub.models import EpistemicStatus, utc_now
+from hub.reporting import build_dossier, write_report
 from hub.tools import capabilities as cap_registry
 
 REFLECTION_NOTE = (
@@ -56,7 +57,7 @@ class InvestigationService:
 
     # ── 1. investigate ─────────────────────────────────────────────
 
-    def investigate(self, raw_input: str, *,
+    def investigate(self, raw_input: str = "", *,
                     max_iterations: Optional[int] = None,
                     max_tool_calls: Optional[int] = None,
                     wall_clock_timeout_sec: Optional[int] = None,
@@ -64,11 +65,14 @@ class InvestigationService:
                     max_concurrent_tools: Optional[int] = None,
                     target_id: Optional[str] = None,
                     scope: Optional[dict[str, Any]] = None,
+                    profile: Optional[str] = None,
+                    default_region: Optional[str] = None,
                     reflection: Optional[bool] = None,
                     include_report: bool = False,
                     report_format: str = "md",
                     out_path: Optional[str] = None,
                     structured_seeds: Optional[dict[str, Any]] = None,
+                    seed_images: Optional[list[Any]] = None,
                     parallel_pivots: Optional[int] = None,
                     ai_reflection_auto: Optional[bool] = None,
                     ai_vision_enabled: Optional[bool] = None) -> dict[str, Any]:
@@ -83,17 +87,25 @@ class InvestigationService:
             "parallel_pivots": parallel_pivots,
             "ai_reflection_auto": ai_reflection_auto,
             "ai_vision_enabled": ai_vision_enabled,
+            "default_region": default_region,
         }.items():
             if value is not None:
                 overrides[key] = value
         if target_id:
             overrides["target_id"] = target_id
-        if scope:
-            overrides["scope"] = scope
+        merged_scope = dict(scope or {})
+        if profile and "profile" not in merged_scope:
+            merged_scope["profile"] = profile
+        if merged_scope:
+            overrides["scope"] = merged_scope
         engine = self.engine()
         try:
             outcome = asyncio.run(engine.investigate(
-                raw_input, overrides, structured_seeds=structured_seeds))
+                raw_input,
+                overrides,
+                structured_seeds=structured_seeds,
+                seed_images=seed_images,
+            ))
         except EngineError as exc:
             return {"status": "error", "errors": [str(exc)]}
         result = {"status": outcome.status.value}
@@ -138,15 +150,26 @@ class InvestigationService:
 
     # ── legacy create (init without running) ───────────────────────
 
-    def create(self, raw_input: str, *, constraints: Optional[dict[str, Any]] = None,
+    def create(self, raw_input: str = "", *, constraints: Optional[dict[str, Any]] = None,
                overrides: Optional[dict[str, Any]] = None,
-               structured_seeds: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+               structured_seeds: Optional[dict[str, Any]] = None,
+               seed_images: Optional[list[Any]] = None,
+               profile: Optional[str] = None,
+               default_region: Optional[str] = None) -> dict[str, Any]:
         merged = _constraints_to_overrides(constraints or {})
         merged.update(overrides or {})
+        if profile is not None:
+            merged.setdefault("profile", profile)
+        if default_region is not None:
+            merged.setdefault("default_region", default_region)
         engine = self.engine()
         try:
             outcome = asyncio.run(engine.create(
-                raw_input, merged, structured_seeds=structured_seeds))
+                raw_input,
+                merged,
+                structured_seeds=structured_seeds,
+                seed_images=seed_images,
+            ))
             preview = engine.preview(outcome.target_id)
         except EngineError as exc:
             return {"status": "error", "errors": [str(exc)]}
@@ -170,7 +193,10 @@ class InvestigationService:
 
     def graph(self, target_id: str, *, view: str = "summary") -> dict[str, Any]:
         view = (view or "summary").lower()
-        store = self._open_store(target_id)
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
         try:
             investigation = store.get_investigation(target_id)
             if investigation is None:
@@ -267,6 +293,34 @@ class InvestigationService:
             "providers": credential_vault.all_provider_status(),
         }
 
+    def delete_credential(self, provider: str) -> dict[str, Any]:
+        """Remove a provider's stored credential from the vault."""
+        from hub import credentials as credential_vault
+
+        try:
+            status = credential_vault.delete_provider(provider)
+        except ValueError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        return {
+            "status": "ok",
+            "provider": status.get("provider", provider),
+            "deleted": bool(status.get("deleted")),
+            "summary": credential_vault.auth_summary(),
+            "providers": credential_vault.all_provider_status(),
+        }
+
+    def test_credential(
+        self, provider: str, *, transport: Any = None
+    ) -> dict[str, Any]:
+        """Verify a configured provider credential without exposing raw secrets."""
+        from hub import credentials as credential_vault
+
+        try:
+            result = credential_vault.test_provider(provider, transport=transport)
+        except ValueError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        return {"status": "ok" if result.get("ok") else "failed", **result}
+
     def tools(self, *, refresh: bool = False) -> dict[str, Any]:
         rows = cap_registry.export_cli_table_rows(force_health=refresh)
         available = [row["tool_id"] for row in rows if row["available"]]
@@ -302,7 +356,10 @@ class InvestigationService:
 
     def report(self, target_id: str, *, fmt: str = "md",
                out: Optional[str] = None) -> dict[str, Any]:
-        store = self._open_store(target_id)
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
         try:
             if store.get_investigation(target_id) is None:
                 return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
@@ -365,6 +422,7 @@ class InvestigationService:
                     continue
                 items.append({
                     "target_id": target_id,
+                    "title": getattr(investigation, "title", "") or "",
                     "status": investigation.status.value,
                     "stop_reason": investigation.stop_reason,
                     "iterations": investigation.iteration_count,
@@ -489,12 +547,77 @@ class InvestigationService:
         except (FileExistsError, EngineError, ValueError, OSError) as exc:
             return {"status": "error", "errors": [str(exc)]}
 
+    def cancel_investigation(
+        self, target_id: str, *, reason: str = "cancelled_by_operator"
+    ) -> dict[str, Any]:
+        """Mark an active investigation terminated cleanly."""
+        try:
+            res = self.engine().cancel_investigation(target_id, reason=reason)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        return {
+            "status": "ok",
+            "run_status": res.get("status"),
+            "target_id": res.get("target_id", target_id),
+            "stop_reason": res.get("stop_reason", reason),
+            "cancelled": bool(res.get("cancelled", True)),
+        }
+
+    def delete_investigation(self, target_id: str) -> dict[str, Any]:
+        """Permanently delete a stored investigation."""
+        try:
+            res = self.engine().delete_investigation(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        return {"status": "ok", **res}
+
+    def rename_investigation(self, target_id: str, title: str) -> dict[str, Any]:
+        """Rename an investigation's operator-facing title."""
+        try:
+            res = self.engine().rename_investigation(target_id, title)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        return {"status": "ok", **res}
+
+    def resolve_contradiction(
+        self,
+        target_id: str,
+        contradiction_id: str,
+        *,
+        winning_claim_id: Optional[str] = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Resolve a contradiction with an operator-selected winning claim."""
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        try:
+            if store.get_investigation(target_id) is None:
+                return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            updated = store.resolve_contradiction(
+                target_id,
+                contradiction_id,
+                winning_claim_id=winning_claim_id,
+                note=note,
+            )
+            return {
+                "status": "ok",
+                "target_id": target_id,
+                "contradiction": updated.model_dump(mode="json"),
+            }
+        except ValueError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        finally:
+            store.close()
+
     def export_bundle(
         self,
         target_id: str,
         *,
         out_path: Optional[str | Path] = None,
         redact_pii: bool = False,
+        keep_stripped_media: bool = False,
     ) -> tuple[bytes, dict[str, Any]]:
         """Export an investigation as a verified ``.osintcase.zip`` bundle."""
         from hub.bundle import export_case_bundle
@@ -505,6 +628,7 @@ class InvestigationService:
             target_id,
             out_path=out_path,
             redact_pii=redact_pii,
+            keep_stripped_media=keep_stripped_media,
             investigations_dir=inv_dir,
         )
 
@@ -581,8 +705,10 @@ class InvestigationService:
     # ── 8. overview & visuals (shared UI/CLI/MCP parity) ──────────
 
     def _collect_visuals(self, store: ERKGStore, target_id: str) -> dict[str, Any]:
-        from hub.erkg.analytics import correlate_perceptual_hashes
+        from hub.erkg.analytics import correlate_perceptual_hashes, correlate_visual_assets
+        from hub.erkg.graph import GraphView
         from hub.models import EntityType
+        from hub.tools.reverse_image import build_analyst_reverse_links
         from hub.tools.visual_harvester import (
             ALLOWED_IMAGE_EXTENSIONS,
             MAX_VISUAL_BYTES,
@@ -677,11 +803,17 @@ class InvestigationService:
             eff_sha = sha256 or str(file_info.get("sha256") or "")
             eff_phash = phash or str(file_info.get("phash") or "")
             eff_dhash = dhash or str(file_info.get("dhash") or "")
+            source_url = (
+                ent.canonical_value
+                if ent.type == EntityType.URL
+                else str(meta.get("source_url") or "")
+            )
             items.append({
                 "id": ent.entity_id,
                 "filename": filename,
                 "media_url": media_url,
-                "source_url": ent.canonical_value if ent.type == EntityType.URL else str(meta.get("source_url") or ""),
+                "source_url": source_url,
+                "analyst_links": build_analyst_reverse_links(source_url),
                 "source_label": str(meta.get("source_label") or meta.get("source_tool") or "media"),
                 "sha256": eff_sha,
                 "phash": eff_phash,
@@ -692,6 +824,7 @@ class InvestigationService:
                 "exif": meta.get("exif") or file_info.get("exif") or {},
                 "gps": meta.get("gps") or file_info.get("gps"),
                 "has_gps": bool(meta.get("has_gps") or meta.get("gps") or file_info.get("has_gps")),
+                "ocr_text": str(meta.get("ocr_text") or ""),
                 "injection_detected": bool(meta.get("injection_detected") or file_info.get("injection_detected")),
                 "entity_id": ent.entity_id,
                 "artifact_id": ent.created_by_artifact,
@@ -721,6 +854,7 @@ class InvestigationService:
                     "filename": child.name,
                     "media_url": f"/api/investigations/{target_id}/media/{child.name}",
                     "source_url": "",
+                    "analyst_links": {},
                     "source_label": info["source_label"],
                     "sha256": info["sha256"],
                     "phash": info["phash"],
@@ -819,6 +953,7 @@ class InvestigationService:
 
         graph = GraphView(store, target_id, investigation.seed_entity_ids)
         erkg_clusters = correlate_perceptual_hashes(graph)
+        visual_correlations = correlate_visual_assets(graph)
         return {
             "status": "ok",
             "target_id": target_id,
@@ -827,6 +962,7 @@ class InvestigationService:
             "items": items,
             "clusters": visual_clusters or erkg_clusters,
             "erkg_hash_clusters": erkg_clusters,
+            "visual_correlations": visual_correlations,
         }
 
     def visuals(self, target_id: str) -> dict[str, Any]:
@@ -848,11 +984,7 @@ class InvestigationService:
         source_label: str = "uploaded",
     ) -> dict[str, Any]:
         """Validate, inspect, store, and correlate a user-uploaded image in ``media/``."""
-        import os
-        from hub.erkg.ingestion import EvidenceIngestor
-        from hub.models import EdgeType, EntityType, EvidenceArtifact, param_hash, short_id
-        from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
-        from hub.tools.visual_harvester import inspect_image_bytes, safe_media_filename
+        from hub.tools.visual_harvester import ingest_seed_image
 
         try:
             store = self._open_store(target_id)
@@ -862,131 +994,24 @@ class InvestigationService:
             investigation = store.get_investigation(target_id)
             if investigation is None:
                 return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            media_dir = self.engine().paths(target_id).media
+            link_id = investigation.seed_entity_ids[0] if investigation.seed_entity_ids else None
             try:
-                stem = Path(filename or "upload").name
-                slug = Path(stem).stem or source_label or "uploaded"
-                info = inspect_image_bytes(
+                res = ingest_seed_image(
+                    store,
+                    target_id,
+                    media_dir,
                     data,
-                    source_url="",
+                    filename=filename or "upload.png",
                     source_label=source_label or "uploaded",
-                    compute_clip=True,
+                    source_tool="visual_upload",
+                    link_to_entity_id=link_id,
+                    run_ocr=True,
                 )
             except ValueError as exc:
                 return {"status": "error", "errors": [str(exc)]}
 
-            media_dir = self.engine().paths(target_id).media
-            media_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = safe_media_filename(info["sha256"], info["ext"], slug=slug)
-            dest = (media_dir / safe_name).resolve()
-            if not dest.is_relative_to(media_dir.resolve()):
-                return {"status": "error", "errors": ["invalid visual destination path"]}
-            tmp = dest.with_name(f".{safe_name}.tmp.{os.getpid()}")
-            tmp.write_bytes(data)
-            os.replace(tmp, dest)
-
-            stamp = utc_now()
-            sha256 = info["sha256"]
-            hash_attrs: dict[str, Any] = {"sha256": sha256}
-            if info["phash"]:
-                hash_attrs["phash"] = info["phash"]
-            if info["dhash"]:
-                hash_attrs["dhash"] = info["dhash"]
-
-            meta = {
-                "provenance": "MEDIA_FORENSICS",
-                "media_asset": True,
-                "kind": "MEDIA_ASSET",
-                "media_file": f"media/{safe_name}",
-                "filename": safe_name,
-                "source_tool": "visual_upload",
-                "source_label": info["source_label"],
-                "content_type": info["content_type"],
-                "width": info["width"],
-                "height": info["height"],
-                "sha256": sha256,
-                "phash": info["phash"],
-                "dhash": info["dhash"],
-                "exif": info["exif"],
-                "gps": info["gps"],
-                "has_gps": info["has_gps"],
-                "injection_detected": info["injection_detected"],
-                "visual_injection_flags": info["visual_injection_flags"],
-                "clip_embedding_available": info["clip_embedding_available"],
-            }
-            evidence = (
-                f"Uploaded visual {safe_name} ({info['width']}x{info['height']}, "
-                f"sha256={sha256[:12]})"
-            )
-            entities = [
-                EntityCandidate(
-                    type=EntityType.HASH,
-                    value=sha256,
-                    confidence=0.95,
-                    metadata=meta,
-                    attributes=hash_attrs,
-                    evidence=evidence,
-                    direct=True,
-                )
-            ]
-            relations: list[RelationCandidate] = []
-            if investigation.seed_entity_ids:
-                primary_seed = store.get_entity(investigation.seed_entity_ids[0])
-                if primary_seed is not None:
-                    relations.append(RelationCandidate(
-                        subject_type=primary_seed.type,
-                        subject_value=primary_seed.canonical_value,
-                        predicate=EdgeType.ASSOCIATED_WITH,
-                        object_type=EntityType.HASH,
-                        object_value=sha256,
-                        confidence=0.80,
-                        evidence=evidence,
-                        direct=True,
-                    ))
-            if info["gps"] and info["gps"].get("coords"):
-                coords = str(info["gps"]["coords"])
-                entities.append(EntityCandidate(
-                    type=EntityType.LOCATION,
-                    value=coords,
-                    confidence=0.85,
-                    metadata={"provenance": "MEDIA_FORENSICS", "source": "exif_gps"},
-                    evidence=f"EXIF GPS coordinates in {safe_name}: {coords}",
-                    direct=True,
-                ))
-                relations.append(RelationCandidate(
-                    subject_type=EntityType.HASH,
-                    subject_value=sha256,
-                    predicate=EdgeType.LOCATED_IN,
-                    object_type=EntityType.LOCATION,
-                    object_value=coords,
-                    confidence=0.85,
-                    evidence=f"EXIF GPS coordinates in {safe_name}: {coords}",
-                    direct=True,
-                ))
-
-            artifact = EvidenceArtifact(
-                artifact_id=short_id("art", target_id, "visual_upload", sha256, stamp),
-                investigation_id=target_id,
-                source_tool="visual_upload",
-                invocation_params_hash=param_hash("visual_upload", {"filename": safe_name, "sha256": sha256}),
-                timestamp_utc=stamp,
-                raw_evidence_snippet=evidence,
-                raw_output_sha256=sha256,
-                parser_version="2.1.0",
-                epistemic_status=EpistemicStatus.SINGLE_SOURCE_LEAD,
-                confidence=0.90,
-                stdout_bytes=len(data),
-            )
-            with store.transaction():
-                store.add_artifact(artifact)
-                EvidenceIngestor(store).ingest(
-                    target_id,
-                    ParseOutput(entities=entities, relations=relations, parser_version="2.1.0"),
-                    artifact_id=artifact.artifact_id,
-                    tool_id="visual_upload",
-                    accepted_types=[EntityType.HASH, EntityType.LOCATION],
-                    timestamp=stamp,
-                )
-
+            safe_name = res["filename"]
             visuals_payload = self._collect_visuals(store, target_id)
             matched_item = next(
                 (it for it in visuals_payload.get("items", []) if it.get("filename") == safe_name),
@@ -997,7 +1022,17 @@ class InvestigationService:
                     "id": f"file:{safe_name}",
                     "filename": safe_name,
                     "media_url": f"/api/investigations/{target_id}/media/{safe_name}",
-                    **{k: v for k, v in info.items() if k != "clip_embedding"},
+                    "sha256": res["sha256"],
+                    "phash": res["phash"],
+                    "dhash": res["dhash"],
+                    "width": res["width"],
+                    "height": res["height"],
+                    "content_type": res["content_type"],
+                    "exif": res["exif"],
+                    "gps": res["gps"],
+                    "has_gps": res["has_gps"],
+                    "ocr_text": res["ocr_text"],
+                    "analyst_links": {},
                     "similarity_matches": [],
                 }
             return {
@@ -1006,6 +1041,119 @@ class InvestigationService:
                 "item": matched_item,
                 "matches": matched_item.get("similarity_matches", []),
                 "clusters": visuals_payload.get("clusters", []),
+                "visual_correlations": visuals_payload.get("visual_correlations", []),
+                "extracted_clues": res.get("extracted_clues", {}),
+                "ocr_text": res.get("ocr_text", ""),
+            }
+        finally:
+            store.close()
+
+    def reverse_image_search(
+        self,
+        target_id: str,
+        media_filename: str,
+        *,
+        provider: Optional[str] = None,
+        allow_external_upload: bool = False,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Consent-gated BYOK reverse-image search for a local media artifact."""
+        from hub.erkg.ingestion import EvidenceIngestor
+        from hub.models import EpistemicStatus, EvidenceArtifact, param_hash, short_id
+        from hub.security.redaction import redact
+        from hub.tools.parsers import reverse_image_search as rev_parser
+        from hub.tools.reverse_image import search_image
+
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        try:
+            investigation = store.get_investigation(target_id)
+            if investigation is None:
+                return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            clean_name = Path(str(media_filename or "")).name
+            if not clean_name or clean_name != str(media_filename or "").strip():
+                return {"status": "error", "errors": ["invalid media_filename"]}
+            media_dir = self.engine().paths(target_id).media.resolve()
+            raw_path = media_dir / clean_name
+            try:
+                resolved = raw_path.resolve()
+            except OSError:
+                return {"status": "error", "errors": [f"media file not found: {clean_name}"]}
+            if (
+                raw_path.is_symlink()
+                or not resolved.is_relative_to(media_dir)
+                or not resolved.is_file()
+            ):
+                return {"status": "error", "errors": [f"media file not found: {clean_name}"]}
+            img_bytes = resolved.read_bytes()
+            try:
+                result = asyncio.run(
+                    search_image(
+                        image_bytes=img_bytes,
+                        filename=clean_name,
+                        provider=provider,
+                        allow_external_upload=allow_external_upload,
+                        scope=investigation.config.scope,
+                        transport=transport,
+                    )
+                )
+            except (PermissionError, ValueError) as exc:
+                return {"status": "error", "errors": [str(exc)]}
+            except Exception as exc:  # noqa: BLE001 - provider/HTTP errors must remain structured
+                return {
+                    "status": "error",
+                    "errors": [redact(f"{type(exc).__name__}: {exc}")],
+                }
+
+            raw_json = json.dumps(result, ensure_ascii=False, sort_keys=True)
+            parse_out = rev_parser.parse(raw_json, result.get("source_hash") or clean_name)
+            stamp = utc_now()
+            snippet = redact(raw_json)[:4000]
+            artifact = EvidenceArtifact(
+                artifact_id=short_id(
+                    "art",
+                    target_id,
+                    "reverse_image_search",
+                    result.get("source_hash") or clean_name,
+                    stamp,
+                ),
+                investigation_id=target_id,
+                source_tool="reverse_image_search",
+                invocation_params_hash=param_hash(
+                    "reverse_image_search",
+                    {"filename": clean_name, "provider": result.get("provider")},
+                ),
+                timestamp_utc=stamp,
+                raw_evidence_snippet=snippet,
+                raw_output_sha256=hashlib.sha256(raw_json.encode("utf-8")).hexdigest(),
+                parser_version=getattr(rev_parser, "PARSER_VERSION", "2.2.0"),
+                epistemic_status=EpistemicStatus.SINGLE_SOURCE_LEAD,
+                confidence=0.45,
+                stdout_bytes=len(raw_json.encode("utf-8")),
+            )
+            with store.transaction():
+                store.add_artifact(artifact)
+                ingest = EvidenceIngestor(store).ingest(
+                    target_id,
+                    parse_out,
+                    artifact_id=artifact.artifact_id,
+                    tool_id="reverse_image_search",
+                    accepted_types=[],
+                    timestamp=stamp,
+                )
+            return {
+                "status": "ok",
+                "target_id": target_id,
+                "filename": clean_name,
+                "provider": result.get("provider"),
+                "metadata_stripped": bool(result.get("metadata_stripped")),
+                "artifact_id": artifact.artifact_id,
+                "matches": result.get("matches", []),
+                "analyst_links": result.get("analyst_links", {}),
+                "lead_disclaimer": result.get("lead_disclaimer", ""),
+                "new_entity_ids": ingest.new_entity_ids,
             }
         finally:
             store.close()

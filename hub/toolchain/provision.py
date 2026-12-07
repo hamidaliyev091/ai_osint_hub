@@ -33,7 +33,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hub.tools import capabilities, locator
-from hub.toolchain.wrappers import WRAPPER_TOOLS, wrapper_spec
 
 PROVISION_TIMEOUT_SEC = 900
 UV = shutil.which("uv")
@@ -176,7 +175,29 @@ def download_phoneinfoga(destination: Path) -> tuple[bool, str]:
                                         timeout=120) as response:  # noqa: S310
                 archive.write_bytes(response.read())
             with tarfile.open(archive, "r:gz") as tar:
-                tar.extractall(temporary)  # noqa: S202 - trusted release archive
+                temp_root = Path(temporary).resolve()
+                for member in tar.getmembers():
+                    member_name = member.name or ""
+                    if (
+                        not member_name
+                        or member_name.startswith(("/", "\\"))
+                        or "\\" in member_name
+                        or ":" in member_name
+                        or "\x00" in member_name
+                        or member.issym()
+                        or member.islnk()
+                        or member.ischr()
+                        or member.isblk()
+                        or member.isfifo()
+                    ):
+                        return False, f"unsafe archive member rejected: {member_name!r}"
+                    dest = (temp_root / member_name).resolve()
+                    if not dest.is_relative_to(temp_root):
+                        return False, f"tar-slip archive member rejected: {member_name!r}"
+                if hasattr(tarfile, "data_filter"):
+                    tar.extractall(temporary, filter="data")
+                else:
+                    tar.extractall(temporary)  # noqa: S202 - pre-validated members above
             candidates = list(Path(temporary).rglob("phoneinfoga*"))
             binary = next((path for path in candidates
                            if path.is_file() and not path.suffix
@@ -211,9 +232,17 @@ def install_wsl_packages(tool_ids: list[str]) -> tuple[bool, str]:
     packages = [WSL_APT_PACKAGES[tool] for tool in tool_ids if tool in WSL_APT_PACKAGES]
     if not packages:
         return False, "no WSL-installable tools requested"
-    script = ("sudo -n apt-get update -qq && sudo -n apt-get install -y -qq "
-              + " ".join(packages))
-    code, output = _run([exe, "-d", distro, "--", "bash", "-lc", script], timeout=900)
+    code_upd, out_upd = _run(
+        [exe, "-d", distro, "--exec", "sudo", "-n", "apt-get", "update", "-qq"],
+        timeout=900,
+    )
+    if code_upd != 0:
+        locator.clear_wsl_cache()
+        return False, out_upd[-1500:]
+    code, output = _run(
+        [exe, "-d", distro, "--exec", "sudo", "-n", "apt-get", "install", "-y", "-qq", *packages],
+        timeout=900,
+    )
     locator.clear_wsl_cache()
     return code == 0, output[-1500:]
 
@@ -231,21 +260,14 @@ def ensure_tool_home(tool_id: str) -> Path:
     return home
 
 
-def install_wrapper(tool_id: str, report: ProvisionReport) -> bool:
-    """Create a managed shell-free wrapper launcher if a wrapper exists."""
-    if tool_id not in WRAPPER_TOOLS:
-        report.record(tool_id, "no-fallback", "no managed wrapper implemented", ok=False)
-        return False
-    spec = wrapper_spec(tool_id)
-    result = locator.write_wrapper_launcher(
+def _record_missing_tool(tool_id: str, report: ProvisionReport, detail: str = "") -> None:
+    """Record an honestly missing binary dependency (no fake wrappers)."""
+    report.record(
         tool_id,
-        module=spec["module"],
-        smoke_args=spec.get("smoke_args", ["--help"]),
-        display_name=spec.get("display_name", ""),
+        "dependency-missing",
+        detail or f"binary for '{tool_id}' could not be provisioned automatically",
+        ok=False,
     )
-    report.record(tool_id, "wrapper-installed",
-                  f"managed wrapper launcher {result['descriptor']}")
-    return True
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -286,7 +308,6 @@ def provision_toolchain() -> dict[str, Any]:
         else:
             report.record(tool_id, "install-failed",
                           f"pip install {spec} failed: {output[-400:]}", ok=False)
-            install_wrapper(tool_id, report)
 
     # ── 2. theHarvester (requires Python >= 3.12 upstream) ───────────
     for tool_id in ("theharvester", "phoneinfoga", "whatweb", "hashcat", "hydra"):
@@ -303,7 +324,6 @@ def provision_toolchain() -> dict[str, Any]:
                 report.record("theharvester", "installed",
                               f"pip install {HARVESTER_SPEC} into .venv314")
             else:
-                # Try the py3.11-compatible path as a second chance before wrapper.
                 if primary_python is None:
                     primary_python, _ = ensure_managed_venv("3.11")
                 if primary_python is not None:
@@ -316,7 +336,6 @@ def provision_toolchain() -> dict[str, Any]:
                 if not (ok and resolved("theharvester").available):
                     report.record("theharvester", "install-failed",
                                   f"upstream install failed: {output[-400:]}", ok=False)
-                    install_wrapper("theharvester", report)
 
     # ── 3. native binary tools ───────────────────────────────────────
     if not resolved("phoneinfoga").available:
@@ -324,14 +343,11 @@ def provision_toolchain() -> dict[str, Any]:
         locator.reset_cache()
         report.record("phoneinfoga", "downloaded" if ok else "download-failed",
                       detail, ok=ok)
-        if not ok:
-            install_wrapper("phoneinfoga", report)
 
     missing_wsl = [tool for tool in ("whatweb", "hashcat", "hydra")
                    if not resolved(tool).available]
     if missing_wsl:
         ok, output = install_wsl_packages(missing_wsl)
-        locator.reset_cache()
         locator.reset_cache()
         if ok:
             for tool in missing_wsl:
@@ -339,21 +355,20 @@ def provision_toolchain() -> dict[str, Any]:
                     report.record(tool, "wsl-installed", "apt-get install inside WSL")
                 else:
                     report.record(tool, "wsl-install-failed", output[-300:], ok=False)
-                    install_wrapper(tool, report)
         else:
             for tool in missing_wsl:
                 report.record(tool, "wsl-install-failed", output[-300:], ok=False)
-                install_wrapper(tool, report)
 
-    # ── 4. final wrapper fallback for any still-unresolved tool ─────
+    # ── 4. report any remaining missing non-builtin binary dependencies ──
     for capability in capabilities.all_capabilities():
         tool_id = capability.tool_id
-        if tool_id in ("dns_lookup", "http_headers", "tls_cert"):
+        if capability.invocation.kind == "builtin":
             continue
         if resolved(tool_id).available or locator.resolve_tool(
-                tool_id, capability.invocation.binary, force=True).available:
+                tool_id, capability.invocation.binary, force=True,
+                allow_wrappers=False).available:
             continue
-        install_wrapper(tool_id, report)
+        _record_missing_tool(tool_id, report)
 
     locator.reset_cache()
     return report.as_dict()
@@ -367,5 +382,4 @@ __all__ = [
     "install_python_spec",
     "download_phoneinfoga",
     "install_wsl_packages",
-    "install_wrapper",
 ]

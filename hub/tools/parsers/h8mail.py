@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 
-from hub.cooking import extract_emails
+from hub.extractors import extract_emails
 from hub.models import EdgeType, EntityType
 from hub.tools.base import (
     EntityCandidate,

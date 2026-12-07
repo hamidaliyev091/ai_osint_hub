@@ -51,27 +51,107 @@ def _rdn_to_dict(rdn: Any) -> dict[str, str]:
     return result
 
 
+def _x509_name_to_dict(name: Any) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for attr in name:
+        oid_name = getattr(getattr(attr, "oid", None), "_name", "") or str(
+            getattr(attr, "oid", "")
+        )
+        mapping[oid_name] = str(attr.value)
+    return mapping
+
+
+def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
+    """Decode binary DER certificate without OpenSSL trust validation."""
+    try:
+        from cryptography import x509
+
+        cert = x509.load_der_x509_certificate(der_bytes)
+        sans: list[list[str]] = []
+        try:
+            ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            for dns_name in ext.get_values_for_type(x509.DNSName):
+                sans.append(["DNS", str(dns_name)])
+            for ip_addr in ext.get_values_for_type(x509.IPAddress):
+                sans.append(["IP Address", str(ip_addr)])
+        except x509.ExtensionNotFound:
+            pass
+        nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
+        na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+        return {
+            "subject": _x509_name_to_dict(cert.subject),
+            "issuer": _x509_name_to_dict(cert.issuer),
+            "subjectAltName": sans,
+            "notBefore": str(nb),
+            "notAfter": str(na),
+        }
+    except Exception:  # noqa: BLE001 - stdlib temp PEM decode fallback
+        import os
+        import tempfile
+
+        pem = ssl.DER_cert_to_PEM_cert(der_bytes)
+        fd, tmp_path = tempfile.mkstemp(suffix=".pem")
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(pem)
+            decoded = ssl._ssl._test_decode_cert(tmp_path) or {}  # type: ignore[attr-defined]
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return {
+            "subject": _rdn_to_dict(decoded.get("subject")),
+            "issuer": _rdn_to_dict(decoded.get("issuer")),
+            "subjectAltName": [
+                [str(kind), str(val)] for kind, val in decoded.get("subjectAltName", [])
+            ],
+            "notBefore": str(decoded.get("notBefore", "")),
+            "notAfter": str(decoded.get("notAfter", "")),
+        }
+
+
 def _peer_cert_payload(host: str, timeout_sec: int) -> dict[str, Any]:
-    """Blocking TLS handshake + peer-certificate extraction."""
+    """Blocking TLS handshake + peer-certificate extraction (with unverified leaf fallback)."""
     context = ssl.create_default_context()
     # Validate the chain (rejects broken MITM) but not the hostname: OSINT
     # collection must work for hosts whose certificate name does not match.
     context.check_hostname = False
     context.verify_mode = ssl.CERT_REQUIRED
-    with socket.create_connection((host, 443), timeout=timeout_sec) as raw_socket:
-        with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
-            certificate = tls_socket.getpeercert() or {}
-            version = tls_socket.version() or ""
-    return {
-        "host": host,
-        "version": str(version),
-        "subject": _rdn_to_dict(certificate.get("subject")),
-        "issuer": _rdn_to_dict(certificate.get("issuer")),
-        "subjectAltName": [[str(kind), str(value)]
-                           for kind, value in certificate.get("subjectAltName", [])],
-        "notBefore": str(certificate.get("notBefore", "")),
-        "notAfter": str(certificate.get("notAfter", "")),
-    }
+    try:
+        with socket.create_connection((host, 443), timeout=timeout_sec) as raw_socket:
+            with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
+                certificate = tls_socket.getpeercert() or {}
+                version = tls_socket.version() or ""
+        return {
+            "host": host,
+            "version": str(version),
+            "verified": True,
+            "subject": _rdn_to_dict(certificate.get("subject")),
+            "issuer": _rdn_to_dict(certificate.get("issuer")),
+            "subjectAltName": [[str(kind), str(value)]
+                               for kind, value in certificate.get("subjectAltName", [])],
+            "notBefore": str(certificate.get("notBefore", "")),
+            "notAfter": str(certificate.get("notAfter", "")),
+        }
+    except ssl.SSLCertVerificationError as verify_exc:
+        unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        unverified.check_hostname = False
+        unverified.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, 443), timeout=timeout_sec) as raw_socket:
+            with unverified.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
+                der_bytes = tls_socket.getpeercert(binary_form=True)
+                version = tls_socket.version() or ""
+        if not der_bytes:
+            raise
+        decoded = _decode_der_cert(der_bytes)
+        return {
+            "host": host,
+            "version": str(version),
+            "verified": False,
+            "verification_error": str(verify_exc),
+            **decoded,
+        }
 
 
 async def _collect_host(host: str, timeout_sec: int) -> BuiltinOutput:

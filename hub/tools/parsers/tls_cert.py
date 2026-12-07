@@ -86,6 +86,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
     subject = _as_mapping(data.get("subject"))
     issuer = _as_mapping(data.get("issuer"))
     version = str(data.get("version") or "").strip()
+    verified = bool(data.get("verified", True))
+    verify_error = str(data.get("verification_error") or "").strip()
     not_before = str(data.get("notBefore") or "").strip()
     not_after = str(data.get("notAfter") or "").strip()
     valid_window = (f"notBefore={not_before}; notAfter={not_after}"
@@ -111,12 +113,22 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             evidence = (f"TLS certificate SAN DNS={raw_value}"
                         + (" (wildcard)" if wildcard else "")
                         + (f"; issuer O={organization}" if organization else "")
+                        + ("" if verified else "; verified=False")
                         + (f"; {valid_window}" if valid_window else ""))
+            meta: dict[str, object] = {
+                "wildcard": wildcard,
+                "raw_san": raw_value,
+                "issuer": organization,
+                "verified": verified,
+            }
+            if verify_error:
+                meta["verification_error"] = verify_error
             entities.append(EntityCandidate(
                 type=EntityType.SUBDOMAIN,
                 value=san_host,
-                confidence=0.80,
-                metadata={"wildcard": wildcard, "raw_san": raw_value, "issuer": organization},
+                confidence=0.80 if verified else 0.70,
+                metadata=meta,
+                attributes={"tls_verified": verified},
                 evidence=evidence[:MAX_EVIDENCE],
             ))
     else:
@@ -125,13 +137,23 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
     if organization:
         org_evidence = (f"TLS certificate issuer O={organization}"
                         + (f"; issuer CN={issuer.get('commonName')}" if issuer.get("commonName") else "")
+                        + ("" if verified else "; verified=False")
                         + (f"; {valid_window}" if valid_window else ""))
+        org_meta: dict[str, object] = {
+            "issuer": issuer,
+            "version": version,
+            "not_before": not_before,
+            "not_after": not_after,
+            "verified": verified,
+        }
+        if verify_error:
+            org_meta["verification_error"] = verify_error
         entities.append(EntityCandidate(
             type=EntityType.ORGANIZATION,
             value=organization,
-            confidence=0.80,
-            metadata={"issuer": issuer, "version": version,
-                      "not_before": not_before, "not_after": not_after},
+            confidence=0.80 if verified else 0.70,
+            metadata=org_meta,
+            attributes={"tls_verified": verified},
             evidence=org_evidence[:MAX_EVIDENCE],
         ))
         if host:

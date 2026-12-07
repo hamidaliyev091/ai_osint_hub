@@ -215,7 +215,7 @@ def infer_value_type(value: str) -> EntityType:
     if "@" in text and re.match(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$", text):
         return EntityType.EMAIL
     try:
-        ip = ipaddress.ip_address(text)
+        ipaddress.ip_address(text)
         return EntityType.IP
     except ValueError:
         pass

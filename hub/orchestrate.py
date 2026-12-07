@@ -18,12 +18,22 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from typing import Any, Optional
 
 from hub.service import InvestigationService, _pivots_to_legacy_actions
 
 
+def _warn_deprecated() -> None:
+    warnings.warn(
+        "hub.orchestrate is deprecated; use `python -m hub.cli` or `hub.mcp_server` instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+
+
 def _service() -> InvestigationService:
+    _warn_deprecated()
     return InvestigationService()
 
 
@@ -117,6 +127,7 @@ def cmd_report(target_id: str) -> dict[str, Any]:
 
 
 def main(argv: Optional[list[str]] = None) -> None:
+    _warn_deprecated()
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")

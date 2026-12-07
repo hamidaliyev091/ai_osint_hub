@@ -23,6 +23,7 @@ from hub.models import (
     ExecutionMode,
     Hypothesis,
     HypothesisStatus,
+    OperationalProfile,
     PivotCandidate,
     PivotWeights,
     param_hash,
@@ -33,17 +34,20 @@ from hub.tools import capabilities as cap_registry
 #: Fast python-native collectors that must run before slow theHarvester on a domain.
 _FAST_DOMAIN_TOOLS = frozenset({
     "dns_lookup", "tls_cert", "rdap_lookup", "virustotal_lookup",
-    "photon_crawler",
+    "photon_crawler", "crtsh_lookup", "asn_bgp_lookup", "favicon_hash",
+    "subfinder",
 })
-#: Fastest yields for initial domain resolution/certificate/ASN coverage.
-_PRIORITY_DOMAIN_TOOLS = frozenset({
-    "dns_lookup", "virustotal_lookup", "tls_cert",
-})
+#: Fastest yields for initial domain resolution/certificate coverage.
+_PRIORITY_DOMAIN_TOOLS = frozenset({"dns_lookup", "virustotal_lookup", "tls_cert"})
 #: High-precision username search tools that should precede broad snscrape probes.
 _USERNAME_PRIORITY_TOOLS = frozenset({"sherlock", "maigret"})
 #: Infrastructure-corroboration pivots once a seed domain resolves to an IP.
-_INFRA_IP_TOOLS = frozenset({"shodan_lookup", "censys_lookup"})
-_INFRA_DOMAIN_TOOLS = frozenset({"rdap_lookup", "http_headers"})
+_INFRA_IP_TOOLS = frozenset({"shodan_lookup", "censys_lookup", "asn_bgp_lookup", "nmap"})
+_INFRA_DOMAIN_TOOLS = frozenset({"rdap_lookup", "http_headers", "favicon_hash"})
+#: Authorized active reconnaissance / vulnerability tools elevated in DEEP profile.
+_DEEP_ACTIVE_TOOLS = frozenset({
+    "nmap", "whatweb", "gobuster", "nuclei_scan", "ffuf_fuzz",
+})
 
 
 @dataclass
@@ -104,12 +108,10 @@ def entity_signals(graph: GraphView) -> dict[str, EntitySignal]:
         subject_signal = signals.get(claim.subject_id)
         if subject_signal is not None:
             subject_signal.has_claims = True
-            if claim.predicate == "IDENTIFIED_AS":
-                subject_signal.max_confidence = max(subject_signal.max_confidence,
-                                                    claim.confidence)
-            else:
-                subject_signal.max_confidence = max(subject_signal.max_confidence,
-                                                    claim.confidence)
+            weight = claim.confidence * (1.05 if claim.predicate == "IDENTIFIED_AS" else 1.0)
+            subject_signal.max_confidence = max(
+                subject_signal.max_confidence, min(1.0, weight)
+            )
             if claim.status in (EpistemicStatus.SINGLE_SOURCE_LEAD,
                                 EpistemicStatus.HYPOTHESIS):
                 subject_signal.has_unverified = True
@@ -151,6 +153,7 @@ class PivotScorer:
              blocked_tool_ids: Optional[Iterable[str]] = None,
              successful_entity_ids: Optional[Iterable[str]] = None,
              executed_github_handles: Optional[Iterable[str]] = None,
+             profile: OperationalProfile = OperationalProfile.STANDARD,
              ) -> PivotRanking:
         # In-run circuit breaker: tools that already failed with RATE_LIMITED /
         # AUTHORIZATION_REQUIRED / MISSING_BINARY in this investigation are never
@@ -297,6 +300,11 @@ class PivotScorer:
                          or (entity.type is EntityType.DOMAIN
                              and entity.entity_id in infrastructure_domains
                              and capability.tool_id.lower() in _INFRA_DOMAIN_TOOLS)))
+                deep_recon = bool(
+                    profile == OperationalProfile.DEEP
+                    and not signal.is_provider_infra
+                    and (capability.execution_mode == ExecutionMode.ACTIVE_RECON
+                         or capability.tool_id.lower() in _DEEP_ACTIVE_TOOLS))
                 candidate = self.score(
                     entity_id=entity.entity_id,
                     entity_value=entity.canonical_value,
@@ -319,6 +327,7 @@ class PivotScorer:
                     priority_domain=priority_domain,
                     username_priority=username_priority,
                     infrastructure=infrastructure,
+                    deep_recon=deep_recon,
                 )
                 candidate_flags[candidate.pivot_id] = (
                     signal.is_user_seed, signal.is_hypothesis_origin,
@@ -408,7 +417,7 @@ class PivotScorer:
               hypothesis_boost_allowed: bool = True,
               seed_rescue: bool = False, fast_domain: bool = False,
               priority_domain: bool = False, username_priority: bool = False,
-              infrastructure: bool = False,
+              infrastructure: bool = False, deep_recon: bool = False,
               ) -> PivotCandidate:
         expected_info_gain = self._expected_info_gain(capability, signal,
                                                       prior_runs_on_entity)
@@ -442,6 +451,8 @@ class PivotScorer:
             score += 0.12
         if infrastructure:
             score += 0.22
+        if deep_recon:
+            score += 0.18
         # sherlock/maigret already outrank snscrape by prior yield; no extra
         # score inflation here (keeps an explicit high min_pivot_threshold usable).
         rationale_parts = []
@@ -457,6 +468,8 @@ class PivotScorer:
             rationale_parts.append("high-yield domain collector")
         if infrastructure:
             rationale_parts.append("infrastructure corroboration (resolved primary IP)")
+        if deep_recon:
+            rationale_parts.append("DEEP operational profile recon")
         if username_priority:
             rationale_parts.append("preferred username tool")
         if tool_unused and signal.is_user_seed:

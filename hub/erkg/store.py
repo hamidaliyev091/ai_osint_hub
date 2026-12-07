@@ -18,6 +18,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -35,13 +36,13 @@ from hub.models import (
     ExecutionStatus,
     Hypothesis,
     HypothesisStatus,
+    HypothesisType,
     InvestigationConfig,
     InvestigationState,
     IterationRecord,
     Objective,
     RunStatus,
     canonical_json,
-    sha256_text,
     short_id,
     utc_now,
 )
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 CREATE TABLE IF NOT EXISTS investigations (
     target_id TEXT PRIMARY KEY,
     raw_input TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -165,6 +167,9 @@ CREATE TABLE IF NOT EXISTS contradictions (
     claim_b TEXT NOT NULL,
     created_at TEXT NOT NULL,
     resolved INTEGER NOT NULL DEFAULT 0,
+    winning_claim_id TEXT,
+    resolution_note TEXT NOT NULL DEFAULT '',
+    resolved_at TEXT,
     UNIQUE (investigation_id, claim_a, claim_b)
 );
 
@@ -179,6 +184,7 @@ CREATE TABLE IF NOT EXISTS execution_ledger (
     run_at TEXT NOT NULL,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     error_message TEXT NOT NULL DEFAULT '',
+    lease_expires_at TEXT,
     PRIMARY KEY (investigation_id, entity_id, tool_id, param_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_inv ON execution_ledger(investigation_id);
@@ -243,10 +249,31 @@ class ERKGStore:
         if auto_schema:
             with self._lock:
                 self._conn.executescript(_SCHEMA)
+                self._migrate_schema()
                 self._conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
                     (SCHEMA_VERSION,),
                 )
+
+    def _migrate_schema(self) -> None:
+        """Apply idempotent additive column migrations for legacy v2.0.0 DBs."""
+        migrations: dict[str, tuple[tuple[str, str], ...]] = {
+            "investigations": (("title", "TEXT NOT NULL DEFAULT ''"),),
+            "contradictions": (
+                ("winning_claim_id", "TEXT"),
+                ("resolution_note", "TEXT NOT NULL DEFAULT ''"),
+                ("resolved_at", "TEXT"),
+            ),
+            "execution_ledger": (("lease_expires_at", "TEXT"),),
+        }
+        for table, columns in migrations.items():
+            existing = {
+                row["name"]
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_ddl in columns:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
 
     # ── lifecycle ───────────────────────────────────────────────────
 
@@ -316,13 +343,14 @@ class ERKGStore:
     def create_investigation(self, state: InvestigationState) -> InvestigationState:
         self._write(
             """INSERT OR REPLACE INTO investigations
-               (target_id, raw_input, created_at, updated_at, status, config_json,
+               (target_id, raw_input, title, created_at, updated_at, status, config_json,
                 seed_entity_ids_json, iteration_count, tool_calls, stop_reason,
                 objectives_json)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                state.target_id, state.raw_input, state.created_at, state.updated_at,
-                state.status.value, canonical_json(state.config.model_dump(mode="json")),
+                state.target_id, state.raw_input, state.title or "", state.created_at,
+                state.updated_at, state.status.value,
+                canonical_json(state.config.model_dump(mode="json")),
                 canonical_json(state.seed_entity_ids), state.iteration_count,
                 state.tool_calls, state.stop_reason,
                 canonical_json([o.model_dump(mode="json") for o in state.objectives]),
@@ -346,8 +374,9 @@ class ERKGStore:
 
     def update_investigation(self, target_id: str, **fields: Any) -> None:
         allowed = {
-            "raw_input", "updated_at", "status", "config_json", "seed_entity_ids_json",
-            "iteration_count", "tool_calls", "stop_reason", "objectives_json",
+            "raw_input", "title", "updated_at", "status", "config_json",
+            "seed_entity_ids_json", "iteration_count", "tool_calls",
+            "stop_reason", "objectives_json",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -386,9 +415,11 @@ class ERKGStore:
 
     def _row_to_investigation(self, row: sqlite3.Row) -> InvestigationState:
         config_data = json.loads(row["config_json"])
+        keys = row.keys()
         return InvestigationState(
             target_id=row["target_id"],
             raw_input=row["raw_input"],
+            title=(row["title"] or "") if "title" in keys else "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             status=RunStatus(row["status"]),
@@ -760,9 +791,26 @@ class ERKGStore:
         for alias in list(aliases) + [raw_value]:
             if alias and alias not in alias_list:
                 alias_list.append(alias)
+        _PROV_RANK = {
+            "USER_PROVIDED_SEED": 4,
+            "EMAIL_DERIVED_DOMAIN": 3,
+            "EMAIL_DERIVED_USERNAME": 3,
+            "TOOL_EVIDENCE": 2,
+            "USER_DERIVED_HYPOTHESIS": 1,
+            "AI_INFERRED": 1,
+        }
         merged_metadata = dict(entity.metadata or {})
         for key, value in (metadata or {}).items():
-            # Never erase an existing provenance; fill/merge additional facts.
+            if key == "provenance":
+                existing_prov = str(merged_metadata.get("provenance") or "").strip().upper()
+                incoming_prov = str(value or "").strip().upper()
+                if not incoming_prov:
+                    continue
+                if existing_prov and _PROV_RANK.get(existing_prov, 2) >= _PROV_RANK.get(incoming_prov, 0):
+                    continue
+                merged_metadata["provenance"] = value
+                continue
+            # Never erase an existing non-empty field with blank/None.
             if key not in merged_metadata or value not in (None, ""):
                 merged_metadata[key] = value
         self._write(
@@ -946,21 +994,28 @@ class ERKGStore:
             return
         sources = self.get_claim_sources(claim_id)
         contradicted = self._query_one(
-            "SELECT 1 FROM contradictions WHERE claim_a=? OR claim_b=? LIMIT 1",
-            (claim_id, claim_id),
+            """SELECT 1 FROM contradictions
+               WHERE (claim_a=? OR claim_b=?)
+                 AND (
+                     resolved=0
+                     OR (resolved=1 AND COALESCE(winning_claim_id, '') != '' AND winning_claim_id != ?)
+                 )
+               LIMIT 1""",
+            (claim_id, claim_id, claim_id),
         ) is not None
         hypothesis = claim_row["status"] == EpistemicStatus.HYPOTHESIS.value and not sources
         status, confidence = epistemic.assess(
             sources, contradicted=contradicted,
             hypothesis_confidence=claim_row["confidence"] if hypothesis else 0.30,
         )
+        direct_flag = int(any(s.direct for s in sources)) if sources else int(claim_row["direct"])
         self._write(
             """UPDATE claims SET status=?, confidence=?, independent_sources_json=?,
-               updated_at=? WHERE claim_id=?""",
+               direct=?, updated_at=? WHERE claim_id=?""",
             (
                 status.value, confidence,
                 canonical_json(sorted({s.source_tool for s in sources})),
-                utc_now(), claim_id,
+                direct_flag, utc_now(), claim_id,
             ),
         )
 
@@ -992,7 +1047,7 @@ class ERKGStore:
             sql += " AND object_id=?"
             params.append(object_id)
         sql += " ORDER BY updated_at DESC"
-        return [self._row_to_claim(r) for r in self._query_all(sql, params)]
+        return self._rows_to_claims(self._query_all(sql, params))
 
     def get_claims_for_entities(self, investigation_id: str,
                                 entity_ids: Iterable[str]) -> list[Claim]:
@@ -1005,7 +1060,7 @@ class ERKGStore:
                 AND (subject_id IN ({placeholders}) OR object_id IN ({placeholders}))""",
             (investigation_id, *ids, *ids),
         )
-        return [self._row_to_claim(r) for r in rows]
+        return self._rows_to_claims(rows)
 
     def count_claims(self, investigation_id: str,
                      statuses: Optional[Iterable[EpistemicStatus]] = None) -> int:
@@ -1062,15 +1117,48 @@ class ERKGStore:
             values = [s.value for s in statuses]
             sql += f" AND status IN ({','.join('?' for _ in values)})"
             params.extend(values)
-        return [self._row_to_claim(r) for r in self._query_all(sql, params)]
+        return self._rows_to_claims(self._query_all(sql, params))
 
-    def _row_to_claim(self, row: sqlite3.Row) -> Claim:
+    def _batch_artifact_ids(self, claim_ids: list[str]) -> dict[str, list[str]]:
+        if not claim_ids:
+            return {}
+        mapping: dict[str, list[str]] = {cid: [] for cid in claim_ids}
+        chunk_size = 500
+        for idx in range(0, len(claim_ids), chunk_size):
+            chunk = claim_ids[idx: idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._query_all(
+                f"SELECT claim_id, artifact_id FROM claim_artifacts WHERE claim_id IN ({placeholders})",
+                chunk,
+            )
+            for row in rows:
+                if row["artifact_id"]:
+                    mapping.setdefault(row["claim_id"], []).append(row["artifact_id"])
+        return mapping
+
+    def _rows_to_claims(self, rows: list[sqlite3.Row]) -> list[Claim]:
+        if not rows:
+            return []
+        artifact_map = self._batch_artifact_ids([row["claim_id"] for row in rows])
+        return [
+            self._row_to_claim(r, artifact_ids=artifact_map.get(r["claim_id"], []))
+            for r in rows
+        ]
+
+    def _row_to_claim(
+        self, row: sqlite3.Row, *, artifact_ids: Optional[list[str]] = None
+    ) -> Claim:
         literal = None
         if row["object_literal"] is not None:
             try:
                 literal = json.loads(row["object_literal"])
             except (json.JSONDecodeError, TypeError):
                 literal = row["object_literal"]
+        if artifact_ids is None:
+            artifact_ids = [
+                s.artifact_id for s in self.get_claim_sources(row["claim_id"])
+                if s.artifact_id
+            ]
         return Claim(
             claim_id=row["claim_id"],
             investigation_id=row["investigation_id"],
@@ -1080,8 +1168,7 @@ class ERKGStore:
             object_literal=literal,
             status=EpistemicStatus(row["status"]),
             confidence=row["confidence"],
-            artifact_ids=[s.artifact_id for s in self.get_claim_sources(row["claim_id"])
-                          if s.artifact_id],
+            artifact_ids=artifact_ids,
             independent_sources=json.loads(row["independent_sources_json"] or "[]"),
             first_seen=row["first_seen"],
             updated_at=row["updated_at"],
@@ -1089,6 +1176,22 @@ class ERKGStore:
         )
 
     # ── contradictions ──────────────────────────────────────────────
+
+    def _row_to_contradiction(self, r: sqlite3.Row) -> Contradiction:
+        keys = r.keys()
+        return Contradiction(
+            contradiction_id=r["contradiction_id"],
+            investigation_id=r["investigation_id"],
+            subject_id=r["subject_id"],
+            predicate=r["predicate"],
+            claim_a=r["claim_a"],
+            claim_b=r["claim_b"],
+            created_at=r["created_at"],
+            resolved=bool(r["resolved"]),
+            winning_claim_id=r["winning_claim_id"] if "winning_claim_id" in keys else None,
+            resolution_note=(r["resolution_note"] or "") if "resolution_note" in keys else "",
+            resolved_at=r["resolved_at"] if "resolved_at" in keys else None,
+        )
 
     def list_contradictions(self, investigation_id: str,
                             *, resolved: Optional[bool] = None) -> list[Contradiction]:
@@ -1098,16 +1201,67 @@ class ERKGStore:
             sql += " AND resolved=?"
             params.append(int(resolved))
         rows = self._query_all(sql, params)
-        return [Contradiction(
-            contradiction_id=r["contradiction_id"],
-            investigation_id=r["investigation_id"],
-            subject_id=r["subject_id"],
-            predicate=r["predicate"],
-            claim_a=r["claim_a"],
-            claim_b=r["claim_b"],
-            created_at=r["created_at"],
-            resolved=bool(r["resolved"]),
-        ) for r in rows]
+        return [self._row_to_contradiction(r) for r in rows]
+
+    def resolve_contradiction(
+        self,
+        investigation_id: str,
+        contradiction_id: str,
+        *,
+        winning_claim_id: Optional[str] = None,
+        note: str = "",
+    ) -> Contradiction:
+        """Resolve a contradiction, recompute claims, and close resolution hypotheses."""
+        row = self._query_one(
+            "SELECT * FROM contradictions WHERE investigation_id=? AND contradiction_id=?",
+            (investigation_id, contradiction_id),
+        )
+        if row is None:
+            raise ValueError(f"contradiction not found: {contradiction_id}")
+        claim_a = row["claim_a"]
+        claim_b = row["claim_b"]
+        winner = (winning_claim_id or "").strip() or None
+        if winner is not None and winner not in (claim_a, claim_b):
+            raise ValueError(
+                f"winning_claim_id {winner!r} does not belong to contradiction {contradiction_id}"
+            )
+        clean_note = str(note or "").strip()[:1000]
+        now = utc_now()
+        hyp_status = (
+            HypothesisStatus.SUPPORTED if winner is not None
+            else HypothesisStatus.INCONCLUSIVE
+        )
+        with self.transaction():
+            self._write(
+                """UPDATE contradictions
+                   SET resolved=1, winning_claim_id=?, resolution_note=?, resolved_at=?
+                   WHERE investigation_id=? AND contradiction_id=?""",
+                (winner, clean_note, now, investigation_id, contradiction_id),
+            )
+            self._recompute_claim(claim_a)
+            self._recompute_claim(claim_b)
+            self._write(
+                """UPDATE hypotheses
+                   SET status=?, closing_note=?, updated_at=?
+                   WHERE investigation_id=? AND hypothesis_type=?
+                     AND target_claim_id IN (?,?) AND status=?""",
+                (
+                    hyp_status.value,
+                    clean_note or "Resolved by operator",
+                    now,
+                    investigation_id,
+                    HypothesisType.RESOLUTION.value,
+                    claim_a,
+                    claim_b,
+                    HypothesisStatus.OPEN.value,
+                ),
+            )
+        updated = self._query_one(
+            "SELECT * FROM contradictions WHERE investigation_id=? AND contradiction_id=?",
+            (investigation_id, contradiction_id),
+        )
+        assert updated is not None
+        return self._row_to_contradiction(updated)
 
     # ════════════════════════════════════════════════════════════════
     # Execution ledger
@@ -1117,8 +1271,8 @@ class ERKGStore:
         self._write(
             """INSERT OR REPLACE INTO execution_ledger
                (investigation_id, entity_id, tool_id, param_hash, status, error_code,
-                artifact_id, run_at, duration_ms, error_message)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                artifact_id, run_at, duration_ms, error_message, lease_expires_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,NULL)""",
             (
                 record.investigation_id, record.entity_id, record.tool_id,
                 record.param_hash, record.status.value,
@@ -1128,31 +1282,43 @@ class ERKGStore:
             ),
         )
 
-    def try_claim_execution(self, record: ExecutionRecord) -> bool:
-        """Atomically claim one pivot invocation for execution (cross-process).
-
-        The first writer inserts an in-flight ERROR/SPAWN_ERROR row; concurrent
-        workers (other processes/threads) fail to insert and therefore never
-        duplicate the tool run. The final ``record_execution`` overwrites the
-        claim with the real outcome.
-        """
+    def try_claim_execution(
+        self, record: ExecutionRecord, *, lease_seconds: int = 300
+    ) -> bool:
+        """Atomically claim one pivot invocation (reclaiming expired in-flight leases)."""
+        try:
+            base_dt = datetime.fromisoformat(str(record.run_at).replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            base_dt = datetime.now(timezone.utc)
+        if base_dt.tzinfo is None:
+            base_dt = base_dt.replace(tzinfo=timezone.utc)
+        now_iso = base_dt.replace(microsecond=0).isoformat()
+        lease_expires_at = (
+            base_dt + timedelta(seconds=max(0, int(lease_seconds)))
+        ).replace(microsecond=0).isoformat()
         cursor = self._write(
             """INSERT INTO execution_ledger
                (investigation_id, entity_id, tool_id, param_hash, status, error_code,
-                artifact_id, run_at, duration_ms, error_message)
-               SELECT ?,?,?,?,?,?,?,?,?,?
-               WHERE NOT EXISTS (
-                   SELECT 1 FROM execution_ledger
-                   WHERE investigation_id=? AND entity_id=? AND tool_id=? AND param_hash=?
-               )""",
+                artifact_id, run_at, duration_ms, error_message, lease_expires_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT (investigation_id, entity_id, tool_id, param_hash) DO UPDATE SET
+                   status = excluded.status,
+                   error_code = excluded.error_code,
+                   artifact_id = excluded.artifact_id,
+                   run_at = excluded.run_at,
+                   duration_ms = excluded.duration_ms,
+                   error_message = excluded.error_message,
+                   lease_expires_at = excluded.lease_expires_at
+               WHERE execution_ledger.status = 'ERROR'
+                 AND execution_ledger.error_message LIKE 'in_flight:%'
+                 AND execution_ledger.lease_expires_at IS NOT NULL
+                 AND execution_ledger.lease_expires_at <= ?""",
             (
                 record.investigation_id, record.entity_id, record.tool_id,
                 record.param_hash, record.status.value,
                 record.error_code.value if record.error_code else None,
-                record.artifact_id, record.run_at, record.duration_ms,
-                record.error_message[:2000],
-                record.investigation_id, record.entity_id, record.tool_id,
-                record.param_hash,
+                record.artifact_id, now_iso, record.duration_ms,
+                record.error_message[:2000], lease_expires_at, now_iso,
             ),
         )
         return cursor.rowcount > 0

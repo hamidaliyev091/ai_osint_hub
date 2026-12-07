@@ -55,6 +55,9 @@ _TOKEN_RE = re.compile(
     r")\b"
 )
 
+_GPS_COORDS_RE = re.compile(
+    r"(?<!\d)[-+]?(?:[1-8]?\d(?:\.\d{2,})|90(?:\.0+)?)\s*,\s*[-+]?(?:180(?:\.0+)?|(?:1[0-7]\d|[1-9]?\d)(?:\.\d{2,}))(?!\d)"
+)
 _TEXT_RAW_EXTENSIONS = frozenset({
     ".txt", ".json", ".log", ".md", ".csv", ".tsv", ".xml", ".html", ".yaml", ".yml",
 })
@@ -79,8 +82,8 @@ def _validate_target_id(target_id: Any) -> str:
     return text
 
 
-def redact_pii_text(text: Any) -> str:
-    """Scrub registered secrets, API token patterns, emails, and phone numbers."""
+def redact_pii_text(text: Any, *, person_names: tuple[str, ...] = ()) -> str:
+    """Scrub registered secrets, API token patterns, emails, phones, GPS, and person names."""
     if text is None:
         return ""
     value = redact(str(text))
@@ -88,6 +91,7 @@ def redact_pii_text(text: Any) -> str:
         return value
     value = _TOKEN_RE.sub("[REDACTED:TOKEN]", value)
     value = _EMAIL_RE.sub("[REDACTED:EMAIL]", value)
+    value = _GPS_COORDS_RE.sub("[REDACTED:LOCATION]", value)
 
     def _phone_sub(match: re.Match[str]) -> str:
         digits = sum(1 for ch in match.group(0) if ch.isdigit())
@@ -95,28 +99,43 @@ def redact_pii_text(text: Any) -> str:
             return "[REDACTED:PHONE]"
         return match.group(0)
 
-    return _PHONE_RE.sub(_phone_sub, value)
-
-
-def _redact_json_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return redact_pii_text(value)
-    if isinstance(value, list):
-        return [_redact_json_value(item) for item in value]
-    if isinstance(value, dict):
-        return {redact_pii_text(k) if isinstance(k, str) else k: _redact_json_value(v) for k, v in value.items()}
+    value = _PHONE_RE.sub(_phone_sub, value)
+    for name in person_names:
+        if name and len(name) >= 3:
+            value = re.sub(
+                r"(?i)(?<!\w)" + re.escape(name) + r"(?!\w)",
+                "[REDACTED:PERSON]",
+                value,
+            )
     return value
 
 
-def redact_pii_json(raw_json: str) -> str:
+def _redact_json_value(value: Any, *, person_names: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, str):
+        return redact_pii_text(value, person_names=person_names)
+    if isinstance(value, list):
+        return [_redact_json_value(item, person_names=person_names) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact_pii_text(k, person_names=person_names) if isinstance(k, str) else k: (
+                "[REDACTED:LOCATION]"
+                if str(k).lower() in {"gps", "coords"} and v is not None
+                else _redact_json_value(v, person_names=person_names)
+            )
+            for k, v in value.items()
+        }
+    return value
+
+
+def redact_pii_json(raw_json: str, *, person_names: tuple[str, ...] = ()) -> str:
     """Redact PII/secrets inside a JSON-serialized column while preserving valid JSON."""
     if not raw_json:
         return raw_json
     try:
         parsed = json.loads(raw_json)
     except ValueError:
-        return redact_pii_text(raw_json)
-    return json.dumps(_redact_json_value(parsed), ensure_ascii=False)
+        return redact_pii_text(raw_json, person_names=person_names)
+    return json.dumps(_redact_json_value(parsed, person_names=person_names), ensure_ascii=False)
 
 
 def _resolve_export_case_dir(
@@ -171,7 +190,7 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-def _scrub_sqlite_copy(db_path: Path) -> None:
+def _scrub_sqlite_copy(db_path: Path) -> tuple[str, ...]:
     """Scrub PII and secrets across all ERKG tables inside a temporary DB copy."""
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -180,36 +199,73 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
         conn.execute("PRAGMA foreign_keys = OFF;")
         conn.execute("BEGIN IMMEDIATE")
 
+        person_vals: set[str] = set()
         for row in conn.execute(
-            "SELECT target_id, raw_input, config_json, stop_reason, objectives_json FROM investigations"
+            "SELECT canonical_value, display_value FROM entities WHERE lower(type)='person'"
         ).fetchall():
-            conn.execute(
-                """UPDATE investigations
-                   SET raw_input=?, config_json=?, stop_reason=?, objectives_json=?
-                   WHERE target_id=?""",
-                (
-                    redact_pii_text(row["raw_input"]),
-                    redact_pii_json(row["config_json"]),
-                    redact_pii_text(row["stop_reason"]) if row["stop_reason"] is not None else None,
-                    redact_pii_json(row["objectives_json"]),
-                    row["target_id"],
-                ),
-            )
+            for raw_val in (row["canonical_value"], row["display_value"]):
+                s = str(raw_val or "").strip()
+                if len(s) >= 3:
+                    person_vals.add(s)
+        person_names = tuple(sorted(person_vals, key=len, reverse=True))
+
+        inv_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(investigations)").fetchall()
+        }
+        has_title = "title" in inv_cols
+        sel_cols = "target_id, raw_input, config_json, stop_reason, objectives_json" + (", title" if has_title else "")
+        for row in conn.execute(f"SELECT {sel_cols} FROM investigations").fetchall():
+            if has_title:
+                conn.execute(
+                    """UPDATE investigations
+                       SET raw_input=?, config_json=?, stop_reason=?, objectives_json=?, title=?
+                       WHERE target_id=?""",
+                    (
+                        redact_pii_text(row["raw_input"], person_names=person_names),
+                        redact_pii_json(row["config_json"], person_names=person_names),
+                        redact_pii_text(row["stop_reason"], person_names=person_names) if row["stop_reason"] is not None else None,
+                        redact_pii_json(row["objectives_json"], person_names=person_names),
+                        redact_pii_text(row["title"], person_names=person_names) if row["title"] else "",
+                        row["target_id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """UPDATE investigations
+                       SET raw_input=?, config_json=?, stop_reason=?, objectives_json=?
+                       WHERE target_id=?""",
+                    (
+                        redact_pii_text(row["raw_input"], person_names=person_names),
+                        redact_pii_json(row["config_json"], person_names=person_names),
+                        redact_pii_text(row["stop_reason"], person_names=person_names) if row["stop_reason"] is not None else None,
+                        redact_pii_json(row["objectives_json"], person_names=person_names),
+                        row["target_id"],
+                    ),
+                )
 
         for row in conn.execute("SELECT artifact_id, raw_evidence_snippet FROM artifacts").fetchall():
             conn.execute(
                 "UPDATE artifacts SET raw_evidence_snippet=? WHERE artifact_id=?",
-                (redact_pii_text(row["raw_evidence_snippet"]), row["artifact_id"]),
+                (redact_pii_text(row["raw_evidence_snippet"], person_names=person_names), row["artifact_id"]),
             )
 
-        # Preserve UNIQUE (investigation_id, type, canonical_value) if multiple emails/phones redact.
+        # Preserve UNIQUE (investigation_id, type, canonical_value) if multiple entities redact.
         seen_canonical: set[tuple[str, str, str]] = set()
         for row in conn.execute(
             "SELECT entity_id, investigation_id, type, canonical_value, display_value, "
             "aliases_json, raw_values_json, metadata_json FROM entities ORDER BY entity_id"
         ).fetchall():
+            etype_l = str(row["type"] or "").lower()
             orig_canon = row["canonical_value"]
-            new_canon = redact_pii_text(orig_canon)
+            if etype_l == "person":
+                new_canon = "[REDACTED:PERSON]"
+                new_display = "[REDACTED:PERSON]"
+            elif etype_l == "location" and _GPS_COORDS_RE.search(str(orig_canon or "")):
+                new_canon = "[REDACTED:LOCATION]"
+                new_display = "[REDACTED:LOCATION]"
+            else:
+                new_canon = redact_pii_text(orig_canon, person_names=person_names)
+                new_display = redact_pii_text(row["display_value"], person_names=person_names)
             key = (row["investigation_id"], row["type"], new_canon)
             if key in seen_canonical:
                 new_canon = f"{new_canon}#{sha256_text(orig_canon)[:8]}"
@@ -222,10 +278,10 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
                    WHERE entity_id=?""",
                 (
                     new_canon,
-                    redact_pii_text(row["display_value"]),
-                    redact_pii_json(row["aliases_json"]),
-                    redact_pii_json(row["raw_values_json"]),
-                    redact_pii_json(row["metadata_json"]),
+                    new_display,
+                    redact_pii_json(row["aliases_json"], person_names=person_names),
+                    redact_pii_json(row["raw_values_json"], person_names=person_names),
+                    redact_pii_json(row["metadata_json"], person_names=person_names),
                     row["entity_id"],
                 ),
             )
@@ -235,7 +291,7 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
             "SELECT rowid, investigation_id, alias_key FROM entity_aliases ORDER BY rowid"
         ).fetchall():
             orig_alias = row["alias_key"]
-            new_alias = redact_pii_text(orig_alias)
+            new_alias = redact_pii_text(orig_alias, person_names=person_names)
             akey = (row["investigation_id"], new_alias)
             if akey in seen_aliases:
                 new_alias = f"{new_alias}#{sha256_text(orig_alias)[:8]}"
@@ -250,20 +306,31 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
         for row in conn.execute("SELECT claim_id, object_literal FROM claims WHERE object_literal IS NOT NULL").fetchall():
             conn.execute(
                 "UPDATE claims SET object_literal=? WHERE claim_id=?",
-                (redact_pii_json(row["object_literal"]), row["claim_id"]),
+                (redact_pii_json(row["object_literal"], person_names=person_names), row["claim_id"]),
             )
 
         for row in conn.execute("SELECT rowid, snippet FROM claim_artifacts").fetchall():
             conn.execute(
                 "UPDATE claim_artifacts SET snippet=? WHERE rowid=?",
-                (redact_pii_text(row["snippet"]), row["rowid"]),
+                (redact_pii_text(row["snippet"], person_names=person_names), row["rowid"]),
             )
+
+        if _table_exists(conn, "contradictions"):
+            for row in conn.execute("SELECT contradiction_id, resolution_note FROM contradictions").fetchall():
+                if row["resolution_note"]:
+                    conn.execute(
+                        "UPDATE contradictions SET resolution_note=? WHERE contradiction_id=?",
+                        (
+                            redact_pii_text(row["resolution_note"], person_names=person_names),
+                            row["contradiction_id"],
+                        ),
+                    )
 
         for row in conn.execute("SELECT rowid, error_message FROM execution_ledger").fetchall():
             if row["error_message"]:
                 conn.execute(
                     "UPDATE execution_ledger SET error_message=? WHERE rowid=?",
-                    (redact_pii_text(row["error_message"]), row["rowid"]),
+                    (redact_pii_text(row["error_message"], person_names=person_names), row["rowid"]),
                 )
 
         for row in conn.execute(
@@ -272,9 +339,9 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
             conn.execute(
                 "UPDATE hypotheses SET question=?, rationale=?, closing_note=? WHERE hypothesis_id=?",
                 (
-                    redact_pii_text(row["question"]),
-                    redact_pii_text(row["rationale"]),
-                    redact_pii_text(row["closing_note"]),
+                    redact_pii_text(row["question"], person_names=person_names),
+                    redact_pii_text(row["rationale"], person_names=person_names),
+                    redact_pii_text(row["closing_note"], person_names=person_names),
                     row["hypothesis_id"],
                 ),
             )
@@ -282,7 +349,7 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
         for row in conn.execute("SELECT rowid, record_json FROM iterations").fetchall():
             conn.execute(
                 "UPDATE iterations SET record_json=? WHERE rowid=?",
-                (redact_pii_json(row["record_json"]), row["rowid"]),
+                (redact_pii_json(row["record_json"], person_names=person_names), row["rowid"]),
             )
 
         if _table_exists(conn, "ai_insights"):
@@ -290,8 +357,8 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
                 conn.execute(
                     "UPDATE ai_insights SET summary=?, payload_json=? WHERE insight_id=?",
                     (
-                        redact_pii_text(row["summary"]),
-                        redact_pii_json(row["payload_json"]),
+                        redact_pii_text(row["summary"], person_names=person_names),
+                        redact_pii_json(row["payload_json"], person_names=person_names),
                         row["insight_id"],
                     ),
                 )
@@ -299,6 +366,7 @@ def _scrub_sqlite_copy(db_path: Path) -> None:
         conn.execute("COMMIT")
         # Rebuild database pages so scrubbed PII cannot linger in SQLite freelist pages.
         conn.execute("VACUUM")
+        return person_names
     finally:
         conn.close()
 
@@ -320,15 +388,20 @@ def export_case_bundle(
     out_path: Path | str | None = None,
     *,
     redact_pii: bool = False,
+    keep_stripped_media: bool = False,
     investigations_dir: Path | str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Export an investigation into a self-contained, SHA-256-verified ``.osintcase.zip``."""
+    from hub.tools.visual_harvester import strip_image_metadata
+
     tid = _validate_target_id(target_id)
     case_dir = _resolve_export_case_dir(state_root, tid, investigations_dir=investigations_dir)
     src_db = case_dir / "erkg.sqlite3"
     if not src_db.is_file():
         raise FileNotFoundError(f"Missing erkg.sqlite3 for {tid!r}")
 
+    omitted_media_count = 0
+    stripped_media_count = 0
     with tempfile.TemporaryDirectory(prefix="osint_bundle_export_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         staged_db = tmp_path / "erkg.sqlite3"
@@ -343,8 +416,9 @@ def export_case_bundle(
             dst_conn.close()
             src_conn.close()
 
+        person_names: tuple[str, ...] = ()
         if redact_pii:
-            _scrub_sqlite_copy(staged_db)
+            person_names = _scrub_sqlite_copy(staged_db)
 
         db_bytes = staged_db.read_bytes()
         files_manifest: dict[str, dict[str, Any]] = {
@@ -365,7 +439,7 @@ def export_case_bundle(
                 raw_bytes = child.read_bytes()
                 if redact_pii and child.suffix.lower() in _TEXT_RAW_EXTENSIONS:
                     text = raw_bytes.decode("utf-8", errors="replace")
-                    raw_bytes = redact_pii_text(text).encode("utf-8")
+                    raw_bytes = redact_pii_text(text, person_names=person_names).encode("utf-8")
                 arc_name = f"raw/{child.name}"
                 files_manifest[arc_name] = {
                     "sha256": _sha256_bytes(raw_bytes),
@@ -382,7 +456,17 @@ def export_case_bundle(
                     continue
                 if child.suffix.lower() not in _SAFE_MEDIA_EXTENSIONS:
                     continue
+                if redact_pii and not keep_stripped_media:
+                    omitted_media_count += 1
+                    continue
                 media_bytes = child.read_bytes()
+                if redact_pii and keep_stripped_media:
+                    try:
+                        media_bytes = strip_image_metadata(media_bytes)
+                        stripped_media_count += 1
+                    except ValueError:
+                        omitted_media_count += 1
+                        continue
                 arc_name = f"media/{child.name}"
                 files_manifest[arc_name] = {
                     "sha256": _sha256_bytes(media_bytes),
@@ -407,6 +491,9 @@ def export_case_bundle(
             "target_id": tid,
             "exported_at": utc_now(),
             "redacted": bool(redact_pii),
+            "keep_stripped_media": bool(keep_stripped_media),
+            "omitted_media_count": omitted_media_count,
+            "stripped_media_count": stripped_media_count,
             "files": files_manifest,
         }
         manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
@@ -687,6 +774,15 @@ def import_case_bundle(
                 raise ValueError(f"SHA-256 verification failed for {rel_path!r}")
             if int(meta.get("size", -1)) != actual_size:
                 raise ValueError(f"Byte size verification failed for {rel_path!r}")
+            if rel_path.startswith("media/"):
+                from hub.tools.visual_harvester import MAX_VISUAL_BYTES, validate_image_bytes
+
+                raw_media = (staged_case / rel_path).read_bytes()
+                if len(raw_media) > MAX_VISUAL_BYTES:
+                    raise ValueError(f"Media entry exceeds MAX_VISUAL_BYTES: {rel_path!r}")
+                ok, reason, _fmt, _ext = validate_image_bytes(raw_media)
+                if not ok:
+                    raise ValueError(f"Invalid media image {rel_path!r}: {reason}")
 
         manifest_path.unlink(missing_ok=True)
 

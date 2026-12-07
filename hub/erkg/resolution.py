@@ -275,7 +275,22 @@ def normalize_username(value: str) -> str:
     return candidate if is_valid_username(candidate) else ""
 
 
-def normalize_phone(value: str) -> str:
+_REGION_COUNTRY_CODES: dict[str, tuple[str, bool]] = {
+    "AZ": ("994", True),
+    "GB": ("44", True),
+    "UK": ("44", True),
+    "DE": ("49", True),
+    "TR": ("90", True),
+    "AE": ("971", True),
+    "JP": ("81", True),
+    "FR": ("33", True),
+    "NL": ("31", True),
+    "US": ("1", False),
+    "CA": ("1", False),
+}
+
+
+def normalize_phone(value: str, *, default_region: Optional[str] = None) -> str:
     text = _nfkc(value).strip()
     has_plus = text.startswith("+")
     digits = re.sub(r"\D", "", text)
@@ -286,10 +301,20 @@ def normalize_phone(value: str) -> str:
     # Generic international prefix 00...
     if text.startswith("00") and len(digits) > 2:
         return f"+{digits[2:]}"
-    # Local Azerbaijani 10-digit mobile numbers (050/051/055/070/077/099/010).
-    if len(digits) == 10 and digits[:3] in {
-            "050", "051", "055", "070", "077", "099", "010"}:
-        return f"+994{digits[1:]}"
+    if default_region:
+        spec = _REGION_COUNTRY_CODES.get(default_region.strip().upper())
+        if spec is not None:
+            dial_code, strip_zero = spec
+            if strip_zero and len(digits) >= 9:
+                if digits.startswith("0") and len(digits) >= 10:
+                    return f"+{dial_code}{digits[1:]}"
+                if not digits.startswith("0") and len(digits) == 9:
+                    return f"+{dial_code}{digits}"
+            elif not strip_zero:
+                if len(digits) == 10:
+                    return f"+{dial_code}{digits}"
+                if len(digits) == 11 and digits.startswith(dial_code):
+                    return f"+{digits}"
     return digits
 
 
@@ -385,6 +410,10 @@ def normalize_credential(value: str) -> str:
     return _nfkc(value).strip()
 
 
+def normalize_vulnerability(value: str) -> str:
+    return _clean_ws(_nfkc(value))
+
+
 _NORMALIZERS = {
     EntityType.PERSON: normalize_person,
     EntityType.USERNAME: normalize_username,
@@ -405,11 +434,19 @@ _NORMALIZERS = {
     EntityType.PORT: normalize_port,
     EntityType.LOCATION: normalize_location,
     EntityType.URL: normalize_url,
+    EntityType.VULNERABILITY: normalize_vulnerability,
 }
 
 
-def normalize_value(entity_type: EntityType | str, raw_value: str) -> str:
+def normalize_value(
+    entity_type: EntityType | str,
+    raw_value: str,
+    *,
+    default_region: Optional[str] = None,
+) -> str:
     etype = EntityType.coerce(entity_type)
+    if etype == EntityType.PHONE:
+        return normalize_phone(str(raw_value), default_region=default_region)
     return _NORMALIZERS[etype](str(raw_value))
 
 
@@ -562,12 +599,13 @@ def derive_entity_drafts(entity_type: EntityType | str, raw_value: str,
                     EntityType.DOMAIN, host, {"role": "repository_host"}))
             elif primary.entity_type == EntityType.SOCIAL_PROFILE:
                 handle = primary.metadata.get("handle") or ""
-                if handle:
-                    drafts.append(_draft(EntityType.USERNAME, handle, derived_from=raw,
+                norm_h = normalize_username(handle) if handle else ""
+                if norm_h:
+                    drafts.append(_draft(EntityType.USERNAME, norm_h, derived_from=raw,
                                          metadata={"role": "profile_handle"}))
                     relations.append(RelationDraft(
                         EntityType.SOCIAL_PROFILE, raw, EdgeType.HAS_USERNAME,
-                        EntityType.USERNAME, handle, {"role": "profile_handle"}))
+                        EntityType.USERNAME, norm_h, {"role": "profile_handle"}))
             return drafts, relations
 
         # ── Hostnames: classify Domain vs Subdomain, derive the parent ──
@@ -663,11 +701,12 @@ def derive_entity_drafts(entity_type: EntityType | str, raw_value: str,
                              aliases=aliases)
             drafts.append(profile)
             handle = profile.canonical_value.split("/", 1)[-1]
-            if handle and handle != profile.canonical_value:
-                drafts.append(_draft(EntityType.USERNAME, handle, derived_from=raw))
+            norm_h = normalize_username(handle) if handle else ""
+            if norm_h and handle != profile.canonical_value:
+                drafts.append(_draft(EntityType.USERNAME, norm_h, derived_from=raw))
                 relations.append(RelationDraft(
                     EntityType.SOCIAL_PROFILE, raw, EdgeType.HAS_USERNAME,
-                    EntityType.USERNAME, handle))
+                    EntityType.USERNAME, norm_h))
             return drafts, relations
 
         # ── Default: single normalized draft ──

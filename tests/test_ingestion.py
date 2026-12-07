@@ -1,9 +1,7 @@
 """Evidence ingestion tests — deterministic Normalize/Correlate stage."""
 
-import pytest
 
 from hub.erkg.ingestion import EvidenceIngestor, IngestResult, invocation_hash
-from hub.erkg.store import ERKGStore
 from hub.models import (
     EntityType,
     EpistemicStatus,

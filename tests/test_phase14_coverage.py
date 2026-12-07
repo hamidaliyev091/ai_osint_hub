@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
@@ -18,7 +17,7 @@ from hub.models import (
     utc_now,
     param_hash,
 )
-from hub.tools import capabilities, cooldown
+from hub.tools import cooldown
 from hub.tools.cooldown import (
     RATE_LIMIT_COOLDOWN_SEC,
     cooled_tool_ids,

@@ -20,11 +20,11 @@ from hub.erkg.store import ERKGStore
 from hub.models import (
     Claim,
     Entity,
+    EntityType,
     EpistemicStatus,
     EvidenceArtifact,
     ExecutionStatus,
     HypothesisStatus,
-    InvestigationState,
     SCHEMA_VERSION,
     utc_now,
 )
@@ -282,6 +282,62 @@ def build_dossier(store: ERKGStore, target_id: str, *,
         except Exception:  # noqa: BLE001 - optional AI table must not break dossier
             ai_insights = []
 
+    vulnerabilities: list[dict[str, Any]] = []
+    vuln_edges = [
+        rel for rel in relationships if rel.get("predicate") == "HAS_VULNERABILITY"
+    ]
+    for ent in entities:
+        if ent.type == EntityType.VULNERABILITY:
+            ent_claims = claims_by_subject.get(ent.entity_id, [])
+            best_claim = ent_claims[0] if ent_claims else None
+            attrs = {}
+            for c in ent_claims:
+                if c.predicate.startswith("HAS_ATTRIBUTE:") and c.object_literal is not None:
+                    attrs[c.predicate.split(":", 1)[1]] = _safe(c.object_literal, 200)
+            vulnerabilities.append({
+                "entity_id": ent.entity_id,
+                "value": _safe(ent.canonical_value, 200),
+                "display_value": _safe(ent.display_value, 200),
+                "severity": str(attrs.get("severity") or (ent.metadata or {}).get("severity") or "info"),
+                "template_id": str(attrs.get("template_id") or (ent.metadata or {}).get("template_id") or ""),
+                "matched_at": str(attrs.get("matched_at") or (ent.metadata or {}).get("matched_at") or ""),
+                "status": best_claim.status.value if best_claim else EpistemicStatus.SINGLE_SOURCE_LEAD.value,
+                "confidence": round(best_claim.confidence, 3) if best_claim else 0.5,
+                "artifact_ids": list(best_claim.artifact_ids) if best_claim else ([ent.created_by_artifact] if ent.created_by_artifact else []),
+            })
+    for rel in vuln_edges:
+        subj_val = _safe((rel.get("subject") or {}).get("value", ""), 160)
+        obj_id = (rel.get("object") or {}).get("entity_id")
+        for v in vulnerabilities:
+            if v["entity_id"] == obj_id and subj_val and subj_val not in v.get("affected_targets", []):
+                v.setdefault("affected_targets", []).append(subj_val)
+
+    visual_assets: list[dict[str, Any]] = []
+    for ent in entities:
+        meta = dict(ent.metadata or {})
+        if not (meta.get("media_asset") or meta.get("media_file") or (ent.type == EntityType.URL and (meta.get("phash") or meta.get("dhash")))):
+            continue
+        gps = meta.get("gps")
+        visual_assets.append({
+            "entity_id": ent.entity_id,
+            "filename": _safe(meta.get("filename") or meta.get("media_file") or "", 160),
+            "source_tool": _safe(meta.get("source_tool") or meta.get("source_label") or "", 60),
+            "sha256": str(meta.get("sha256") or (ent.canonical_value if ent.type == EntityType.HASH else "")),
+            "phash": str(meta.get("phash") or ""),
+            "dhash": str(meta.get("dhash") or ""),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "has_gps": bool(meta.get("has_gps") or gps),
+            "gps_coords": _safe((gps or {}).get("coords") if isinstance(gps, dict) else "", 80),
+            "ocr_text": _safe(meta.get("ocr_text") or "", 500),
+            "clip_embedding_available": bool(meta.get("clip_embedding") or meta.get("clip_embedding_available")),
+            "injection_detected": bool(meta.get("injection_detected")),
+            "artifact_ids": [ent.created_by_artifact] if ent.created_by_artifact else [],
+        })
+
+    from hub.erkg.analytics import correlate_visual_assets
+    visual_correlations = correlate_visual_assets(graph)
+
     return {
         "dossier_version": DOSSIER_VERSION,
         "schema_version": SCHEMA_VERSION,
@@ -308,6 +364,8 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "relationship_count": len(relationships),
             "artifact_count": len(artifacts),
             "contradiction_count": len(contradictions),
+            "vulnerability_count": len(vulnerabilities),
+            "visual_asset_count": len(visual_assets),
             "ledger_statuses": ledger_status_counts,
             "hypothesis_statuses": hypothesis_status_counts,
             "graph": graph.summary(),
@@ -332,6 +390,9 @@ def build_dossier(store: ERKGStore, target_id: str, *,
                           for tool, counts in sorted(tool_activity.items())},
         "provenance_artifacts": [_artifact_summary(artifact) for artifact in artifacts],
         "ai_insights": ai_insights,
+        "vulnerabilities": vulnerabilities,
+        "visual_assets": visual_assets,
+        "visual_correlations": visual_correlations,
     }
 
 
@@ -608,6 +669,57 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    vulnerabilities = dossier.get("vulnerabilities") or []
+    if vulnerabilities:
+        lines += [
+            "## 9. Security & Vulnerability Findings",
+            "",
+            "| Finding | Severity | Status | Affected targets | Evidence |",
+            "|---|---|---|---|---|",
+        ]
+        for vuln in vulnerabilities:
+            targets = ", ".join(_md_value(t, 60) for t in (vuln.get("affected_targets") or [])[:5]) or _md_value(vuln.get("matched_at") or "—", 60)
+            lines.append(
+                f"| `{_md_value(vuln.get('value'), 80)}` | {_md_value(vuln.get('severity', 'info'), 20)} "
+                f"| {vuln.get('status')} | {targets} | {_cite(vuln.get('artifact_ids') or [])} |"
+            )
+        lines.append("")
+
+    visual_assets = dossier.get("visual_assets") or []
+    visual_corr = dossier.get("visual_correlations") or []
+    if visual_assets or visual_corr:
+        lines += ["## 10. Visual Forensics & Image Correlation", ""]
+        if visual_assets:
+            lines += [
+                "| Asset | SHA-256 | pHash | GPS | OCR / Signals | Evidence |",
+                "|---|---|---|---|---|---|",
+            ]
+            for asset in visual_assets[:50]:
+                gps_txt = _md_value(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 40)
+                sig_txt = _md_value(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 80)
+                lines.append(
+                    f"| `{_md_value(asset.get('filename') or asset.get('entity_id'), 60)}` "
+                    f"| `{str(asset.get('sha256', ''))[:12]}…` "
+                    f"| `{_md_value(asset.get('phash') or '—', 20)}` "
+                    f"| {gps_txt} | {sig_txt} | {_cite(asset.get('artifact_ids') or [])} |"
+                )
+            lines.append("")
+        if visual_corr:
+            lines += [
+                "### Visual similarity leads (requires verification)",
+                "",
+                "> Perceptual hash and CLIP similarity clusters are investigative leads only.",
+                "",
+            ]
+            for corr in visual_corr[:30]:
+                match_types = ", ".join(corr.get("match_types") or [])
+                lines.append(
+                    f"- `{_md_value(corr.get('cluster_id'), 40)}` ({match_types}): "
+                    f"{len(corr.get('entity_ids') or [])} asset(s) — "
+                    f"max score={corr.get('max_score', 0.0)}"
+                )
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -637,6 +749,7 @@ def render_html(dossier: dict[str, Any]) -> str:
     parts: list[str] = []
     head = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Intelligence Dossier — __TARGET__</title>
 <style>
@@ -1069,6 +1182,49 @@ footer {{
                 parts.append(f'<div class="artifact">Cited artifacts: {cites}</div>')
             parts.append("</div>")
         parts.append("</div>")
+
+    vulnerabilities = dossier.get("vulnerabilities") or []
+    if vulnerabilities:
+        parts.append("<h2>9. Security &amp; Vulnerability Findings</h2>")
+        parts.append("<table><tr><th>Finding</th><th>Severity</th><th>Status</th><th>Targets</th><th>Evidence</th></tr>")
+        for vuln in vulnerabilities:
+            targets = ", ".join(_h(t, 80) for t in (vuln.get("affected_targets") or [])[:5]) or _h(vuln.get("matched_at") or "—", 80)
+            cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (vuln.get("artifact_ids") or [])[:8])
+            parts.append(
+                f"<tr><td><code>{_h(vuln.get('value'), 120)}</code></td>"
+                f"<td>{_h(vuln.get('severity', 'info'), 24)}</td>"
+                f"<td><span class=\"badge {_h(vuln.get('status'))}\">{_h(vuln.get('status'))}</span></td>"
+                f"<td>{targets}</td><td>{cites}</td></tr>"
+            )
+        parts.append("</table>")
+
+    visual_assets = dossier.get("visual_assets") or []
+    visual_corr = dossier.get("visual_correlations") or []
+    if visual_assets or visual_corr:
+        parts.append("<h2>10. Visual Forensics &amp; Image Correlation</h2>")
+        if visual_assets:
+            parts.append("<table><tr><th>Asset</th><th>SHA-256</th><th>pHash</th><th>GPS</th><th>OCR / Signals</th><th>Evidence</th></tr>")
+            for asset in visual_assets[:50]:
+                gps_txt = _h(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 60)
+                sig_txt = _h(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 120)
+                cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (asset.get("artifact_ids") or [])[:6])
+                parts.append(
+                    f"<tr><td><code>{_h(asset.get('filename') or asset.get('entity_id'), 80)}</code></td>"
+                    f"<td><code>{_h(str(asset.get('sha256', ''))[:16])}…</code></td>"
+                    f"<td><code>{_h(asset.get('phash') or '—', 20)}</code></td>"
+                    f"<td>{gps_txt}</td><td>{sig_txt}</td><td>{cites}</td></tr>"
+                )
+            parts.append("</table>")
+        if visual_corr:
+            parts.append('<p class="muted">Visual similarity correlations (pHash / CLIP cosine) are investigative leads requiring analyst verification.</p><ul>')
+            for corr in visual_corr[:30]:
+                types_txt = ", ".join(corr.get("match_types") or [])
+                parts.append(
+                    f"<li><code>{_h(corr.get('cluster_id'), 40)}</code> ({_h(types_txt, 60)}) — "
+                    f"{_h(len(corr.get('entity_ids') or []))} asset(s) · "
+                    f"max score={_h(corr.get('max_score', 0.0))}</li>"
+                )
+            parts.append("</ul>")
 
     parts.append(f"<footer>{_h(DOSSIER_VERSION)} · generated {_h(generated_at)}</footer>")
     parts.append("</main></body></html>")

@@ -74,7 +74,7 @@ class EvidenceIngestor:
         result = IngestResult(warnings=list(parse_output.warnings))
         before_claims = self.store.count_claims(investigation_id)
         before_contradictions = len(self.store.list_contradictions(investigation_id))
-        accepted = {EntityType.coerce(t) for t in accepted_types}
+        _ = accepted_types
 
         for candidate in parse_output.entities:
             try:
@@ -289,9 +289,12 @@ class EvidenceIngestor:
             snippet=relation.evidence or f"{subject.canonical_value} "
                                          f"{relation.predicate.value} {obj.canonical_value}",
         )
-        self._ingest_attributes(investigation_id, obj, _relation_attributes(relation),
-                                artifact_id=artifact_id, tool_id=tool_id,
-                                timestamp=timestamp)
+        if relation.object_type not in {
+            EntityType.SERVICE, EntityType.ORGANIZATION, EntityType.DOMAIN, EntityType.LOCATION
+        }:
+            self._ingest_attributes(investigation_id, obj, _relation_attributes(relation),
+                                    artifact_id=artifact_id, tool_id=tool_id,
+                                    timestamp=timestamp)
         return self.store.count_claims(investigation_id) > before
 
     # ── internals ──────────────────────────────────────────────────

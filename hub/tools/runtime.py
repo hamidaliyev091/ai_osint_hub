@@ -30,6 +30,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 from hub.models import (
@@ -445,11 +446,46 @@ class ToolRuntime:
             scratch_dir = tempfile.mkdtemp(prefix=f"ai_osint_hub_{capability.tool_id}_")
         self._temp_dirs.add(scratch_dir)
         try:
+            resolved_params = dict(params)
+            if capability.tool_id in {"gobuster", "ffuf_fuzz"}:
+                raw_url = str(resolved_params.get("url") or "").strip()
+                if raw_url and "://" not in raw_url:
+                    raw_url = f"https://{raw_url}"
+                if capability.tool_id == "ffuf_fuzz" and raw_url and "FUZZ" not in raw_url:
+                    raw_url = raw_url.rstrip("/") + "/FUZZ"
+                if raw_url:
+                    resolved_params["url"] = raw_url
+                if not resolved_params.get("wordlist"):
+                    default_wl = (
+                        Path(__file__).resolve().parents[1]
+                        / "static" / "wordlists" / "common_web.txt"
+                    )
+                    if default_wl.is_file():
+                        resolved_params["wordlist"] = str(default_wl)
+            elif capability.tool_id == "hashcat" and resolved_params.get("hash"):
+                raw_hash = str(resolved_params["hash"]).strip()
+                if not Path(raw_hash).is_file():
+                    hash_file = Path(scratch_dir) / "hashes.txt"
+                    hash_file.write_text(raw_hash + "\n", encoding="utf-8")
+                    resolved_params["hash"] = str(hash_file)
             try:
-                logical_argv = capabilities.build_argv(capability, params)
+                logical_argv = capabilities.build_argv(capability, resolved_params)
             except Exception as exc:  # noqa: BLE001
                 return _Outcome(ExecutionStatus.ERROR, ErrorCode.SPAWN_ERROR,
                                 error_message=f"failed to build argv: {type(exc).__name__}: {exc}")
+            if capability.tool_id == "nuclei_scan" and "-t" not in logical_argv:
+                for tpl_candidate in (
+                    os.environ.get("AI_OSINT_HUB_NUCLEI_TEMPLATES", ""),
+                    str(Path.home() / "nuclei-templates"),
+                    str(capabilities.tool_home("nuclei_scan") / "nuclei-templates"),
+                ):
+                    if tpl_candidate and Path(tpl_candidate).is_dir():
+                        logical_argv.extend(["-t", str(Path(tpl_candidate))])
+                        break
+            try:
+                capabilities.tool_home(capability.tool_id).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
             # Resolve via managed bins -> PATH -> WSL2 bridge -> managed wrapper.
             resolved = locator.resolve_tool(capability.tool_id, logical_argv[0])
             if not resolved.available:

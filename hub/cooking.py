@@ -10,6 +10,16 @@ Structured into 4 sections for future split:
 import re
 from typing import Optional
 
+from hub.extractors import (
+    _DOMAIN_RE,
+    _EMAIL_RE,
+    extract_domains,
+    extract_emails,
+    extract_phones,
+    extract_urls,
+    extract_usernames_from_urls,
+)
+
 
 # ═══════════════════════════════════════════════════════════
 # SECTION 1: Parse
@@ -31,34 +41,6 @@ _INTEREST_KEYWORDS = [
 
 _SUFFIX_PATTERN = re.compile(r'\b(\d{2,4})\b')
 
-_EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
-_DOMAIN_RE = re.compile(r'\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b')
-_URL_RE = re.compile(r'https?://[^\s<>"]+')
-_PHONE_CANDIDATE_RE = re.compile(r'(?<![\w])\+?\d[\d\s().-]{6,}\d(?![\w])')
-
-
-def extract_phones(text: str) -> list[str]:
-    """Extract plausible phone numbers (E.164-ish) from arbitrary text.
-
-    Requires either an explicit ``+`` prefix with 8-15 digits or a bare number
-    with 10-15 digits, which avoids matching years, IDs and timestamps.
-    """
-    results: set[str] = set()
-    for match in _PHONE_CANDIDATE_RE.finditer(text or ""):
-        raw = match.group(0).strip()
-        digits = re.sub(r"\D", "", raw)
-        has_plus = raw.startswith("+")
-        if not ((has_plus and 8 <= len(digits) <= 15)
-                or (not has_plus and 10 <= len(digits) <= 15)):
-            continue
-        # Reject obvious dates (yyyy-mm-dd / dd-mm-yyyy) rather than phone-like
-        # groupings such as "(415) 555-2671".
-        if (re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", raw)
-                or re.fullmatch(r"\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}", raw)):
-            continue
-        results.add(("+" if has_plus else "") + digits)
-    return sorted(results)
-
 
 def parse_raw_input(text: str) -> dict:
     """Extract structured entities from messy NL.
@@ -66,14 +48,13 @@ def parse_raw_input(text: str) -> dict:
     Returns {persons, interests, numeric_suffixes, associations, emails, domains}
     """
     text_lower = text.lower()
-    words = set(text_lower.replace(",", " ").replace(".", " ").split())
+    words = set(re.findall(r"[^\W\d_]+", text_lower, re.UNICODE))
 
-    # Persons: known names found in text
+    # Persons: whole-word known names found in text (never substring matches).
     persons = []
     for name in _COMMON_NAMES:
-        if name in words or name in text_lower:
-            # Avoid duplicates from word boundaries
-            if not any(p["name"] == name for p in persons):
+        if name in words:
+            if not any(p["name"].lower() == name for p in persons):
                 persons.append({"name": name.capitalize(), "confidence": 0.8})
 
     # Numeric suffixes
@@ -132,9 +113,9 @@ def parse_raw_input(text: str) -> dict:
                      "toyota", "honda", "ford", "bmw", "audi", "tesla", "nissan",
                      "apple", "google", "amazon", "microsoft", "samsung", "sony",
                      # Non-name words that appear in NL input (prevent username extraction)
-                     "tibb", "universiteti", "universitet", "studying", "university",
-                     "college", "school", "medical", "hospital", "clinic",
-                     "years", "year", "old", "lives", "living", "located"}
+                     "studying", "university", "college", "school", "medical",
+                     "hospital", "clinic", "years", "year", "old", "lives",
+                     "living", "located"}
     # Also exclude common dictionary words 4+ chars (won't be usernames)
     _dictionary_words = {"love", "life", "time", "work", "home", "food", "music",
                          "movie", "book", "game", "sport", "travel", "photo",
@@ -172,51 +153,7 @@ def parse_raw_input(text: str) -> dict:
     }
 
 
-# ── Entity Extraction from Raw Tool Output ────────────
-
-def extract_emails(text: str) -> list[str]:
-    """Extract email addresses from arbitrary text."""
-    return list(set(_EMAIL_RE.findall(text)))
-
-
-def extract_domains(text: str) -> list[str]:
-    """Extract domain names from arbitrary text."""
-    return list(set(
-        d for d in _DOMAIN_RE.findall(text)
-        if re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', d)
-        and not d.startswith(("http://", "https://"))
-    ))
-
-
-def extract_urls(text: str) -> list[str]:
-    """Extract URLs from arbitrary text."""
-    return list(set(_URL_RE.findall(text)))
-
-
-def extract_usernames_from_urls(urls: list[str]) -> list[dict]:
-    """Extract username hints from social media URLs.
-
-    github.com/user123 → {platform: github, username: user123}
-    """
-    platform_patterns = [
-        (r"github\.com/([a-zA-Z0-9_-]+)", "github"),
-        (r"twitter\.com/([a-zA-Z0-9_]+)", "twitter"),
-        (r"reddit\.com/u(?:ser)?/([a-zA-Z0-9_-]+)", "reddit"),
-        (r"linkedin\.com/in/([a-zA-Z0-9_-]+)", "linkedin"),
-        (r"instagram\.com/([a-zA-Z0-9_.]+)", "instagram"),
-        (r"facebook\.com/([a-zA-Z0-9.]+)", "facebook"),
-        (r"youtube\.com/@?([a-zA-Z0-9_-]+)", "youtube"),
-        (r"tiktok\.com/@([a-zA-Z0-9_.]+)", "tiktok"),
-        (r"chess\.com/member/([a-zA-Z0-9_-]+)", "chess"),
-        (r"spotify\.com/user/([a-zA-Z0-9_-]+)", "spotify"),
-    ]
-    results = []
-    for url in urls:
-        for pattern, platform in platform_patterns:
-            m = re.search(pattern, url, re.IGNORECASE)
-            if m:
-                results.append({"platform": platform, "username": m.group(1).lower()})
-    return results
+# ── Entity Extraction from Raw Tool Output (via hub.extractors) ──
 
 
 # ═══════════════════════════════════════════════════════════
@@ -399,7 +336,7 @@ def can_expand(entity: dict) -> bool:
 
 
 # Configurable suffix variants for username expansion (P2-7)
-_USERNAME_EXPANSION_SUFFIXES = ["1", "123", "007", "091", "99", "0", "official", "real"]
+_USERNAME_EXPANSION_SUFFIXES = ["1", "123", "007", "99", "0", "official", "real"]
 
 
 def expand_hypotheses(new_entities: list[dict], existing_graph=None) -> list[dict]:

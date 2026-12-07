@@ -13,17 +13,14 @@ from hub.intake import EMAIL_DERIVED_DOMAIN, MultiClueIntake
 from hub.investigation.engine import InvestigationEngine
 from hub.investigation.pivot import PivotScorer
 from hub.models import (
-    EdgeType,
     EntityType,
     ErrorCode,
     ExecutionStatus,
     InvocationSpec,
-    ParameterSpec,
     ScopeConfig,
     ToolCapability,
     ToolRunResult,
     utc_now,
-    param_hash,
 )
 from hub.tools import capabilities as cap_registry
 from tests import support
@@ -76,6 +73,13 @@ class TestLocationSemantics:
         located = [claim for claim in store.list_claims(support.DEFAULT_INV)
                    if claim.predicate == "LOCATED_IN"]
         assert located
+        # "seed" guides investigation but never counts as independent collector corroboration.
+        assert located[0].status.value == "SINGLE_SOURCE_LEAD"
+        # Adding a second independent collector upgrades the claim cleanly.
+        support.claim(store, person.entity_id, "LOCATED_IN",
+                      object_id=az.entity_id, tools=("sherlock",))
+        located = [claim for claim in store.list_claims(support.DEFAULT_INV)
+                   if claim.predicate == "LOCATED_IN"]
         assert located[0].status.value in {"CONFIRMED", "CORROBORATED"}
         assert store.list_contradictions(support.DEFAULT_INV) == []
 

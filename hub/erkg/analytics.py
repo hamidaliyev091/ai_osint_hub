@@ -730,6 +730,141 @@ def diff_investigations(
     }
 
 
+def _cosine_similarity(vec_a: Any, vec_b: Any) -> Optional[float]:
+    if not isinstance(vec_a, list) or not isinstance(vec_b, list):
+        return None
+    if len(vec_a) < 8 or len(vec_a) != len(vec_b):
+        return None
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for a, b in zip(vec_a, vec_b):
+        try:
+            fa = float(a)
+            fb = float(b)
+        except (TypeError, ValueError):
+            return None
+        dot += fa * fb
+        norm_a += fa * fa
+        norm_b += fb * fb
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return None
+    return dot / ((norm_a ** 0.5) * (norm_b ** 0.5))
+
+
+def correlate_visual_assets(
+    graph: GraphView,
+    *,
+    max_hamming: int = 6,
+    min_clip_cosine: float = 0.82,
+) -> list[dict[str, Any]]:
+    """Correlate visual assets via exact SHA-256, pHash/dHash, and CLIP cosine similarity.
+
+    Explicitly tags ``match_type`` (``exact_sha256``, ``perceptual_hash``,
+    ``clip_visual_similarity``) and marks similarity matches as investigative
+    leads only — never identity proof.
+    """
+    hash_signals = _entity_hash_signals(graph)
+    visual_signals: dict[str, dict[str, Any]] = {}
+    for eid, entity in graph.entities.items():
+        meta = entity.metadata or {}
+        entry = dict(hash_signals.get(eid) or {})
+        sha = str(meta.get("sha256") or (entity.canonical_value if entity.type == EntityType.HASH and len(entity.canonical_value) == 64 else "")).strip().lower()
+        if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+            entry["sha256"] = sha
+        clip = meta.get("clip_embedding")
+        if isinstance(clip, list) and len(clip) >= 8:
+            entry["clip_embedding"] = clip
+        if entry:
+            visual_signals[eid] = entry
+
+    eids = sorted(visual_signals)
+    if len(eids) < 2:
+        return []
+
+    parent = {eid: eid for eid in eids}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    pair_matches: list[dict[str, Any]] = []
+    for i in range(len(eids)):
+        for j in range(i + 1, len(eids)):
+            a, b = eids[i], eids[j]
+            sa, sb = visual_signals[a], visual_signals[b]
+            reasons: list[dict[str, Any]] = []
+            if "sha256" in sa and "sha256" in sb and sa["sha256"] == sb["sha256"]:
+                reasons.append({
+                    "match_type": "exact_sha256",
+                    "score": 1.0,
+                    "sha256": sa["sha256"],
+                })
+            for kind in ("phash", "dhash"):
+                if kind in sa and kind in sb:
+                    dist = (sa[kind][0] ^ sb[kind][0]).bit_count()
+                    if dist <= max_hamming:
+                        reasons.append({
+                            "match_type": "perceptual_hash",
+                            "kind": kind,
+                            "distance": dist,
+                            "score": round(1.0 - (dist / 64.0), 4),
+                        })
+            cos = _cosine_similarity(sa.get("clip_embedding"), sb.get("clip_embedding"))
+            if cos is not None and cos >= min_clip_cosine:
+                reasons.append({
+                    "match_type": "clip_visual_similarity",
+                    "score": round(cos, 4),
+                })
+            if reasons:
+                union(a, b)
+                pair_matches.append({
+                    "entity_a": a,
+                    "entity_b": b,
+                    "match_type": reasons[0]["match_type"],
+                    "score": max(float(r["score"]) for r in reasons),
+                    "reasons": reasons,
+                    "lead_disclaimer": "Investigative visual similarity lead only — not identity proof.",
+                })
+
+    groups: dict[str, list[str]] = {}
+    for eid in eids:
+        groups.setdefault(find(eid), []).append(eid)
+
+    clusters: list[dict[str, Any]] = []
+    for root in sorted(groups):
+        members = sorted(groups[root])
+        if len(members) < 2:
+            continue
+        member_set = set(members)
+        matches = [
+            m for m in pair_matches
+            if m["entity_a"] in member_set and m["entity_b"] in member_set
+        ]
+        match_types = sorted({r["match_type"] for m in matches for r in m["reasons"]})
+        clusters.append({
+            "cluster_id": f"vcorr_{root}",
+            "match_types": match_types,
+            "max_score": max((float(m["score"]) for m in matches), default=0.0),
+            "entity_ids": members,
+            "entities": [graph.entities[eid].summary() for eid in members],
+            "matches": matches,
+            "lead_disclaimer": "Investigative visual similarity lead only — not identity proof.",
+        })
+    clusters.sort(key=lambda c: (-len(c["entity_ids"]), -c["max_score"], c["cluster_id"]))
+    return clusters
+
+
 def analyze_graph(
     graph: GraphView,
     *,
@@ -743,6 +878,7 @@ def analyze_graph(
     communities = label_propagation_communities(graph)
     bridges = find_bridges(graph, communities=communities)
     hash_clusters = correlate_perceptual_hashes(graph)
+    visual_correlations = correlate_visual_assets(graph)
 
     top_central = sorted(
         graph.entities,
@@ -778,6 +914,7 @@ def analyze_graph(
         "articulation_points": bridges["articulation_points"],
         "bridge_edges": bridges["bridge_edges"],
         "perceptual_hash_clusters": hash_clusters,
+        "visual_correlations": visual_correlations,
         "shortest_path": path_result,
         "summary": {
             "nodes": len(graph.entities),
@@ -787,5 +924,6 @@ def analyze_graph(
             "bridge_entities": len(bridges["bridge_entities"]),
             "bridge_edges": len(bridges["bridge_edges"]),
             "perceptual_hash_clusters": len(hash_clusters),
+            "visual_correlation_clusters": len(visual_correlations),
         },
     }

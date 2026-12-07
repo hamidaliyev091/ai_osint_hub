@@ -31,6 +31,7 @@ import struct
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -408,7 +409,9 @@ def _extract_exif_and_hashes(
 
 
 def _run_local_ocr_sync(raw_bytes: bytes, timeout_sec: int) -> tuple[bool, str, str]:
-    """Run local shell-free tesseract OCR if available; never raises."""
+    """Run local shell-free tesseract OCR with scrubbed env if available; never raises."""
+    from hub.tools.runtime import scrub_environment
+
     tesseract = shutil.which("tesseract")
     if not tesseract:
         return False, "", ""
@@ -421,6 +424,7 @@ def _run_local_ocr_sync(raw_bytes: bytes, timeout_sec: int) -> tuple[bool, str, 
             [tesseract, tmp_path, "stdout"],
             shell=False,
             stdin=subprocess.DEVNULL,
+            env=scrub_environment(),
             capture_output=True,
             timeout=max(2, min(15, int(timeout_sec))),
         )
@@ -613,13 +617,77 @@ async def collect(
     timeout_sec: int,
     scope: ScopeConfig,
 ) -> BuiltinOutput:
-    """Fetch a public media URL (SSRF-guarded) and emit forensic metadata JSON."""
-    url = str((params or {}).get("url") or (params or {}).get("target") or "").strip()
+    """Fetch a public media URL (SSRF-guarded) or inspect a local file and emit metadata JSON."""
+    raw_params = params or {}
+    url = str(raw_params.get("url") or raw_params.get("target") or "").strip()
+    file_path = str(raw_params.get("file_path") or "").strip()
+
+    use_vlm_param = raw_params.get("use_vlm")
+    if use_vlm_param is None:
+        from hub.ai.config import load_ai_config
+
+        cfg = load_ai_config()
+        use_vlm = bool(cfg.enabled and cfg.vision_enabled)
+    else:
+        use_vlm = bool(use_vlm_param)
+
+    if file_path and not url:
+        local_path = Path(file_path).expanduser()
+        if local_path.is_symlink() or not local_path.is_file():
+            return BuiltinOutput(
+                exit_code=2,
+                stderr=f"media file not found: {file_path}",
+                error_message=f"media_forensics could not read local file: {file_path!r}",
+            )
+        try:
+            with local_path.open("rb") as handle:
+                raw_bytes = handle.read(MAX_MEDIA_BYTES + 1)
+        except OSError as exc:
+            return BuiltinOutput(
+                exit_code=1,
+                stderr=f"failed to read local media file: {exc}",
+                error_message=f"media_forensics could not read local file: {exc}",
+            )
+        truncated = len(raw_bytes) > MAX_MEDIA_BYTES
+        raw_bytes = raw_bytes[:MAX_MEDIA_BYTES]
+        from hub.tools.visual_harvester import validate_image_bytes
+
+        ok_img, img_reason, _, _ = validate_image_bytes(raw_bytes)
+        if not ok_img:
+            return BuiltinOutput(
+                exit_code=2,
+                stderr=f"unsupported or invalid local media file: {img_reason}",
+                error_message=f"media_forensics rejected non-media local file {local_path.name!r}: {img_reason}",
+            )
+        try:
+            payload = await asyncio.wait_for(
+                extract_media_forensics(
+                    raw_bytes,
+                    url="",
+                    content_type="",
+                    timeout_sec=timeout_sec,
+                    use_vlm=use_vlm,
+                ),
+                timeout=max(2, int(timeout_sec)),
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            msg = f"media_forensics timed out after {timeout_sec}s"
+            return BuiltinOutput(
+                exit_code=-1,
+                stderr=msg,
+                error_code=ErrorCode.TIMEOUT,
+                error_message=msg,
+            )
+        payload["file_path"] = local_path.name
+        if truncated:
+            payload["warnings"].append(f"file truncated at {MAX_MEDIA_BYTES} bytes")
+        return BuiltinOutput(stdout=json.dumps(payload, sort_keys=True), exit_code=0)
+
     if not url:
         return BuiltinOutput(
             exit_code=2,
-            stderr="missing required parameter: url",
-            error_message="media_forensics requires a non-empty 'url'",
+            stderr="missing required parameter: url or file_path",
+            error_message="media_forensics requires a non-empty 'url' or 'file_path'",
         )
     try:
         parts = urlsplit(url)
@@ -638,6 +706,7 @@ async def collect(
         )
 
     host = _http.extract_host(url)
+    has_allowlist = bool(scope is not None and (scope.allow_domains or scope.allow_ips))
     if scope is not None:
         if any(host == d.lower() or host.endswith("." + d.lower()) for d in scope.deny_domains):
             return BuiltinOutput(
@@ -646,19 +715,13 @@ async def collect(
                 error_code=ErrorCode.SCOPE_BLOCKED,
                 error_message=f"media_forensics blocked denied host {host!r}",
             )
-        if scope.allow_domains and not host_in_scope(host, scope) and scope.allow_active_recon:
-            # Passive URL analysis still respects explicit deny_domains; allow_domains
-            # does not block passive URLs unless deny-listed (matching policy.py).
-            pass
-
-    use_vlm_param = (params or {}).get("use_vlm")
-    if use_vlm_param is None:
-        from hub.ai.config import load_ai_config
-
-        cfg = load_ai_config()
-        use_vlm = bool(cfg.enabled and cfg.vision_enabled)
-    else:
-        use_vlm = bool(use_vlm_param)
+        if has_allowlist and not host_in_scope(host, scope):
+            return BuiltinOutput(
+                exit_code=-1,
+                stderr=f"out-of-scope host: {host}",
+                error_code=ErrorCode.SCOPE_BLOCKED,
+                error_message=f"media_forensics blocked host outside scope allowlist: {host!r}",
+            )
 
     async def _run() -> BuiltinOutput:
         client = _http.make_client(
@@ -667,7 +730,13 @@ async def collect(
             headers={"Accept": "image/*,*/*;q=0.8"},
         )
         async with client:
-            fetched = await _http.fetch_safe(client, url, max_bytes=MAX_MEDIA_BYTES)
+            fetched = await _http.fetch_safe(
+                client,
+                url,
+                scope=scope,
+                enforce_allowlist=has_allowlist,
+                max_bytes=MAX_MEDIA_BYTES,
+            )
         if not fetched.ok:
             return _http.failure_output("media_forensics fetch", fetched)
         if fetched.status_code in {403, 429}:

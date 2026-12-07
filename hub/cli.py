@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import socket
 import sys
 import threading
@@ -25,7 +26,7 @@ from typing import Any, Optional
 from hub.bundle import BUNDLE_EXTENSION
 from hub.service import InvestigationService
 
-CLI_VERSION = "2.1.0"
+CLI_VERSION = "2.2.0"
 
 
 def _configure_stdio() -> None:
@@ -134,6 +135,29 @@ def cmd_auth(service: InvestigationService, args) -> int:
         print("Censys: auth set censys <api_id> --censys-secret <api_secret>")
         return 0
 
+    if args.auth_action == "delete":
+        payload = service.delete_credential(args.provider)
+        if args.json:
+            _print_json(payload)
+            return 1 if _is_error(payload) else 0
+        if _is_error(payload):
+            print("ERROR: " + "; ".join(payload.get("errors", ["unknown error"])), file=sys.stderr)
+            return 1
+        print(f"✅ Deleted credential for {payload.get('provider')} (was_present={payload.get('deleted')}).")
+        return 0
+
+    if args.auth_action == "test":
+        payload = service.test_credential(args.provider)
+        if args.json:
+            _print_json(payload)
+            return 0 if payload.get("ok") else 1
+        if _is_error(payload):
+            print("ERROR: " + "; ".join(payload.get("errors", ["unknown error"])), file=sys.stderr)
+            return 1
+        marker = "✅" if payload.get("ok") else "❌"
+        print(f"{marker} {payload.get('provider')}: {payload.get('detail')}")
+        return 0 if payload.get("ok") else 1
+
     provider = args.provider
     value = args.value
     data: dict[str, str] = {}
@@ -145,6 +169,10 @@ def cmd_auth(service: InvestigationService, args) -> int:
         data["shodan_api_key"] = value
     elif provider == "hunter":
         data["hunter_api_key"] = value
+    elif provider == "serpapi":
+        data["serpapi_api_key"] = value
+    elif provider == "tineye":
+        data["tineye_api_key"] = value
     elif provider == "censys":
         data["censys_api_id"] = value
         if args.censys_secret:
@@ -183,6 +211,21 @@ def _parse_structured_seeds(args) -> Optional[dict[str, Any]]:
 
 
 def cmd_investigate(service: InvestigationService, args) -> int:
+    seed_images: Optional[list[Path]] = None
+    image_args = getattr(args, "image", None)
+    if image_args:
+        validated: list[Path] = []
+        for raw_img in image_args:
+            img_path = Path(raw_img).expanduser()
+            if not img_path.is_file():
+                err = {"status": "error", "errors": [f"seed image not found: {img_path}"]}
+                if args.json:
+                    _print_json(err)
+                else:
+                    print(f"ERROR: seed image not found: {img_path}", file=sys.stderr)
+                return 1
+            validated.append(img_path)
+        seed_images = validated
     result = service.investigate(
         args.raw_input,
         max_iterations=args.max_iterations,
@@ -192,11 +235,14 @@ def cmd_investigate(service: InvestigationService, args) -> int:
         max_concurrent_tools=args.max_concurrent,
         target_id=args.target_id,
         scope=_parse_scope(args),
+        profile=getattr(args, "profile", None),
+        default_region=getattr(args, "default_region", None),
         reflection=not args.no_reflection,
         include_report=bool(args.report),
         report_format=args.report or "md",
         out_path=args.out,
         structured_seeds=_parse_structured_seeds(args),
+        seed_images=seed_images,
     )
     if args.json:
         _print_json(result)
@@ -367,6 +413,16 @@ def _open_browser_soon(url: str) -> None:
 
 def cmd_serve(service: InvestigationService, args) -> int:
     """Launch the FastAPI AI OSINT Hub Web Workbench."""
+    host_norm = str(args.host or "127.0.0.1").strip().lower()
+    if host_norm not in {"127.0.0.1", "localhost", "::1", "[::1]"}:
+        has_token = bool((os.environ.get("AI_OSINT_HUB_API_TOKEN") or "").strip())
+        if not has_token and not getattr(args, "unsafe_no_auth", False):
+            print(
+                f"ERROR: refusing to bind web workbench to non-loopback host {args.host!r} "
+                "without AI_OSINT_HUB_API_TOKEN set (or pass --unsafe-no-auth explicitly).",
+                file=sys.stderr,
+            )
+            return 1
     try:
         from hub.web import run as run_web
     except Exception as exc:  # noqa: BLE001
@@ -420,6 +476,7 @@ def cmd_export(service: InvestigationService, args) -> int:
             args.target_id,
             out_path=out_path,
             redact_pii=bool(args.redact_pii),
+            keep_stripped_media=bool(getattr(args, "keep_stripped_media", False)),
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         err = {"status": "error", "errors": [str(exc)]}
@@ -646,12 +703,70 @@ def cmd_visuals(service: InvestigationService, args) -> int:
     return 0
 
 
+def cmd_cancel(service: InvestigationService, args) -> int:
+    result = service.cancel_investigation(args.target_id, reason=args.reason)
+    if args.json:
+        _print_json(result)
+        return 1 if _is_error(result) else 0
+    if _is_error(result):
+        print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])), file=sys.stderr)
+        return 1
+    print(
+        f"Cancelled {result['target_id']} -> "
+        f"{result.get('run_status') or result.get('status')} ({result.get('stop_reason')})"
+    )
+    return 0
+
+
+def cmd_delete(service: InvestigationService, args) -> int:
+    result = service.delete_investigation(args.target_id)
+    if args.json:
+        _print_json(result)
+        return 1 if _is_error(result) else 0
+    if _is_error(result):
+        print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])), file=sys.stderr)
+        return 1
+    print(f"Deleted investigation {result['target_id']}")
+    return 0
+
+
+def cmd_rename(service: InvestigationService, args) -> int:
+    result = service.rename_investigation(args.target_id, args.title)
+    if args.json:
+        _print_json(result)
+        return 1 if _is_error(result) else 0
+    if _is_error(result):
+        print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])), file=sys.stderr)
+        return 1
+    print(f"Renamed {result['target_id']} -> {result.get('title')}")
+    return 0
+
+
+def cmd_resolve(service: InvestigationService, args) -> int:
+    result = service.resolve_contradiction(
+        args.target_id,
+        args.contradiction_id,
+        winning_claim_id=args.winner,
+        note=args.note or "",
+    )
+    if args.json:
+        _print_json(result)
+        return 1 if _is_error(result) else 0
+    if _is_error(result):
+        print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])), file=sys.stderr)
+        return 1
+    print(f"Resolved contradiction {args.contradiction_id} on {args.target_id}")
+    return 0
+
+
 # ════════════════════════════════════════════════════════════════════════
 # Parser
 # ════════════════════════════════════════════════════════════════════════
 
 def _parse_scope(args) -> Optional[dict[str, Any]]:
     scope: dict[str, Any] = {}
+    if getattr(args, "profile", None):
+        scope["profile"] = str(args.profile).strip().lower()
     if getattr(args, "allow_domain", None):
         scope["allow_domains"] = list(args.allow_domain)
     if getattr(args, "deny_domain", None):
@@ -693,8 +808,10 @@ def build_parser() -> argparse.ArgumentParser:
     auth_status.add_argument("--json", action="store_true")
     auth_status.set_defaults(handler=cmd_auth)
     auth_set = auth_sub.add_parser("set", help="save a provider credential")
-    auth_set.add_argument("provider",
-                          choices=["github", "virustotal", "shodan", "censys", "hunter"])
+    auth_set.add_argument(
+        "provider",
+        choices=["github", "virustotal", "shodan", "censys", "hunter", "serpapi", "tineye"],
+    )
     auth_set.add_argument("value", help="API key / token / Censys API ID")
     auth_set.add_argument("--censys-secret", default=None,
                           help="Censys API Secret (when provider=censys)")
@@ -702,6 +819,20 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Censys Bearer PAT (alternative to id/secret)")
     auth_set.add_argument("--json", action="store_true")
     auth_set.set_defaults(handler=cmd_auth)
+    auth_del = auth_sub.add_parser("delete", help="remove a stored provider credential")
+    auth_del.add_argument(
+        "provider",
+        choices=["github", "virustotal", "shodan", "censys", "hunter", "serpapi", "tineye"],
+    )
+    auth_del.add_argument("--json", action="store_true")
+    auth_del.set_defaults(handler=cmd_auth)
+    auth_tst = auth_sub.add_parser("test", help="test a configured provider credential")
+    auth_tst.add_argument(
+        "provider",
+        choices=["github", "virustotal", "shodan", "censys", "hunter", "serpapi", "tineye"],
+    )
+    auth_tst.add_argument("--json", action="store_true")
+    auth_tst.set_defaults(handler=cmd_auth)
 
     investigate = subparsers.add_parser(
         "investigate", help="run the autonomous investigation loop")
@@ -735,6 +866,12 @@ def build_parser() -> argparse.ArgumentParser:
                              help="structured organization clue")
     investigate.add_argument("--location", default=None,
                              help="structured location clue")
+    investigate.add_argument("--image", action="append", default=None,
+                             help="seed photo/image path for EXIF/OCR/pHash intake (repeatable)")
+    investigate.add_argument("--profile", choices=["passive", "standard", "deep"], default=None,
+                             help="operational profile (passive, standard, deep)")
+    investigate.add_argument("--default-region", default=None,
+                             help="optional ISO-3166 region code for local phone normalization")
     investigate.add_argument("--allow-domain", action="append", default=None,
                              help="scope allowlist domain (repeatable)")
     investigate.add_argument("--deny-domain", action="append", default=None)
@@ -774,6 +911,8 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="run the FastAPI Web Workbench (UI + REST + SSE)")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--unsafe-no-auth", action="store_true",
+                       help="allow binding non-loopback host without AI_OSINT_HUB_API_TOKEN")
     serve.set_defaults(handler=cmd_serve)
 
     web_cmd = subparsers.add_parser(
@@ -784,6 +923,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="open the workbench URL in the default browser")
     web_cmd.add_argument("--no-port-fallback", action="store_true",
                          help="fail instead of selecting a free port if --port is busy")
+    web_cmd.add_argument("--unsafe-no-auth", action="store_true",
+                         help="allow binding non-loopback host without AI_OSINT_HUB_API_TOKEN")
     web_cmd.set_defaults(handler=cmd_serve)
 
     demo_cmd = subparsers.add_parser(
@@ -798,7 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
     export_cmd.add_argument("target_id")
     export_cmd.add_argument("--out", default=None, help="output .osintcase.zip path")
     export_cmd.add_argument("--redact-pii", action="store_true",
-                            help="scrub emails, phones, and secret tokens in the exported bundle")
+                            help="scrub PII/tokens in exported DB and omit media unless --keep-stripped-media is set")
+    export_cmd.add_argument("--keep-stripped-media", action="store_true",
+                            help="re-encode images without EXIF/GPS when exporting with --redact-pii")
     export_cmd.add_argument("--json", action="store_true")
     export_cmd.set_defaults(handler=cmd_export)
 
@@ -872,6 +1015,31 @@ def build_parser() -> argparse.ArgumentParser:
     visuals_cmd.add_argument("--label", default="uploaded", help="source label for uploaded image")
     visuals_cmd.add_argument("--json", action="store_true")
     visuals_cmd.set_defaults(handler=cmd_visuals)
+
+    cancel_cmd = subparsers.add_parser("cancel", help="cancel an active investigation")
+    cancel_cmd.add_argument("target_id")
+    cancel_cmd.add_argument("--reason", default="cancelled_by_operator")
+    cancel_cmd.add_argument("--json", action="store_true")
+    cancel_cmd.set_defaults(handler=cmd_cancel)
+
+    delete_cmd = subparsers.add_parser("delete", help="permanently delete an investigation")
+    delete_cmd.add_argument("target_id")
+    delete_cmd.add_argument("--json", action="store_true")
+    delete_cmd.set_defaults(handler=cmd_delete)
+
+    rename_cmd = subparsers.add_parser("rename", help="update investigation title")
+    rename_cmd.add_argument("target_id")
+    rename_cmd.add_argument("title")
+    rename_cmd.add_argument("--json", action="store_true")
+    rename_cmd.set_defaults(handler=cmd_rename)
+
+    resolve_cmd = subparsers.add_parser("resolve", help="resolve an ERKG contradiction")
+    resolve_cmd.add_argument("target_id")
+    resolve_cmd.add_argument("contradiction_id")
+    resolve_cmd.add_argument("--winner", default=None, help="winning claim_id")
+    resolve_cmd.add_argument("--note", default="", help="resolution note")
+    resolve_cmd.add_argument("--json", action="store_true")
+    resolve_cmd.set_defaults(handler=cmd_resolve)
     return parser
 
 

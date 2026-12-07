@@ -7,16 +7,60 @@ unhandled network/JSON exceptions and always redacts secrets from errors.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from hub.ai.models import AIConfig, AIProviderKind
+from hub.security.policy import assert_safe_host, is_public_ip
 from hub.security.redaction import redact
 
 MAX_IMAGE_COUNT = 4
+_LOCAL_AI_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+
+
+def validate_provider_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    check_dns: bool = False,
+) -> tuple[bool, str]:
+    """Validate an AI provider endpoint URL against SSRF / cloud-metadata attacks."""
+    raw = (url or "").strip()
+    if not raw:
+        return False, "AI provider URL must not be empty"
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        return False, f"invalid AI provider URL: {exc}"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return False, f"AI provider URL must use http or https (got {scheme!r})"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "AI provider URL missing hostname"
+    if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::"}:
+        return False, f"AI provider host {host!r} is blocked by metadata/unspecified SSRF guard"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            return False, f"AI provider IP {host!r} is blocked (link-local/reserved)"
+        if not allow_loopback and not is_public_ip(host):
+            return False, f"cloud AI provider URL may not target private/loopback IP {host!r}"
+        return True, "ok"
+    if not allow_loopback:
+        if host in _LOCAL_AI_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
+            return False, f"cloud AI provider URL may not target local/internal host {host!r}"
+        if check_dns:
+            return assert_safe_host(host)
+    return True, "ok"
 
 
 @dataclass
@@ -256,6 +300,9 @@ async def _ollama_chat(
     if json_mode:
         payload["format"] = "json"
     url = f"{config.ollama_host.rstrip('/')}/api/chat"
+    ok_url, reason = validate_provider_url(url, allow_loopback=True)
+    if not ok_url:
+        return AIResponse(ok=False, provider="ollama", model=model, status="error", error=reason)
     resp = await client.post(url, json=payload)
     if resp.status_code >= 400:
         return AIResponse(
@@ -347,6 +394,14 @@ async def _openai_compat_chat(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     url = _openai_url(base_url, "chat/completions")
+    allow_local = provider == AIProviderKind.LMSTUDIO or "127.0.0.1" in base_url or "localhost" in base_url
+    ok_url, reason = validate_provider_url(
+        url,
+        allow_loopback=(provider == AIProviderKind.LMSTUDIO),
+        check_dns=(not allow_local and not isinstance(client._transport, httpx.AsyncBaseTransport)),
+    )
+    if not ok_url:
+        return AIResponse(ok=False, provider=provider.value, model=model, status="error", error=reason)
     resp = await client.post(url, json=payload, headers=headers)
     if resp.status_code >= 400:
         return AIResponse(
@@ -407,6 +462,9 @@ async def _deepseek_chat(
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     url = f"{config.deepseek_base_url.rstrip('/')}/chat/completions"
+    ok_url, reason = validate_provider_url(url, allow_loopback=False)
+    if not ok_url:
+        return AIResponse(ok=False, provider="deepseek", model=model, status="error", error=reason)
     resp = await client.post(
         url,
         json=payload,
@@ -479,6 +537,9 @@ async def _gemini_chat(
         "generationConfig": gen_cfg,
     }
     url = f"{config.gemini_base_url.rstrip('/')}/models/{model}:generateContent"
+    ok_url, reason = validate_provider_url(url, allow_loopback=False)
+    if not ok_url:
+        return AIResponse(ok=False, provider="gemini", model=model, status="error", error=reason)
     resp = await client.post(
         url,
         json=payload,
@@ -564,6 +625,9 @@ async def fetch_embeddings(
             if provider == AIProviderKind.OLLAMA:
                 model = (model_override or config.ollama_embedding_model).strip()
                 url = f"{config.ollama_host.rstrip('/')}/api/embeddings"
+                ok_url, reason = validate_provider_url(url, allow_loopback=True)
+                if not ok_url:
+                    return EmbeddingResponse(ok=False, provider="ollama", model=model, status="error", error=reason)
                 keep_alive = _effective_ollama_keep_alive(config)
                 vectors: list[list[float]] = []
                 for item in clean_texts:
@@ -608,6 +672,11 @@ async def fetch_embeddings(
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
                 url = _openai_url(base_url, "embeddings")
+                ok_url, reason = validate_provider_url(
+                    url, allow_loopback=(provider == AIProviderKind.LMSTUDIO)
+                )
+                if not ok_url:
+                    return EmbeddingResponse(ok=False, provider=provider.value, model=model, status="error", error=reason)
                 resp = await client.post(
                     url,
                     json={"model": model, "input": clean_texts},
@@ -666,35 +735,43 @@ def probe_local_endpoints_sync(
     with httpx.Client(**client_kwargs) as client:
         # Ollama /api/tags
         ollama_url = f"{config.ollama_host.rstrip('/')}/api/tags"
-        try:
-            resp = client.get(ollama_url)
-            if resp.status_code == 200:
-                models = [
-                    str(m.get("name"))
-                    for m in (resp.json().get("models") or [])
-                    if isinstance(m, dict) and m.get("name")
-                ]
-                probes["ollama"] = {"reachable": True, "models": models[:20], "url": ollama_url}
-            else:
-                probes["ollama"] = {"reachable": False, "status_code": resp.status_code, "url": ollama_url}
-        except Exception as exc:  # noqa: BLE001
-            probes["ollama"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": ollama_url}
+        ok_ollama, reason_ollama = validate_provider_url(ollama_url, allow_loopback=True)
+        if not ok_ollama:
+            probes["ollama"] = {"reachable": False, "detail": reason_ollama, "url": ollama_url}
+        else:
+            try:
+                resp = client.get(ollama_url)
+                if resp.status_code == 200:
+                    models = [
+                        str(m.get("name"))
+                        for m in (resp.json().get("models") or [])
+                        if isinstance(m, dict) and m.get("name")
+                    ]
+                    probes["ollama"] = {"reachable": True, "models": models[:20], "url": ollama_url}
+                else:
+                    probes["ollama"] = {"reachable": False, "status_code": resp.status_code, "url": ollama_url}
+            except Exception as exc:  # noqa: BLE001
+                probes["ollama"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": ollama_url}
 
         # LM Studio /v1/models
         lms_url = _openai_url(config.lmstudio_base_url, "models")
-        try:
-            resp = client.get(lms_url)
-            if resp.status_code == 200:
-                models = [
-                    str(m.get("id"))
-                    for m in (resp.json().get("data") or [])
-                    if isinstance(m, dict) and m.get("id")
-                ]
-                probes["lmstudio"] = {"reachable": True, "models": models[:20], "url": lms_url}
-            else:
-                probes["lmstudio"] = {"reachable": False, "status_code": resp.status_code, "url": lms_url}
-        except Exception as exc:  # noqa: BLE001
-            probes["lmstudio"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": lms_url}
+        ok_lms, reason_lms = validate_provider_url(lms_url, allow_loopback=True)
+        if not ok_lms:
+            probes["lmstudio"] = {"reachable": False, "detail": reason_lms, "url": lms_url}
+        else:
+            try:
+                resp = client.get(lms_url)
+                if resp.status_code == 200:
+                    models = [
+                        str(m.get("id"))
+                        for m in (resp.json().get("data") or [])
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    probes["lmstudio"] = {"reachable": True, "models": models[:20], "url": lms_url}
+                else:
+                    probes["lmstudio"] = {"reachable": False, "status_code": resp.status_code, "url": lms_url}
+            except Exception as exc:  # noqa: BLE001
+                probes["lmstudio"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": lms_url}
 
     return probes
 
@@ -733,6 +810,7 @@ def parse_json_object(text: str) -> dict[str, Any]:
 __all__ = [
     "AIResponse",
     "EmbeddingResponse",
+    "validate_provider_url",
     "chat_completion",
     "fetch_embeddings",
     "probe_local_endpoints_sync",

@@ -14,10 +14,10 @@ zero duplicate tool executions.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -32,9 +32,7 @@ from hub.intake import (
     EMAIL_DERIVED_DOMAIN,
     EMAIL_DERIVED_USERNAME,
     USER_PROVIDED_SEED,
-    HypothesisDraft,
     MultiClueIntake,
-    StructuredSeeds,
     _email_derived_username,
 )
 from hub.investigation import hypotheses as hypothesis_mod
@@ -54,6 +52,7 @@ from hub.models import (
     InvestigationState,
     IterationRecord,
     Objective,
+    OperationalProfile,
     PivotCandidate,
     ReflectionPacket,
     RunStatus,
@@ -206,22 +205,85 @@ class InvestigationEngine:
             raise EngineError(f"investigation not found: {target_id}")
         return ERKGStore(paths.db, investigation_id=target_id)
 
+    def _safe_target_id(self, target_id: str) -> str:
+        clean = str(target_id or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            raise EngineError(f"invalid investigation id: {target_id!r}")
+        root = self.state_root()
+        candidate = (root / clean).resolve()
+        if candidate.parent != root:
+            raise EngineError(f"invalid investigation id: {target_id!r}")
+        return clean
+
+    def cancel_investigation(
+        self, target_id: str, *, reason: str = "cancelled_by_operator"
+    ) -> dict[str, Any]:
+        """Mark an active investigation terminated so running loops stop cleanly."""
+        clean_id = self._safe_target_id(target_id)
+        store = self.open_store(clean_id)
+        try:
+            investigation = store.get_investigation(clean_id)
+            if investigation is None:
+                raise EngineError(f"investigation not found: {clean_id}")
+            if investigation.status == RunStatus.ACTIVE:
+                store.finish_investigation(clean_id, RunStatus.TERMINATED, reason)
+                investigation = store.get_investigation(clean_id) or investigation
+            return {
+                "target_id": clean_id,
+                "status": investigation.status.value,
+                "stop_reason": investigation.stop_reason or reason,
+                "cancelled": True,
+            }
+        finally:
+            store.close()
+
+    def delete_investigation(self, target_id: str) -> dict[str, Any]:
+        """Delete an investigation workspace inside state_root permanently."""
+        clean_id = self._safe_target_id(target_id)
+        paths = self.paths(clean_id)
+        if not paths.db.exists():
+            raise EngineError(f"investigation not found: {clean_id}")
+        shutil.rmtree(paths.root)
+        return {"target_id": clean_id, "deleted": True}
+
+    def rename_investigation(self, target_id: str, title: str) -> dict[str, Any]:
+        """Update the operator-facing title on an investigation."""
+        clean_id = self._safe_target_id(target_id)
+        clean_title = str(title or "").strip()[:200]
+        if not clean_title:
+            raise EngineError("investigation title must not be empty")
+        store = self.open_store(clean_id)
+        try:
+            investigation = store.get_investigation(clean_id)
+            if investigation is None:
+                raise EngineError(f"investigation not found: {clean_id}")
+            store.update_investigation(clean_id, title=clean_title, updated_at=utc_now())
+            return {"target_id": clean_id, "title": clean_title}
+        finally:
+            store.close()
+
     # ── public operations ──────────────────────────────────────────
 
-    async def investigate(self, raw_input: str,
+    async def investigate(self, raw_input: str = "",
                           overrides: Optional[dict[str, Any]] = None,
-                          *, structured_seeds: Optional[dict[str, Any]] = None
+                          *, structured_seeds: Optional[dict[str, Any]] = None,
+                          seed_images: Optional[list[Any]] = None
                           ) -> InvestigationOutcome:
         """Create an investigation and run the autonomous loop to a stop condition."""
-        config = build_config(raw_input, overrides)
+        effective_input = str(raw_input or "")
+        if not effective_input.strip() and seed_images:
+            effective_input = self._seed_image_label(seed_images)
+        config = build_config(effective_input, overrides)
         paths = self.paths(config.target_id)
         paths.ensure()
         store = ERKGStore(paths.db, investigation_id=config.target_id)
         runner = self._ensure_runner(config)
         try:
-            investigation = self._create_investigation(
-                store, config, paths, structured_seeds=structured_seeds)
-            outcome: InvestigationOutcome | None = None
+            self._create_investigation(
+                store, config, paths,
+                structured_seeds=structured_seeds,
+                seed_images=seed_images,
+            )
             max_loop = config.budgets.max_iterations + 3
             for _ in range(max_loop):
                 if config.parallel_pivots > 1:
@@ -241,18 +303,25 @@ class InvestigationEngine:
             await self._close_runner(runner)
             store.close()
 
-    async def create(self, raw_input: str,
+    async def create(self, raw_input: str = "",
                      overrides: Optional[dict[str, Any]] = None,
-                     *, structured_seeds: Optional[dict[str, Any]] = None
+                     *, structured_seeds: Optional[dict[str, Any]] = None,
+                     seed_images: Optional[list[Any]] = None
                      ) -> InvestigationOutcome:
         """Create an investigation without executing any pivot (legacy --init path)."""
-        config = build_config(raw_input, overrides)
+        effective_input = str(raw_input or "")
+        if not effective_input.strip() and seed_images:
+            effective_input = self._seed_image_label(seed_images)
+        config = build_config(effective_input, overrides)
         paths = self.paths(config.target_id)
         paths.ensure()
         store = ERKGStore(paths.db, investigation_id=config.target_id)
         try:
-            self._create_investigation(store, config, paths,
-                                       structured_seeds=structured_seeds)
+            self._create_investigation(
+                store, config, paths,
+                structured_seeds=structured_seeds,
+                seed_images=seed_images,
+            )
             outcome = self._outcome(store, paths, config.target_id)
             return outcome
         finally:
@@ -352,7 +421,8 @@ class InvestigationEngine:
 
     def _create_investigation(self, store: ERKGStore, config: InvestigationConfig,
                               paths: "InvestigationPaths",
-                              *, structured_seeds: Optional[dict[str, Any]] = None
+                              *, structured_seeds: Optional[dict[str, Any]] = None,
+                              seed_images: Optional[list[Any]] = None,
                               ) -> InvestigationState:
         target_id = config.target_id
         now = utc_now()
@@ -363,8 +433,11 @@ class InvestigationEngine:
             status=RunStatus.ACTIVE,
             config=config,
         )
-        seeds = self._seed_candidates(config.raw_input, config, structured_seeds)
-        seeds = self._enforce_seed_scope(seeds, config.scope)
+        raw_seeds = self._seed_candidates(config.raw_input, config, structured_seeds)
+        if raw_seeds or not seed_images:
+            seeds = self._enforce_seed_scope(raw_seeds, config.scope)
+        else:
+            seeds = []
         store.create_investigation(investigation)
         seed_ids: list[str] = []
         with store.transaction():
@@ -411,7 +484,7 @@ class InvestigationEngine:
             self._link_seed_entities(store, target_id, seeds, seed_ids,
                                      artifact.artifact_id, now,
                                      derived_domain_ids=derived_domain_ids)
-            hypothesis_ids = self._seed_hypothesis_entities(
+            self._seed_hypothesis_entities(
                 store, target_id, config, now, structured_seeds=structured_seeds)
 
             # Scope is derived deterministically from explicit seed identifiers.
@@ -425,15 +498,119 @@ class InvestigationEngine:
                 objectives_json=json.dumps([o.model_dump(mode="json") for o in objectives]),
                 updated_at=now,
             )
+        if seed_images:
+            text_anchor = seed_ids[0] if seed_ids else None
+            img_entity_ids = self._ingest_seed_images(
+                store,
+                target_id,
+                paths,
+                seed_images,
+                link_to_entity_id=text_anchor,
+                timestamp=now,
+            )
+            added = False
+            for eid in img_entity_ids:
+                if eid not in seed_ids:
+                    seed_ids.append(eid)
+                    added = True
+            if added:
+                objectives = self._initial_objectives(store, target_id, seed_ids)
+                with store.transaction():
+                    store.update_investigation(
+                        target_id,
+                        seed_entity_ids_json=json.dumps(seed_ids),
+                        objectives_json=json.dumps(
+                            [o.model_dump(mode="json") for o in objectives]
+                        ),
+                        updated_at=utc_now(),
+                    )
         refreshed = store.get_investigation(target_id)
         assert refreshed is not None
         return refreshed
+
+    @staticmethod
+    def _seed_image_label(seed_images: list[Any]) -> str:
+        first = seed_images[0]
+        if isinstance(first, dict):
+            name = Path(str(first.get("filename") or "seed_image.png")).name
+        else:
+            name = Path(str(first)).name or "seed_image.png"
+        return f"image_seed:{name}"
+
+    def _ingest_seed_images(
+        self,
+        store: ERKGStore,
+        target_id: str,
+        paths: "InvestigationPaths",
+        seed_images: list[Any],
+        *,
+        link_to_entity_id: Optional[str],
+        timestamp: str,
+    ) -> list[str]:
+        from hub.tools.visual_harvester import MAX_VISUAL_BYTES, ingest_seed_image
+
+        new_ids: list[str] = []
+        for idx, entry in enumerate(seed_images):
+            filename = f"seed_{idx + 1}.png"
+            source_label = "seed_image"
+            run_ocr = True
+            vlm_payload = None
+            if isinstance(entry, (str, os.PathLike)):
+                src_path = Path(entry)
+                if not src_path.is_file():
+                    raise EngineError(f"seed image not found: {src_path}")
+                if src_path.stat().st_size > MAX_VISUAL_BYTES:
+                    raise EngineError(
+                        f"seed image exceeds {MAX_VISUAL_BYTES} byte limit: {src_path.name}"
+                    )
+                filename = src_path.name
+                raw_bytes = src_path.read_bytes()
+            elif isinstance(entry, dict):
+                raw_candidate = (
+                    entry.get("data") if entry.get("data") is not None else entry.get("bytes")
+                )
+                if not isinstance(raw_candidate, (bytes, bytearray)):
+                    raise EngineError("seed image dict must include raw bytes in 'data' or 'bytes'")
+                raw_bytes = bytes(raw_candidate)
+                if len(raw_bytes) > MAX_VISUAL_BYTES:
+                    raise EngineError(
+                        f"seed image exceeds {MAX_VISUAL_BYTES} byte limit: {filename}"
+                    )
+                filename = Path(str(entry.get("filename") or filename)).name
+                source_label = str(entry.get("source_label") or source_label)
+                run_ocr = bool(entry.get("run_ocr", True))
+                vlm_payload = entry.get("vlm_payload")
+            else:
+                raise EngineError(f"unsupported seed image entry type: {type(entry).__name__}")
+
+            try:
+                res = ingest_seed_image(
+                    store,
+                    target_id,
+                    paths.media,
+                    raw_bytes,
+                    filename=filename,
+                    source_label=source_label,
+                    source_tool="seed_image",
+                    link_to_entity_id=link_to_entity_id,
+                    run_ocr=run_ocr,
+                    vlm_payload=vlm_payload,
+                    timestamp=timestamp,
+                )
+            except ValueError as exc:
+                raise EngineError(f"invalid seed image {filename!r}: {exc}") from exc
+            for eid in res.get("new_entity_ids") or []:
+                if eid not in new_ids:
+                    new_ids.append(eid)
+        return new_ids
 
     def _seed_candidates(self, raw_input: str, config: InvestigationConfig,
                          structured_seeds: Optional[dict[str, Any]] = None
                          ) -> list[EntityCandidate]:
         """Extract ALL user-provided clues with USER_PROVIDED_SEED provenance."""
-        return MultiClueIntake().seed_candidates(raw_input, structured_seeds)
+        return MultiClueIntake().seed_candidates(
+            raw_input, structured_seeds, default_region=config.default_region
+        )
 
     def _promote_email_derived_domains(self, store: ERKGStore, target_id: str,
                                        seeds: list[EntityCandidate],
@@ -563,7 +740,8 @@ class InvestigationEngine:
         if not config.allow_hypothesis_expansion:
             return []
         drafts = MultiClueIntake().hypothesis_drafts(
-            config.raw_input, structured_seeds)
+            config.raw_input, structured_seeds, default_region=config.default_region
+        )
         if not drafts:
             return []
         resolver = EntityResolver(store)
@@ -609,8 +787,6 @@ class InvestigationEngine:
 
     @staticmethod
     def _host_within(host: str, domains: Iterable[str]) -> bool:
-        from hub.erkg.resolution import normalize_domain
-
         normalized_host = normalize_domain(host)
         for domain in domains:
             normalized_domain = normalize_domain(domain)
@@ -663,14 +839,24 @@ class InvestigationEngine:
                 if scope.allow_entities and not scope.allow_domains:
                     continue
         denied = False
-        if scope.deny_domains:
+        if scope.deny_domains or scope.deny_entities:
+            deny_entities = {value.strip().lower()
+                             for value in scope.deny_entities if value}
             filtered: list[EntityCandidate] = []
             for candidate in kept:
+                value = candidate.value.strip()
+                lowered = value.lower()
+                if (lowered in deny_entities
+                        or f"{candidate.type.value}:{lowered}" in deny_entities):
+                    denied = True
+                    continue
                 host = ""
                 if candidate.type in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
-                    host = candidate.value
-                elif candidate.type == EntityType.EMAIL and "@" in candidate.value:
-                    host = candidate.value.split("@", 1)[1]
+                    host = value
+                elif candidate.type == EntityType.EMAIL and "@" in value:
+                    host = value.split("@", 1)[1]
+                elif candidate.type == EntityType.URL:
+                    host = _url_host(value)
                 if host and self._host_within(host, scope.deny_domains):
                     denied = True
                     continue
@@ -744,7 +930,11 @@ class InvestigationEngine:
             )
 
         elapsed = self._elapsed_seconds(investigation)
-        pre_decision = evaluate_stop(investigation=investigation, elapsed_seconds=elapsed)
+        pre_decision = evaluate_stop(
+            investigation=investigation,
+            elapsed_seconds=elapsed,
+            objectives_stop_allowed=False,
+        )
         if pre_decision.should_stop:
             return self._finalize(store, investigation, pre_decision)
 
@@ -762,6 +952,9 @@ class InvestigationEngine:
             investigation=investigation, elapsed_seconds=elapsed,
             pivot_generated=ranking.generated,
             pivot_above_threshold=ranking.above_threshold,
+            objectives_stop_allowed=self._objectives_stop_allowed(
+                store, investigation, ranking=ranking
+            ),
         )
         forced_pivot: Optional[PivotCandidate] = None
         if forced_pivot_id:
@@ -784,13 +977,10 @@ class InvestigationEngine:
         timestamp = utc_now()
         started_monotonic = time.monotonic()
         capability = cap_registry.get_tool(pivot.tool_id)
-        errors: list[str] = []
-        parse_output = ParseOutput()
-        ingest = IngestResult()
+        stdout = ""
         run_status = ExecutionStatus.ERROR
         error_code: Optional[ErrorCode] = None
         error_message = ""
-        stdout = ""
         duration_ms = 0
         tool_called = False
         policy_denied = False
@@ -810,21 +1000,7 @@ class InvestigationEngine:
                 error_code = decision.error_code or ErrorCode.SCOPE_BLOCKED
                 error_message = decision.reason
             else:
-                # Cross-process zero-duplicate-run claim: the winner may execute,
-                # everyone else observes an in-flight/finished ledger row.
-                claimed = store.try_claim_execution(ExecutionRecord(
-                    investigation_id=target_id,
-                    entity_id=pivot.entity_id,
-                    tool_id=pivot.tool_id,
-                    param_hash=param_hash(pivot.tool_id, pivot.params),
-                    status=ExecutionStatus.ERROR,
-                    error_code=ErrorCode.SPAWN_ERROR,
-                    artifact_id=None,
-                    run_at=timestamp,
-                    duration_ms=0,
-                    error_message="in_flight: claimed by another worker",
-                ))
-                if not claimed:
+                if not self._claim_pivot_execution(store, target_id, pivot, timestamp):
                     return IterationOutcome(
                         target_id=target_id,
                         stopped=False,
@@ -855,141 +1031,39 @@ class InvestigationEngine:
                 run_status = run_result.status
                 error_code = run_result.error_code
                 error_message = run_result.error_message
-                if error_code == ErrorCode.RATE_LIMITED:
-                    try:
-                        from hub.tools import cooldown
-
-                        if pivot.tool_id in cooldown.COOLDOWN_TOOLS:
-                            cooldown.mark_rate_limited(pivot.tool_id)
-                    except Exception:  # noqa: BLE001 - cooldown must never break a run
-                        pass
                 duration_ms = run_result.duration_ms or int(
                     (time.monotonic() - started_monotonic) * 1000)
-                if run_status == ExecutionStatus.SUCCESS:
-                    try:
-                        parser = self._parser_for(capability)
-                        target_value = _primary_param_value(pivot.params)
-                        parsed_raw = parser(stdout, target_value)
-                        parse_output = coerce_parse_output(
-                            parsed_raw, parser_version=capability.parser_version)
-                        errors.extend(parse_output.warnings)
-                    except Exception as exc:  # noqa: BLE001
-                        parse_output = ParseOutput()
-                        run_status = ExecutionStatus.ERROR
-                        error_code = ErrorCode.PARSE_ERROR
-                        error_message = (f"parser failed: {type(exc).__name__}: {exc}")
-                        errors.append(error_message)
 
-        phash = param_hash(pivot.tool_id, pivot.params)
-        raw_path = self._write_raw_artifact(paths, iteration_no, pivot.tool_id, stdout)
-        snippet = self._evidence_snippet(parse_output, error_message)
-        artifact = EvidenceArtifact(
-            artifact_id=short_id("art", target_id, pivot.tool_id, phash, timestamp),
-            investigation_id=target_id,
-            source_tool=pivot.tool_id,
-            invocation_params_hash=phash,
-            timestamp_utc=timestamp,
-            raw_evidence_snippet=snippet,
-            raw_output_sha256=sha256_text(stdout),
-            parser_version=(capability.parser_version if capability else "unknown"),
-            epistemic_status=(EpistemicStatus.SINGLE_SOURCE_LEAD
-                              if run_status == ExecutionStatus.SUCCESS and error_code is None
-                              else EpistemicStatus.COLLECTION_FAILURE),
-            confidence=(capability.reliability if capability and run_status == ExecutionStatus.SUCCESS
-                        else 0.0),
-            raw_output_path=raw_path,
-            stdout_bytes=len(stdout.encode("utf-8", errors="replace")),
-            truncated=len(stdout) >= self._raw_output_limit,
+        (parse_output, ledger_status, error_code,
+         artifact, errors) = self._prepare_execution_outcome(
+            target_id=target_id, pivot=pivot, capability=capability,
+            paths=paths, iteration_no=iteration_no, timestamp=timestamp,
+            stdout=stdout, run_status=run_status, error_code=error_code,
+            error_message=error_message,
         )
-
-        if run_status == ExecutionStatus.SUCCESS and error_code is None:
-            ledger_status = (ExecutionStatus.EMPTY if parse_output.is_empty
-                             else ExecutionStatus.SUCCESS)
-            if ledger_status == ExecutionStatus.EMPTY:
-                error_code = ErrorCode.EMPTY_RESULT
-        elif run_status == ExecutionStatus.TIMEOUT:
-            ledger_status = ExecutionStatus.TIMEOUT
-        else:
-            ledger_status = ExecutionStatus.ERROR
-
-        closed_before = len(store.list_hypotheses(target_id,
-                                                  statuses=[HypothesisStatus.OPEN]))
-        with store.transaction():
-            store.add_artifact(artifact)
-            if ledger_status in (ExecutionStatus.SUCCESS, ExecutionStatus.EMPTY):
-                try:
-                    ingest = EvidenceIngestor(store).ingest(
-                        target_id, parse_output, artifact_id=artifact.artifact_id,
-                        tool_id=pivot.tool_id,
-                        accepted_types=capability.accepted_entity_types,
-                        timestamp=timestamp,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"ingest failed: {type(exc).__name__}: {exc}")
-                    ledger_status = ExecutionStatus.ERROR
-                    error_code = ErrorCode.PARSE_ERROR
-            store.record_execution(ExecutionRecord(
-                investigation_id=target_id,
-                entity_id=pivot.entity_id,
-                tool_id=pivot.tool_id,
-                param_hash=phash,
-                status=ledger_status,
-                error_code=error_code,
-                artifact_id=artifact.artifact_id,
-                run_at=timestamp,
-                duration_ms=duration_ms,
-                error_message=error_message,
-            ))
-            # Active recon on infrastructure discovered *through* an allow-listed
-            # domain is in scope; record those public IPs in scope.allow_ips.
-            self._refresh_scope_ips(store, store.get_investigation(target_id))
-            hypothesis_mod.correlate_after_run(
-                store, target_id,
-                executed_entity_id=pivot.entity_id,
-                executed_tool_id=pivot.tool_id,
-                run_status=ledger_status,
-                new_claims=ingest.new_claims,
-            )
-            self._refresh_objectives(store, investigation)
-            refreshed = store.get_investigation(target_id)
-            assert refreshed is not None
-            record = IterationRecord(
-                iteration=iteration_no,
-                timestamp_utc=timestamp,
-                action={
-                    "pivot_id": pivot.pivot_id,
-                    "tool": pivot.tool_id,
-                    "params": pivot.params,
-                    "entity_id": pivot.entity_id,
-                    "hypothesis_id": pivot.hypothesis_id,
-                    "score": pivot.score,
-                    "policy_denied": policy_denied,
-                },
-                result={
-                    "status": ledger_status.value,
-                    "error_code": error_code.value if error_code else None,
-                    "error_message": error_message,
-                    "duration_ms": duration_ms,
-                    "stdout_bytes": artifact.stdout_bytes,
-                    "parse": parse_output.summary(),
-                    "ingest": ingest.as_dict() if ledger_status != ExecutionStatus.ERROR else {},
-                    "warnings": errors[:5],
-                },
-                artifact_ids=[artifact.artifact_id],
-                new_entity_ids=ingest.new_entity_ids,
-                new_claims=ingest.new_claims,
-                contradictions=ingest.contradictions,
-                hypotheses_opened=len(new_hypotheses),
-                hypotheses_closed=max(0, closed_before - len(store.list_hypotheses(
-                    target_id, statuses=[HypothesisStatus.OPEN]))),
-                candidates_considered=ranking.generated,
-                candidate_count=ranking.above_threshold,
-                duration_ms=duration_ms,
-            )
-            store.record_iteration(target_id, record)
-            store.bump_counters(target_id, iterations=1,
-                                tool_calls=1 if tool_called else 0,
-                                timestamp=timestamp)
+        ingest, record = self._commit_pivot_iteration(
+            store=store,
+            target_id=target_id,
+            pivot=pivot,
+            capability=capability,
+            iteration_no=iteration_no,
+            timestamp=timestamp,
+            duration_ms=duration_ms,
+            tool_called=tool_called,
+            policy_denied=policy_denied,
+            parse_output=parse_output,
+            ledger_status=ledger_status,
+            error_code=error_code,
+            error_message=error_message,
+            artifact=artifact,
+            errors=errors,
+            new_hypotheses_count=len(new_hypotheses),
+            ranking_generated=ranking.generated,
+            ranking_above_threshold=ranking.above_threshold,
+            parallel_wave=False,
+        )
+        refreshed = store.get_investigation(target_id)
+        assert refreshed is not None
 
         # ── post-iteration visual harvesting (live runs only) ────────
         if self._runner is None and ledger_status == ExecutionStatus.SUCCESS:
@@ -1000,10 +1074,7 @@ class InvestigationEngine:
             )
 
         # ── post-iteration state for the caller ────────────────────
-        graph_after = GraphView(store, target_id,
-                                store.get_investigation(target_id).seed_entity_ids)
-        refreshed = store.get_investigation(target_id)
-        assert refreshed is not None
+        graph_after = GraphView(store, target_id, refreshed.seed_entity_ids)
         elapsed_after = self._elapsed_seconds(refreshed)
         ranking_after = self._rank_pivots(store, refreshed, graph_after,
                                           available_tool_ids=available)
@@ -1011,6 +1082,9 @@ class InvestigationEngine:
             investigation=refreshed, elapsed_seconds=elapsed_after,
             pivot_generated=ranking_after.generated,
             pivot_above_threshold=ranking_after.above_threshold,
+            objectives_stop_allowed=self._objectives_stop_allowed(
+                store, refreshed, ranking=ranking_after
+            ),
         )
         reflection = None
         if refreshed.config.reflection_enabled:
@@ -1146,7 +1220,11 @@ class InvestigationEngine:
             }
 
         elapsed = self._elapsed_seconds(investigation)
-        pre_decision = evaluate_stop(investigation=investigation, elapsed_seconds=elapsed)
+        pre_decision = evaluate_stop(
+            investigation=investigation,
+            elapsed_seconds=elapsed,
+            objectives_stop_allowed=False,
+        )
         if pre_decision.should_stop:
             return self._finalize(store, investigation, pre_decision).as_dict()
 
@@ -1167,6 +1245,9 @@ class InvestigationEngine:
             elapsed_seconds=elapsed,
             pivot_generated=ranking.generated,
             pivot_above_threshold=ranking.above_threshold,
+            objectives_stop_allowed=self._objectives_stop_allowed(
+                store, investigation, ranking=ranking
+            ),
         )
         if post_decision.should_stop:
             return self._finalize(store, investigation, post_decision).as_dict()
@@ -1201,20 +1282,7 @@ class InvestigationEngine:
                 prepared.append((pivot, capability, True,
                                  decision.error_code or ErrorCode.SCOPE_BLOCKED, decision.reason))
                 continue
-            phash = param_hash(pivot.tool_id, pivot.params)
-            claimed = store.try_claim_execution(ExecutionRecord(
-                investigation_id=target_id,
-                entity_id=pivot.entity_id,
-                tool_id=pivot.tool_id,
-                param_hash=phash,
-                status=ExecutionStatus.ERROR,
-                error_code=ErrorCode.SPAWN_ERROR,
-                artifact_id=None,
-                run_at=timestamp,
-                duration_ms=0,
-                error_message="in_flight: claimed by another worker",
-            ))
-            if not claimed:
+            if not self._claim_pivot_execution(store, target_id, pivot, timestamp):
                 continue
             runnable_indices.append(len(prepared))
             prepared.append((pivot, capability, False, None, ""))
@@ -1271,9 +1339,6 @@ class InvestigationEngine:
             assert current_inv is not None
             iteration_no = current_inv.iteration_count + 1
             pivot_ts = utc_now()
-            errors: list[str] = []
-            parse_output = ParseOutput()
-            ingest = IngestResult()
             stdout = ""
             duration_ms = 0
             tool_called = False
@@ -1288,155 +1353,35 @@ class InvestigationEngine:
                 run_status = run_result.status
                 error_code = run_result.error_code
                 error_message = run_result.error_message
-                if error_code == ErrorCode.RATE_LIMITED:
-                    try:
-                        from hub.tools import cooldown
 
-                        if pivot.tool_id in cooldown.COOLDOWN_TOOLS:
-                            cooldown.mark_rate_limited(pivot.tool_id)
-                    except Exception:  # noqa: BLE001
-                        pass
-                if run_status == ExecutionStatus.SUCCESS and capability is not None:
-                    try:
-                        parser = self._parser_for(capability)
-                        target_value = _primary_param_value(pivot.params)
-                        parsed_raw = parser(stdout, target_value)
-                        parse_output = coerce_parse_output(
-                            parsed_raw, parser_version=capability.parser_version
-                        )
-                        errors.extend(parse_output.warnings)
-                    except Exception as exc:  # noqa: BLE001
-                        parse_output = ParseOutput()
-                        run_status = ExecutionStatus.ERROR
-                        error_code = ErrorCode.PARSE_ERROR
-                        error_message = f"parser failed: {type(exc).__name__}: {exc}"
-                        errors.append(error_message)
-
-            phash = param_hash(pivot.tool_id, pivot.params)
-            raw_path = self._write_raw_artifact(paths, iteration_no, pivot.tool_id, stdout)
-            snippet = self._evidence_snippet(parse_output, error_message)
-            artifact = EvidenceArtifact(
-                artifact_id=short_id("art", target_id, pivot.tool_id, phash, pivot_ts),
-                investigation_id=target_id,
-                source_tool=pivot.tool_id,
-                invocation_params_hash=phash,
-                timestamp_utc=pivot_ts,
-                raw_evidence_snippet=snippet,
-                raw_output_sha256=sha256_text(stdout),
-                parser_version=(capability.parser_version if capability else "unknown"),
-                epistemic_status=(
-                    EpistemicStatus.SINGLE_SOURCE_LEAD
-                    if run_status == ExecutionStatus.SUCCESS and error_code is None
-                    else EpistemicStatus.COLLECTION_FAILURE
-                ),
-                confidence=(
-                    capability.reliability
-                    if capability and run_status == ExecutionStatus.SUCCESS
-                    else 0.0
-                ),
-                raw_output_path=raw_path,
-                stdout_bytes=len(stdout.encode("utf-8", errors="replace")),
-                truncated=len(stdout) >= self._raw_output_limit,
+            (parse_output, ledger_status, error_code,
+             artifact, errors) = self._prepare_execution_outcome(
+                target_id=target_id, pivot=pivot, capability=capability,
+                paths=paths, iteration_no=iteration_no, timestamp=pivot_ts,
+                stdout=stdout, run_status=run_status, error_code=error_code,
+                error_message=error_message,
             )
-
-            if run_status == ExecutionStatus.SUCCESS and error_code is None:
-                ledger_status = (
-                    ExecutionStatus.EMPTY if parse_output.is_empty else ExecutionStatus.SUCCESS
-                )
-                if ledger_status == ExecutionStatus.EMPTY:
-                    error_code = ErrorCode.EMPTY_RESULT
-            elif run_status == ExecutionStatus.TIMEOUT:
-                ledger_status = ExecutionStatus.TIMEOUT
-            else:
-                ledger_status = ExecutionStatus.ERROR
-
-            closed_before = len(
-                store.list_hypotheses(target_id, statuses=[HypothesisStatus.OPEN])
+            ingest, record = self._commit_pivot_iteration(
+                store=store,
+                target_id=target_id,
+                pivot=pivot,
+                capability=capability,
+                iteration_no=iteration_no,
+                timestamp=pivot_ts,
+                duration_ms=duration_ms,
+                tool_called=tool_called,
+                policy_denied=policy_denied,
+                parse_output=parse_output,
+                ledger_status=ledger_status,
+                error_code=error_code,
+                error_message=error_message,
+                artifact=artifact,
+                errors=errors,
+                new_hypotheses_count=len(new_hypotheses) if idx == 0 else 0,
+                ranking_generated=ranking.generated,
+                ranking_above_threshold=ranking.above_threshold,
+                parallel_wave=True,
             )
-            with store.transaction():
-                store.add_artifact(artifact)
-                if ledger_status in (ExecutionStatus.SUCCESS, ExecutionStatus.EMPTY) and capability is not None:
-                    try:
-                        ingest = EvidenceIngestor(store).ingest(
-                            target_id,
-                            parse_output,
-                            artifact_id=artifact.artifact_id,
-                            tool_id=pivot.tool_id,
-                            accepted_types=capability.accepted_entity_types,
-                            timestamp=pivot_ts,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"ingest failed: {type(exc).__name__}: {exc}")
-                        ledger_status = ExecutionStatus.ERROR
-                        error_code = ErrorCode.PARSE_ERROR
-                store.record_execution(
-                    ExecutionRecord(
-                        investigation_id=target_id,
-                        entity_id=pivot.entity_id,
-                        tool_id=pivot.tool_id,
-                        param_hash=phash,
-                        status=ledger_status,
-                        error_code=error_code,
-                        artifact_id=artifact.artifact_id,
-                        run_at=pivot_ts,
-                        duration_ms=duration_ms,
-                        error_message=error_message,
-                    )
-                )
-                self._refresh_scope_ips(store, store.get_investigation(target_id))
-                hypothesis_mod.correlate_after_run(
-                    store,
-                    target_id,
-                    executed_entity_id=pivot.entity_id,
-                    executed_tool_id=pivot.tool_id,
-                    run_status=ledger_status,
-                    new_claims=ingest.new_claims,
-                )
-                self._refresh_objectives(store, current_inv)
-                record = IterationRecord(
-                    iteration=iteration_no,
-                    timestamp_utc=pivot_ts,
-                    action={
-                        "pivot_id": pivot.pivot_id,
-                        "tool": pivot.tool_id,
-                        "params": pivot.params,
-                        "entity_id": pivot.entity_id,
-                        "hypothesis_id": pivot.hypothesis_id,
-                        "score": pivot.score,
-                        "policy_denied": policy_denied,
-                        "parallel_wave": True,
-                    },
-                    result={
-                        "status": ledger_status.value,
-                        "error_code": error_code.value if error_code else None,
-                        "error_message": error_message,
-                        "duration_ms": duration_ms,
-                        "stdout_bytes": artifact.stdout_bytes,
-                        "parse": parse_output.summary(),
-                        "ingest": ingest.as_dict() if ledger_status != ExecutionStatus.ERROR else {},
-                        "warnings": errors[:5],
-                    },
-                    artifact_ids=[artifact.artifact_id],
-                    new_entity_ids=ingest.new_entity_ids,
-                    new_claims=ingest.new_claims,
-                    contradictions=ingest.contradictions,
-                    hypotheses_opened=len(new_hypotheses) if idx == 0 else 0,
-                    hypotheses_closed=max(
-                        0,
-                        closed_before
-                        - len(store.list_hypotheses(target_id, statuses=[HypothesisStatus.OPEN])),
-                    ),
-                    candidates_considered=ranking.generated,
-                    candidate_count=ranking.above_threshold,
-                    duration_ms=duration_ms,
-                )
-                store.record_iteration(target_id, record)
-                store.bump_counters(
-                    target_id,
-                    iterations=1,
-                    tool_calls=1 if tool_called else 0,
-                    timestamp=pivot_ts,
-                )
 
             executed_summaries.append({
                 "iteration": iteration_no,
@@ -1472,6 +1417,9 @@ class InvestigationEngine:
             elapsed_seconds=elapsed_after,
             pivot_generated=ranking_after.generated,
             pivot_above_threshold=ranking_after.above_threshold,
+            objectives_stop_allowed=self._objectives_stop_allowed(
+                store, refreshed, ranking=ranking_after
+            ),
         )
         reflection = None
         if refreshed.config.reflection_enabled and last_pivot is not None:
@@ -1531,6 +1479,268 @@ class InvestigationEngine:
 
     # ── helpers: planning / execution / persistence ────────────────
 
+    def _claim_pivot_execution(
+        self, store: ERKGStore, target_id: str, pivot: PivotCandidate, timestamp: str
+    ) -> bool:
+        """Atomically claim one pivot execution row in the persistent ledger."""
+        return store.try_claim_execution(
+            ExecutionRecord(
+                investigation_id=target_id,
+                entity_id=pivot.entity_id,
+                tool_id=pivot.tool_id,
+                param_hash=param_hash(pivot.tool_id, pivot.params),
+                status=ExecutionStatus.ERROR,
+                error_code=ErrorCode.SPAWN_ERROR,
+                artifact_id=None,
+                run_at=timestamp,
+                duration_ms=0,
+                error_message="in_flight: claimed by another worker",
+            )
+        )
+
+    def _prepare_execution_outcome(
+        self,
+        *,
+        target_id: str,
+        pivot: PivotCandidate,
+        capability: Any,
+        paths: "InvestigationPaths",
+        iteration_no: int,
+        timestamp: str,
+        stdout: str,
+        run_status: ExecutionStatus,
+        error_code: Optional[ErrorCode],
+        error_message: str,
+    ) -> tuple[ParseOutput, ExecutionStatus, Optional[ErrorCode], EvidenceArtifact, list[str]]:
+        """Parse tool stdout, apply rate-limit cooldown, write raw artifact & classify."""
+        errors: list[str] = []
+        parse_output = ParseOutput()
+        if error_code == ErrorCode.RATE_LIMITED:
+            try:
+                from hub.tools import cooldown
+
+                if pivot.tool_id in cooldown.COOLDOWN_TOOLS:
+                    cooldown.mark_rate_limited(pivot.tool_id)
+            except Exception:  # noqa: BLE001 - cooldown must never break a run
+                pass
+        if run_status == ExecutionStatus.SUCCESS and capability is not None:
+            try:
+                parser = self._parser_for(capability)
+                target_value = _primary_param_value(pivot.params)
+                parsed_raw = parser(stdout, target_value)
+                parse_output = coerce_parse_output(
+                    parsed_raw, parser_version=capability.parser_version
+                )
+                errors.extend(parse_output.warnings)
+            except Exception as exc:  # noqa: BLE001
+                parse_output = ParseOutput()
+                run_status = ExecutionStatus.ERROR
+                error_code = ErrorCode.PARSE_ERROR
+                error_message = f"parser failed: {type(exc).__name__}: {exc}"
+                errors.append(error_message)
+
+        phash = param_hash(pivot.tool_id, pivot.params)
+        raw_path = self._write_raw_artifact(paths, iteration_no, pivot.tool_id, stdout)
+        snippet = self._evidence_snippet(parse_output, error_message)
+        artifact = EvidenceArtifact(
+            artifact_id=short_id(
+                "art", target_id, pivot.tool_id, phash, timestamp, iteration_no, pivot.pivot_id
+            ),
+            investigation_id=target_id,
+            source_tool=pivot.tool_id,
+            invocation_params_hash=phash,
+            timestamp_utc=timestamp,
+            raw_evidence_snippet=snippet,
+            raw_output_sha256=sha256_text(stdout),
+            parser_version=(capability.parser_version if capability else "unknown"),
+            epistemic_status=(
+                EpistemicStatus.SINGLE_SOURCE_LEAD
+                if run_status == ExecutionStatus.SUCCESS and error_code is None
+                else EpistemicStatus.COLLECTION_FAILURE
+            ),
+            confidence=(
+                capability.reliability
+                if capability and run_status == ExecutionStatus.SUCCESS
+                else 0.0
+            ),
+            raw_output_path=raw_path,
+            stdout_bytes=len(stdout.encode("utf-8", errors="replace")),
+            truncated=len(stdout) >= self._raw_output_limit,
+        )
+        if run_status == ExecutionStatus.SUCCESS and error_code is None:
+            ledger_status = (
+                ExecutionStatus.EMPTY if parse_output.is_empty else ExecutionStatus.SUCCESS
+            )
+            if ledger_status == ExecutionStatus.EMPTY:
+                error_code = ErrorCode.EMPTY_RESULT
+        elif run_status == ExecutionStatus.TIMEOUT:
+            ledger_status = ExecutionStatus.TIMEOUT
+        else:
+            ledger_status = ExecutionStatus.ERROR
+        return parse_output, ledger_status, error_code, artifact, errors
+
+    def _commit_pivot_iteration(
+        self,
+        *,
+        store: ERKGStore,
+        target_id: str,
+        pivot: PivotCandidate,
+        capability: Any,
+        iteration_no: int,
+        timestamp: str,
+        duration_ms: int,
+        tool_called: bool,
+        policy_denied: bool,
+        parse_output: ParseOutput,
+        ledger_status: ExecutionStatus,
+        error_code: Optional[ErrorCode],
+        error_message: str,
+        artifact: EvidenceArtifact,
+        errors: list[str],
+        new_hypotheses_count: int,
+        ranking_generated: int,
+        ranking_above_threshold: int,
+        parallel_wave: bool,
+    ) -> tuple[IngestResult, IterationRecord]:
+        """Persist artifact, ERKG ingest, ledger, correlations, and iteration transactionally."""
+        phash = artifact.invocation_params_hash
+        ingest = IngestResult()
+        closed_before = len(store.list_hypotheses(target_id, statuses=[HypothesisStatus.OPEN]))
+        with store.transaction():
+            store.add_artifact(artifact)
+            if (
+                ledger_status in (ExecutionStatus.SUCCESS, ExecutionStatus.EMPTY)
+                and capability is not None
+            ):
+                try:
+                    ingest = EvidenceIngestor(store).ingest(
+                        target_id,
+                        parse_output,
+                        artifact_id=artifact.artifact_id,
+                        tool_id=pivot.tool_id,
+                        accepted_types=capability.accepted_entity_types,
+                        timestamp=timestamp,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"ingest failed: {type(exc).__name__}: {exc}")
+                    ledger_status = ExecutionStatus.ERROR
+                    error_code = ErrorCode.PARSE_ERROR
+            store.record_execution(
+                ExecutionRecord(
+                    investigation_id=target_id,
+                    entity_id=pivot.entity_id,
+                    tool_id=pivot.tool_id,
+                    param_hash=phash,
+                    status=ledger_status,
+                    error_code=error_code,
+                    artifact_id=artifact.artifact_id,
+                    run_at=timestamp,
+                    duration_ms=duration_ms,
+                    error_message=error_message,
+                )
+            )
+            current = store.get_investigation(target_id)
+            self._refresh_scope_ips(store, current)
+            hypothesis_mod.correlate_after_run(
+                store,
+                target_id,
+                executed_entity_id=pivot.entity_id,
+                executed_tool_id=pivot.tool_id,
+                run_status=ledger_status,
+                new_claims=ingest.new_claims,
+            )
+            if current is not None:
+                self._refresh_objectives(store, current)
+            action_payload: dict[str, Any] = {
+                "pivot_id": pivot.pivot_id,
+                "tool": pivot.tool_id,
+                "params": pivot.params,
+                "entity_id": pivot.entity_id,
+                "hypothesis_id": pivot.hypothesis_id,
+                "score": pivot.score,
+                "policy_denied": policy_denied,
+            }
+            if parallel_wave:
+                action_payload["parallel_wave"] = True
+            record = IterationRecord(
+                iteration=iteration_no,
+                timestamp_utc=timestamp,
+                action=action_payload,
+                result={
+                    "status": ledger_status.value,
+                    "error_code": error_code.value if error_code else None,
+                    "error_message": error_message,
+                    "duration_ms": duration_ms,
+                    "stdout_bytes": artifact.stdout_bytes,
+                    "parse": parse_output.summary(),
+                    "ingest": ingest.as_dict() if ledger_status != ExecutionStatus.ERROR else {},
+                    "warnings": errors[:5],
+                },
+                artifact_ids=[artifact.artifact_id],
+                new_entity_ids=ingest.new_entity_ids,
+                new_claims=ingest.new_claims,
+                contradictions=ingest.contradictions,
+                hypotheses_opened=new_hypotheses_count,
+                hypotheses_closed=max(
+                    0,
+                    closed_before
+                    - len(store.list_hypotheses(target_id, statuses=[HypothesisStatus.OPEN])),
+                ),
+                candidates_considered=ranking_generated,
+                candidate_count=ranking_above_threshold,
+                duration_ms=duration_ms,
+            )
+            store.record_iteration(target_id, record)
+            store.bump_counters(
+                target_id,
+                iterations=1,
+                tool_calls=1 if tool_called else 0,
+                timestamp=timestamp,
+            )
+        return ingest, record
+
+    def _objectives_stop_allowed(
+        self,
+        store: ERKGStore,
+        investigation: InvestigationState,
+        *,
+        ranking: Optional[PivotRanking] = None,
+    ) -> bool:
+        """Gate early ``objectives_met`` termination for seed breadth and DEEP depth."""
+        if investigation.iteration_count <= 0 or ranking is None:
+            return False
+        if (
+            investigation.config.scope.profile == OperationalProfile.DEEP
+            and ranking.above_threshold > 0
+        ):
+            return False
+        above_candidates = [c for c in ranking.all_candidates if c.score >= ranking.threshold]
+        if not above_candidates:
+            return True
+        above_entities = {c.entity_id for c in above_candidates}
+        executed_entities = {
+            entry.entity_id for entry in store.list_ledger(investigation.target_id)
+        }
+        primary_types = {
+            EntityType.USERNAME,
+            EntityType.EMAIL,
+            EntityType.PHONE,
+            EntityType.DOMAIN,
+            EntityType.IP,
+            EntityType.URL,
+        }
+        for seed_id in investigation.seed_entity_ids:
+            if seed_id in executed_entities or seed_id not in above_entities:
+                continue
+            entity = store.get_entity(seed_id)
+            if entity is None or entity.type not in primary_types:
+                continue
+            prov = str((entity.metadata or {}).get("provenance") or "").strip().upper()
+            if prov and prov != USER_PROVIDED_SEED:
+                continue
+            return False
+        return True
+
     def _rank_pivots(self, store: ERKGStore, investigation: InvestigationState,
                      graph: GraphView,
                      available_tool_ids: Optional[set[str]] = None) -> PivotRanking:
@@ -1571,7 +1781,8 @@ class InvestigationEngine:
                            executed_keys=executed_keys,
                            blocked_tool_ids=blocked,
                            successful_entity_ids=successful_entities,
-                           executed_github_handles=executed_github_handles)
+                           executed_github_handles=executed_github_handles,
+                           profile=investigation.config.scope.profile)
 
     def _executed_github_handles(
         self,
@@ -1651,13 +1862,22 @@ class InvestigationEngine:
         )
 
     def _available_tool_ids(self, investigation: InvestigationState) -> set[str]:
+        from hub.models import OperationalProfile
+
         scope = investigation.config.scope
+        active_allowed = (
+            scope.profile != OperationalProfile.PASSIVE
+            and (scope.allow_active_recon or scope.profile == OperationalProfile.DEEP)
+        )
         available: set[str] = set()
         for capability in cap_registry.all_capabilities():
-            if capability.execution_mode.value == "INTRUSIVE_BLOCKED":
+            if capability.execution_mode.value == "INTRUSIVE_BLOCKED" and not (
+                scope.allow_intrusive and scope.allow_authorized_tools
+            ):
                 continue
-            if (capability.execution_mode.value == "ACTIVE_RECON"
-                    and not scope.allow_active_recon):
+            if capability.execution_mode.value == "ACTIVE_RECON" and not active_allowed:
+                continue
+            if scope.profile == OperationalProfile.PASSIVE and capability.touches_target:
                 continue
             if capability.authorization_required and not scope.allow_authorized_tools:
                 continue
@@ -1765,7 +1985,7 @@ class InvestigationEngine:
         """
         if investigation is None:
             return
-        from hub.erkg.resolution import is_public_ip, normalize_domain, split_hostname
+        from hub.erkg.resolution import is_public_ip, split_hostname
 
         scope = investigation.config.scope
         if not scope.allow_domains:
@@ -1942,7 +2162,18 @@ def build_config(raw_input: str,
     if isinstance(overrides.get("budgets"), dict):
         data["budgets"] = overrides.pop("budgets")
     if isinstance(overrides.get("scope"), dict):
-        data["scope"] = overrides.pop("scope")
+        data["scope"] = dict(overrides.pop("scope"))
+    scope_overrides = dict(data.get("scope") or {})
+    for scope_key in (
+        "profile", "allow_active_recon", "allow_authorized_tools",
+        "allow_intrusive", "allow_domains", "deny_domains",
+    ):
+        if scope_key in overrides:
+            value = overrides.pop(scope_key)
+            if value is not None and scope_key not in scope_overrides:
+                scope_overrides[scope_key] = value
+    if scope_overrides:
+        data["scope"] = scope_overrides
     if isinstance(overrides.get("weights"), dict):
         data["weights"] = overrides.pop("weights")
     allowed_keys = {
@@ -1950,6 +2181,7 @@ def build_config(raw_input: str,
         "max_hypotheses_per_entity", "max_entities", "allow_hypothesis_expansion",
         "collect_raw_artifacts", "reflection_enabled",
         "parallel_pivots", "ai_reflection_auto", "ai_vision_enabled",
+        "default_region",
     }
     for key in list(overrides):
         if key in allowed_keys:

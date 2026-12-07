@@ -30,7 +30,15 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
-from hub.models import EntityType, ErrorCode, ExecutionMode, ScopeConfig, ToolCapability
+from hub.models import (
+    EntityType,
+    ErrorCode,
+    ExecutionMode,
+    ImpactLevel,
+    OperationalProfile,
+    ScopeConfig,
+    ToolCapability,
+)
 from hub.tools.base import infer_value_type
 
 __all__ = [
@@ -39,6 +47,7 @@ __all__ = [
     "check_capability",
     "is_public_ip",
     "host_in_scope",
+    "url_in_scope",
     "assert_safe_host",
 ]
 
@@ -289,17 +298,40 @@ def host_in_scope(host: str, scope: ScopeConfig) -> bool:
         return False
     if _host_denied(normalised, scope):
         return False
+    has_host_allowlist = bool(scope.allow_domains or scope.allow_ips)
     if _as_ip(normalised) is not None:
         if scope.block_private_addresses and not is_public_ip(normalised):
             return False
-        if scope.allow_domains or scope.allow_ips:
+        if has_host_allowlist:
             return normalised in {
                 str(entry).strip().lower() for entry in scope.allow_ips if str(entry).strip()
             }
         return True
-    if scope.allow_domains:
+    if has_host_allowlist:
         return _host_allowed(normalised, scope)
     return True
+
+
+def url_in_scope(
+    url_or_host: str,
+    scope: Optional[ScopeConfig],
+    *,
+    enforce_allowlist: bool = False,
+) -> tuple[bool, str]:
+    """Check one URL or host against ``scope`` (deny always wins; optional allowlist)."""
+    if scope is None:
+        return True, "no scope restrictions"
+    host = _normalise_host(url_or_host)
+    if not host:
+        return False, f"invalid host in {url_or_host!r}"
+    if _host_denied(host, scope):
+        return False, f"host {host!r} is deny-listed by scope"
+    if scope.block_private_addresses and _as_ip(host) is not None and not is_public_ip(host):
+        return False, f"non-public IP {host!r} blocked by scope"
+    if enforce_allowlist and (scope.allow_domains or scope.allow_ips):
+        if not _host_allowed(host, scope):
+            return False, f"host {host!r} is outside scope allow_domains/allow_ips"
+    return True, "in scope"
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -355,6 +387,15 @@ def _target_entity_groups(
     return [fallback] if fallback else []
 
 
+def _is_local_media_forensics(capability: ToolCapability, params: dict[str, Any]) -> bool:
+    """True when ``media_forensics`` inspects a local file without a remote URL/target."""
+    if capability.tool_id != "media_forensics" or not isinstance(params, dict):
+        return False
+    has_local = bool(str(params.get("file_path") or "").strip())
+    has_remote = bool(str(params.get("url") or params.get("target") or "").strip())
+    return has_local and not has_remote
+
+
 def check_capability(
     capability: ToolCapability,
     params: dict[str, Any],
@@ -389,17 +430,29 @@ def check_capability(
             f"(allow_authorized_tools is disabled)",
         )
 
-    # 3. Active reconnaissance kill switch.
-    if mode == ExecutionMode.ACTIVE_RECON and not scope.allow_active_recon:
+    # 3. Operational profile & active reconnaissance gate.
+    effective_touches_target = (
+        bool(capability.touches_target) and not _is_local_media_forensics(capability, params)
+    )
+    active_allowed = (
+        scope.profile != OperationalProfile.PASSIVE
+        and (scope.allow_active_recon or scope.profile == OperationalProfile.DEEP)
+    )
+    if mode == ExecutionMode.ACTIVE_RECON and not active_allowed:
         return _deny(
             ErrorCode.SCOPE_BLOCKED,
-            f"{capability.tool_id}: active reconnaissance is disabled by scope",
+            f"{capability.tool_id}: active reconnaissance is disabled by scope/profile",
+        )
+    if scope.profile == OperationalProfile.PASSIVE and effective_touches_target:
+        return _deny(
+            ErrorCode.SCOPE_BLOCKED,
+            f"{capability.tool_id}: direct target-touching traffic is disabled in PASSIVE profile",
         )
 
     targets = extract_targets(capability, params)
     entity_values = _entity_values(capability, params)
 
-    # 4. Deny lists always win, in every execution mode.
+    # 4. Deny lists always win, in every execution mode and profile.
     for host in [*targets, *_entity_hosts(entity_values)]:
         if _host_denied(host, scope):
             return _deny(
@@ -423,32 +476,43 @@ def check_capability(
                     f"{capability.tool_id}: target {host!r} is a non-public IP address",
                 )
 
-    # 6. Active reconnaissance host allow-list.
-    if mode == ExecutionMode.ACTIVE_RECON:
-        if scope.allow_domains:
-            if not targets:
+    # 6. Host allow-list for active recon and direct target-touching probes.
+    # Offline credential-audit capabilities (e.g. hashcat) run on local hashes
+    # rather than network hosts, so omit host allow-list checks unless touches_target.
+    requires_target_allowlist = (
+        effective_touches_target
+        or (
+            mode == ExecutionMode.ACTIVE_RECON
+            and capability.impact_level != ImpactLevel.CREDENTIAL_AUDIT
+        )
+    )
+    if requires_target_allowlist and (scope.allow_domains or scope.allow_ips):
+        if not targets:
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: target-touching capability requires an in-scope host target",
+            )
+        for host in targets:
+            is_ip = _as_ip(host) is not None
+            if is_ip and not scope.allow_ips:
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
-                    f"{capability.tool_id}: active reconnaissance requires an in-scope host target",
+                    f"{capability.tool_id}: target IP {host!r} is outside allow_ips (domain-only scope)",
                 )
-            for host in targets:
-                if not _host_allowed(host, scope):
-                    return _deny(
-                        ErrorCode.SCOPE_BLOCKED,
-                        f"{capability.tool_id}: target host {host!r} is outside "
-                        f"allow_domains/allow_ips",
-                    )
-        elif scope.allow_ips:
-            for host in targets:
-                if _as_ip(host) is not None and not _host_allowed(host, scope):
-                    return _deny(
-                        ErrorCode.SCOPE_BLOCKED,
-                        f"{capability.tool_id}: target IP {host!r} is outside allow_ips",
-                    )
+            if not is_ip and not scope.allow_domains:
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target host {host!r} is outside allow_domains (IP-only scope)",
+                )
+            if not _host_allowed(host, scope):
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target host {host!r} is outside "
+                    f"allow_domains/allow_ips",
+                )
 
-    # 7. Active reconnaissance entity allow-list. Every target parameter value
-    # must match the allow-list (in raw or normalised host form).
-    if mode == ExecutionMode.ACTIVE_RECON and scope.allow_entities:
+    # 7. Entity allow-list for active recon and target-touching capabilities.
+    if requires_target_allowlist and scope.allow_entities:
         groups = _target_entity_groups(capability, params)
         if not groups:
             return _deny(

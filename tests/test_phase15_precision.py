@@ -9,7 +9,6 @@ import subprocess
 
 import pytest
 
-from hub.erkg.store import ERKGStore
 from hub.intake import MultiClueIntake, StructuredSeeds
 from hub.models import EntityType, is_functional_predicate
 from hub.tools.parsers.maigret import parse as parse_maigret

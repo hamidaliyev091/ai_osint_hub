@@ -652,9 +652,14 @@ def extra_host_bin_dirs(platform_name: Optional[str] = None) -> list[Path]:
     if plat.startswith("win") or (platform_name is None and _is_windows()):
         return []
     if plat == "darwin":
-        return [Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+        return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path.home() / "go" / "bin"]
     if plat.startswith("linux"):
-        return [Path.home() / ".local" / "bin", Path("/usr/local/bin"), Path("/snap/bin")]
+        return [
+            Path.home() / ".local" / "bin",
+            Path.home() / "go" / "bin",
+            Path("/usr/local/bin"),
+            Path("/snap/bin"),
+        ]
     return []
 
 
@@ -666,6 +671,14 @@ def _resolve_host_path(tool_id: str, binary: str) -> Optional[ResolvedTool]:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 path = str(candidate)
                 break
+    if not path and _is_windows():
+        win_candidates = [
+            Path.home() / "go" / "bin",
+            Path.home() / "tools" / binary.removesuffix(".exe"),
+        ]
+        existing_dirs = [str(d) for d in win_candidates if d.is_dir()]
+        if existing_dirs:
+            path = shutil.which(binary, path=os.pathsep.join(existing_dirs))
     if not path:
         return None
     suffix = Path(path).suffix.lower()

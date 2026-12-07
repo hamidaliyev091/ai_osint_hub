@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 
-from hub.cooking import extract_usernames_from_urls
+from hub.extractors import extract_usernames_from_urls
 from hub.models import EdgeType, EntityType
 from hub.tools.base import (
     EntityCandidate,
@@ -48,6 +48,16 @@ _GENERIC_PATH_SEGMENTS = frozenset({
 })
 
 
+_QUERY_IDENTITY_KEYS = frozenset({
+    "id", "user", "u", "username", "handle", "account", "name", "profile", "author",
+})
+_PROFILE_SUBTABS = frozenset({
+    "overview", "posts", "repos", "repositories", "activity", "followers",
+    "following", "comments", "badges", "stats", "about", "profile", "gists",
+    "projects", "pins",
+})
+
+
 def _url_path_segments(url: str) -> list[str]:
     try:
         from urllib.parse import urlsplit
@@ -62,8 +72,22 @@ def _url_path_segments(url: str) -> list[str]:
         return []
 
 
+def _url_query_identity_values(url: str) -> list[str]:
+    try:
+        from urllib.parse import parse_qs, urlsplit
+
+        qs = parse_qs(urlsplit(url).query)
+        values: list[str] = []
+        for key, raw_vals in qs.items():
+            if key.lower() in _QUERY_IDENTITY_KEYS:
+                values.extend(v.strip().strip("@") for v in raw_vals if v.strip())
+        return values
+    except ValueError:
+        return []
+
+
 def _is_root_only_url(url: str) -> bool:
-    return not _url_path_segments(url)
+    return not _url_path_segments(url) and not _url_query_identity_values(url)
 
 
 def _handle_matches_target(segment: str, target: str) -> bool:
@@ -80,16 +104,27 @@ def _handle_matches_target(segment: str, target: str) -> bool:
 
 
 def _is_generic_or_mismatched_url(url: str, target: str = "") -> bool:
+    query_values = _url_query_identity_values(url)
+    if query_values:
+        if not target or any(_handle_matches_target(val, target) for val in query_values):
+            return False
     segments = _url_path_segments(url)
     if not segments:
         return True
     final_seg = segments[-1].lower()
-    if final_seg in _GENERIC_PATH_SEGMENTS:
-        return True
     non_generic = [seg for seg in segments if seg.lower() not in _GENERIC_PATH_SEGMENTS]
     if not non_generic:
         return True
-    if target and not _handle_matches_target(final_seg, target):
+    if target:
+        if _handle_matches_target(final_seg, target):
+            return False
+        if (
+            _handle_matches_target(non_generic[0], target)
+            and all(s.lower() in (_PROFILE_SUBTABS | _GENERIC_PATH_SEGMENTS) for s in segments[segments.index(non_generic[0]) + 1:])
+        ):
+            return False
+        return True
+    if final_seg in _GENERIC_PATH_SEGMENTS:
         return True
     return False
 

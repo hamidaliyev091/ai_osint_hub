@@ -1,6 +1,5 @@
 """Entity resolution tests — canonicalization, derivation, alias merging."""
 
-import pytest
 
 from hub.erkg.resolution import (
     EntityResolver,
@@ -12,7 +11,7 @@ from hub.erkg.resolution import (
     parent_domain,
     split_hostname,
 )
-from hub.models import EdgeType, Entity, EntityType, utc_now
+from hub.models import EdgeType, EntityType, utc_now
 
 
 class TestEmailNormalization:

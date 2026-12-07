@@ -200,7 +200,7 @@ class TestEngineIntegration:
         ))
         store = engine.open_store(created.target_id)
         try:
-            hypotheses = store.list_hypotheses(created.target_id)
+            store.list_hypotheses(created.target_id)
             # Phase-8 hypothesis *claims* (not pivot hypotheses) are used for
             # speculative username/email entities.
             claims = store.list_claims(created.target_id)

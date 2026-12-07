@@ -25,7 +25,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any
 
 from hub.security.redaction import (
     clear_secrets,
@@ -111,6 +111,24 @@ PROVIDERS: dict[str, ProviderSpec] = {
                                 "api_key", "Hunter.io API Key"),),
         docs_url="https://hunter.io/api-keys",
     ),
+    "serpapi": ProviderSpec(
+        provider="serpapi",
+        label="SerpApi (Google Lens)",
+        fields=(CredentialField(("SERPAPI_API_KEY", "SERPAPI_KEY"),
+                                "api_key", "SerpApi API Key"),),
+        required=False,
+        docs_url="https://serpapi.com/manage-api-key",
+        notes="Optional BYOK provider for opt-in Google Lens reverse-image search.",
+    ),
+    "tineye": ProviderSpec(
+        provider="tineye",
+        label="TinEye API",
+        fields=(CredentialField(("TINEYE_API_KEY", "TINEYE_KEY"),
+                                "api_key", "TinEye API Key"),),
+        required=False,
+        docs_url="https://api.tineye.com/",
+        notes="Optional BYOK provider for opt-in TinEye reverse-image matching.",
+    ),
 }
 
 #: Tool id → credential provider (used by health checks and the pivot planner).
@@ -177,7 +195,10 @@ def _merge_values(vault: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]
 
 
 def _register_redaction(values: dict[str, dict[str, str]]) -> None:
-    clear_secrets()
+    # Clear only credential-vault providers so hub.ai API keys registered under
+    # ai_gemini / ai_deepseek / ai_openai remain protected in the redactor.
+    for provider in PROVIDERS:
+        clear_secrets(provider)
     for provider, provider_values in values.items():
         for secret in provider_values.values():
             register_secret(secret, provider)
@@ -243,7 +264,10 @@ def _provider_status(spec: ProviderSpec, values: dict[str, str]) -> dict[str, An
             missing = [name for name in missing]
     else:
         configured = all(fields[f.name]["configured"] for f in spec.fields)
-        auth_status = CONFIGURED if configured else MISSING_KEY
+        if configured:
+            auth_status = CONFIGURED
+        else:
+            auth_status = MISSING_KEY if spec.required else OPTIONAL_UNCONFIGURED
     return {
         "provider": spec.provider,
         "label": spec.label,
@@ -381,6 +405,8 @@ def configure_from_mapping(data: dict[str, Any], *,
             "token": ("censys_token", "censys_pat"),
         },
         "hunter": {"api_key": ("hunter_api_key", "hunter", "hunterio_api_key")},
+        "serpapi": {"api_key": ("serpapi_api_key", "serpapi", "serpapi_key")},
+        "tineye": {"api_key": ("tineye_api_key", "tineye", "tineye_key")},
     }
     lowered = {str(key).strip().lower(): value for key, value in (data or {}).items()}
     saved: dict[str, dict[str, Any]] = {}
@@ -401,6 +427,132 @@ def configure_from_mapping(data: dict[str, Any], *,
         except OSError:
             pass
     return saved
+
+
+def delete_provider(provider: str, *, sync_config: bool = True) -> dict[str, Any]:
+    """Remove a provider's credentials from the vault and clear its redaction entry."""
+    key = (provider or "").strip().lower()
+    if key not in PROVIDERS:
+        raise ValueError(f"unknown credential provider: {provider!r}")
+    vault = _read_vault()
+    removed = key in vault
+    vault.pop(key, None)
+    payload = {
+        "version": VAULT_VERSION,
+        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "providers": vault,
+    }
+    _atomic_write_json(vault_path(), payload)
+    clear_secrets(key)
+    reload_credentials(sync_config=False)
+    if sync_config:
+        try:
+            sync_theharvester_config()
+        except OSError:
+            pass
+    _clear_health_cache()
+    status = provider_status(key)
+    status["deleted"] = removed
+    return status
+
+
+def test_provider(
+    provider: str,
+    *,
+    transport: Any = None,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Verify configured credentials against the provider's lightweight status endpoint."""
+    import httpx
+
+    key = (provider or "").strip().lower()
+    spec = PROVIDERS.get(key)
+    if spec is None:
+        raise ValueError(f"unknown credential provider: {provider!r}")
+    status = provider_status(key)
+    if not status["configured"]:
+        return {
+            "ok": False,
+            "provider": key,
+            "auth_status": status["auth_status"],
+            "status_code": None,
+            "detail": f"{spec.label} is not configured",
+        }
+    values = _values(key)
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
+        "headers": {"User-Agent": "AI-OSINT-Hub/2.2"},
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            if key == "github":
+                resp = client.get(
+                    "https://api.github.com/user",
+                    headers={"Authorization": f"Bearer {values['token']}",
+                             "Accept": "application/vnd.github+json"},
+                )
+            elif key == "virustotal":
+                resp = client.get(
+                    "https://www.virustotal.com/api/v3/domains/example.com",
+                    headers={"x-apikey": values["api_key"]},
+                )
+            elif key == "shodan":
+                resp = client.get(
+                    "https://api.shodan.io/api-info",
+                    params={"key": values["api_key"]},
+                )
+            elif key == "censys":
+                if values.get("token"):
+                    resp = client.get(
+                        "https://api.platform.censys.io/v3/global/asset/host/1.1.1.1",
+                        headers={"Authorization": f"Bearer {values['token']}"},
+                    )
+                else:
+                    resp = client.get(
+                        "https://api.platform.censys.io/v3/global/asset/host/1.1.1.1",
+                        auth=(values.get("api_id", ""), values.get("api_secret", "")),
+                    )
+            elif key == "hunter":
+                resp = client.get(
+                    "https://api.hunter.io/v2/account",
+                    params={"api_key": values["api_key"]},
+                )
+            elif key == "serpapi":
+                resp = client.get(
+                    "https://serpapi.com/account.json",
+                    params={"api_key": values["api_key"]},
+                )
+            elif key == "tineye":
+                resp = client.get(
+                    "https://api.tineye.com/rest/remaining_searches/",
+                    headers={"x-api-key": values["api_key"]},
+                )
+            else:  # pragma: no cover - guarded by spec lookup
+                raise ValueError(f"unsupported provider: {key}")
+    except httpx.HTTPError as exc:
+        return {
+            "ok": False,
+            "provider": key,
+            "auth_status": status["auth_status"],
+            "status_code": None,
+            "detail": redact(f"connection failed: {type(exc).__name__}: {exc}"),
+        }
+
+    ok = 200 <= resp.status_code < 300
+    detail = (
+        f"{spec.label} verified (HTTP {resp.status_code})"
+        if ok
+        else redact(f"{spec.label} rejected or failed (HTTP {resp.status_code})")
+    )
+    return {
+        "ok": ok,
+        "provider": key,
+        "auth_status": status["auth_status"],
+        "status_code": int(resp.status_code),
+        "detail": detail,
+    }
 
 
 def _clear_health_cache() -> None:
@@ -459,6 +611,8 @@ def sync_theharvester_config() -> Path:
             value = get_secret(provider, field_name)
             if value:
                 section[yaml_field] = value
+            else:
+                section.pop(yaml_field, None)
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(yaml.safe_dump(existing, sort_keys=False, allow_unicode=True),
                    encoding="utf-8")
@@ -498,6 +652,8 @@ __all__ = [
     "get_provider_values",
     "masked_secret",
     "save_provider",
+    "delete_provider",
+    "test_provider",
     "configure_from_mapping",
     "sync_theharvester_config",
     "theharvester_config_path",

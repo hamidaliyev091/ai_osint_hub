@@ -135,7 +135,7 @@ class HypothesisGenerator:
             ))
 
         # ── 2. Resolution of contradictions ────────────────────────
-        for contradiction in self.store.list_contradictions(inv)[:10]:
+        for contradiction in self.store.list_contradictions(inv, resolved=False)[:10]:
             claim = self.store.get_claim(contradiction.claim_a)
             if claim is None:
                 continue
