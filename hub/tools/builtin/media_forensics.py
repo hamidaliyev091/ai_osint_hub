@@ -216,7 +216,7 @@ def _parse_xmp(raw_bytes: bytes, image_info: dict[str, Any], flags: list[str]) -
         if not cleaned_xml:
             continue
         try:
-            root = ET.fromstring(cleaned_xml)
+            root = ET.fromstring(cleaned_xml)  # nosec B314 - DOCTYPE/ENTITY stripped above
         except ET.ParseError:
             continue
         target_tags = {

@@ -353,7 +353,7 @@ def extract_visual_candidates(
             if ent.type == EntityType.EMAIL:
                 addr = ent.value.strip().lower()
                 if addr and "@" in addr and not is_noreply_email(addr) and "[bot]" not in addr:
-                    md5 = hashlib.md5(addr.encode("utf-8")).hexdigest()
+                    md5 = hashlib.md5(addr.encode("utf-8"), usedforsecurity=False).hexdigest()
                     push(
                         f"https://www.gravatar.com/avatar/{md5}?s=256&d=404",
                         "gravatar_avatar",

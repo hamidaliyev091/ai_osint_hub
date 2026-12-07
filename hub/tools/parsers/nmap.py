@@ -19,6 +19,7 @@ from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
 __all__ = ["parse"]
 
 _GREPABLE_IP_RE = re.compile(r"^Host:\s+(\S+)")
+_XML_DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)[^>]*>", re.IGNORECASE)
 
 
 def _evidence(raw: str, needle: str) -> str:
@@ -210,7 +211,8 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
 
     if "<nmaprun" in text or text.lstrip().startswith("<?xml"):
         try:
-            root = ET.fromstring(text.strip())
+            safe_xml = _XML_DOCTYPE_RE.sub("", text.strip())
+            root = ET.fromstring(safe_xml)  # nosec B314 - DOCTYPE/ENTITY stripped before stdlib parse
         except (ET.ParseError, ValueError):
             root = None
         if root is not None:

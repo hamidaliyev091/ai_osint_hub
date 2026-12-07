@@ -135,7 +135,7 @@ async def _lookup(client, md5: str) -> tuple[dict, bool, BuiltinOutput | None]:
 
 async def _execute(email: str, timeout_sec: int) -> BuiltinOutput:
     normalised = email.strip().lower()
-    md5 = hashlib.md5(normalised.encode("utf-8")).hexdigest()
+    md5 = hashlib.md5(normalised.encode("utf-8"), usedforsecurity=False).hexdigest()
     sha256 = hashlib.sha256(normalised.encode("utf-8")).hexdigest()
     client = make_client(timeout_sec=timeout_sec, follow_redirects=True,
                          headers={"Accept": "application/json"})

@@ -42,7 +42,7 @@ _UNIX_PATH_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._-]+)(?:/[^\s\"'<>]*)?"
 def _check_safe_xml(raw: bytes) -> ET.Element:
     if _XXE_RE.search(raw):
         raise ValueError("XXE / DOCTYPE or ENTITY declarations are forbidden in document XML")
-    return ET.fromstring(raw.decode("utf-8", errors="replace"))
+    return ET.fromstring(raw.decode("utf-8", errors="replace"))  # nosec B314 - DOCTYPE/ENTITY blocked above
 
 
 def _scan_text_indicators(text: str, *, out: dict[str, Any]) -> None:

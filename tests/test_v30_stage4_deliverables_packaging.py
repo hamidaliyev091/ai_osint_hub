@@ -6,6 +6,7 @@ import ast
 import base64
 import io
 import json
+import re
 import sys
 import tomllib
 import zipfile
@@ -481,3 +482,9 @@ class TestOpenCoreLicensingContainersAndCI:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for check_kw in ("ast", "Apache-2.0", "bandit", "cyclonedx", "trivy", "nmap whatweb hydra"):
             assert check_kw in ci_text
+        uses_lines = [line.strip() for line in ci_text.splitlines() if "uses:" in line]
+        assert uses_lines
+        for uline in uses_lines:
+            assert re.search(r"uses:\s+[^@]+@[0-9a-f]{40}\b", uline), (
+                f"GitHub Action must be pinned to a full 40-char commit SHA: {uline}"
+            )

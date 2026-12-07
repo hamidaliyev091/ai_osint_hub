@@ -43,7 +43,7 @@ def validate_provider_url(
     host = (parts.hostname or "").strip().lower().rstrip(".")
     if not host:
         return False, "AI provider URL missing hostname"
-    if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::"}:
+    if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::"}:  # nosec B104 - SSRF denylist check only
         return False, f"AI provider host {host!r} is blocked by metadata/unspecified SSRF guard"
     try:
         ip = ipaddress.ip_address(host)

@@ -403,7 +403,7 @@ def cmd_status(service: InvestigationService, args) -> int:
 
 
 def _is_port_available(host: str, port: int) -> bool:
-    family = socket.AF_INET6 if ":" in host and host != "0.0.0.0" else socket.AF_INET
+    family = socket.AF_INET6 if ":" in host and host != "0.0.0.0" else socket.AF_INET  # nosec B104 - address family check only
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -417,7 +417,7 @@ def _pick_free_port(host: str, preferred_port: int) -> int:
     for candidate in range(preferred_port + 1, preferred_port + 21):
         if _is_port_available(host, candidate):
             return candidate
-    family = socket.AF_INET6 if ":" in host and host != "0.0.0.0" else socket.AF_INET
+    family = socket.AF_INET6 if ":" in host and host != "0.0.0.0" else socket.AF_INET  # nosec B104 - address family check only
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
@@ -464,7 +464,7 @@ def cmd_serve(service: InvestigationService, args) -> int:
                 return 1
             chosen_port = _pick_free_port(args.host, chosen_port)
             print(f"Port {args.port} is busy; using free port {chosen_port}.")
-    url_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
+    url_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host  # nosec B104 - display URL normalization only
     url = f"http://{url_host}:{chosen_port}"
     print(f"AI OSINT Hub Intelligence Workbench → {url}")
     if getattr(args, "open", False):

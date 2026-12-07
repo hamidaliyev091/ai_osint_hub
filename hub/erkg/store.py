@@ -417,7 +417,7 @@ class ERKGStore:
         if "status" in updates and isinstance(updates["status"], RunStatus):
             updates["status"] = updates["status"].value
         sets = ", ".join(f"{k}=?" for k in updates)
-        self._write(f"UPDATE investigations SET {sets} WHERE target_id=?",
+        self._write(f"UPDATE investigations SET {sets} WHERE target_id=?",  # nosec B608 - columns allowlisted; values bound
                     (*updates.values(), target_id))
 
     def bump_counters(self, target_id: str, *, iterations: int = 0,
@@ -572,8 +572,9 @@ class ERKGStore:
         if types:
             type_values = [EntityType.coerce(t).value for t in types]
             placeholders = ",".join("?" for _ in type_values)
+            # `placeholders` contains '?' literals only; values are bound.
             rows = self._query_all(
-                f"SELECT * FROM entities WHERE investigation_id=? AND type IN ({placeholders})",
+                f"SELECT * FROM entities WHERE investigation_id=? AND type IN ({placeholders})",  # nosec B608
                 (investigation_id, *type_values),
             )
         else:
@@ -1090,9 +1091,10 @@ class ERKGStore:
         if not ids:
             return []
         placeholders = ",".join("?" for _ in ids)
+        # `placeholders` contains '?' literals only; values are bound.
         rows = self._query_all(
             f"""SELECT * FROM claims WHERE investigation_id=?
-                AND (subject_id IN ({placeholders}) OR object_id IN ({placeholders}))""",
+                AND (subject_id IN ({placeholders}) OR object_id IN ({placeholders}))""",  # nosec B608
             (investigation_id, *ids, *ids),
         )
         return self._rows_to_claims(rows)
@@ -1102,8 +1104,9 @@ class ERKGStore:
         if statuses:
             values = [s.value for s in statuses]
             placeholders = ",".join("?" for _ in values)
+            # `placeholders` contains '?' literals only; values are bound.
             row = self._query_one(
-                f"SELECT COUNT(*) c FROM claims WHERE investigation_id=? AND status IN ({placeholders})",
+                f"SELECT COUNT(*) c FROM claims WHERE investigation_id=? AND status IN ({placeholders})",  # nosec B608
                 (investigation_id, *values),
             )
         else:
@@ -1163,8 +1166,9 @@ class ERKGStore:
         for idx in range(0, len(claim_ids), chunk_size):
             chunk = claim_ids[idx: idx + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
+            # `placeholders` contains '?' literals only; values are bound.
             rows = self._query_all(
-                f"SELECT claim_id, artifact_id FROM claim_artifacts WHERE claim_id IN ({placeholders})",
+                f"SELECT claim_id, artifact_id FROM claim_artifacts WHERE claim_id IN ({placeholders})",  # nosec B608
                 chunk,
             )
             for row in rows:
@@ -1463,7 +1467,7 @@ class ERKGStore:
         if closing_note is not None:
             fields["closing_note"] = closing_note
         sets = ", ".join(f"{k}=?" for k in fields)
-        self._write(f"UPDATE hypotheses SET {sets} WHERE hypothesis_id=?",
+        self._write(f"UPDATE hypotheses SET {sets} WHERE hypothesis_id=?",  # nosec B608 - fixed columns; values bound
                     (*fields.values(), hypothesis_id))
 
     def get_hypothesis(self, hypothesis_id: str) -> Optional[Hypothesis]:

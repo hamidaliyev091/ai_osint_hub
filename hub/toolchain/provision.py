@@ -151,7 +151,7 @@ def download_phoneinfoga(destination: Path) -> tuple[bool, str]:
             headers={"User-Agent": "ai-osint-hub-provisioner",
                      "Accept": "application/vnd.github+json"},
         )
-        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310  # nosec B310 - HTTPS GitHub API endpoint
             release = json.loads(response.read().decode("utf-8"))
         tag = str(release.get("tag_name", "")).lstrip("v") or "latest"
         assets = release.get("assets") or []
@@ -164,10 +164,12 @@ def download_phoneinfoga(destination: Path) -> tuple[bool, str]:
         if asset is None:
             return False, f"release asset {wanted!r} not found for tag {tag}"
         destination.mkdir(parents=True, exist_ok=True)
+        dl_url = str(asset.get("browser_download_url") or "")
+        if not dl_url.startswith("https://"):
+            return False, f"unexpected non-HTTPS download URL for {wanted!r}: {dl_url!r}"
         with tempfile.TemporaryDirectory(prefix="phoneinfoga_") as temporary:
             archive = Path(temporary) / wanted
-            with urllib.request.urlopen(asset["browser_download_url"],
-                                        timeout=120) as response:  # noqa: S310
+            with urllib.request.urlopen(dl_url, timeout=120) as response:  # noqa: S310  # nosec B310 - HTTPS GitHub release URL
                 archive.write_bytes(response.read())
             with tarfile.open(archive, "r:gz") as tar:
                 temp_root = Path(temporary).resolve()
@@ -192,7 +194,7 @@ def download_phoneinfoga(destination: Path) -> tuple[bool, str]:
                 if hasattr(tarfile, "data_filter"):
                     tar.extractall(temporary, filter="data")
                 else:
-                    tar.extractall(temporary)  # noqa: S202 - pre-validated members above
+                    tar.extractall(temporary)  # noqa: S202  # nosec B202 - all members pre-validated above
             candidates = list(Path(temporary).rglob("phoneinfoga*"))
             binary = next((path for path in candidates
                            if path.is_file() and not path.suffix

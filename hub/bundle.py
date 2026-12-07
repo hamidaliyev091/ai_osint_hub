@@ -231,7 +231,7 @@ def _scrub_sqlite_copy(db_path: Path) -> tuple[str, ...]:
         }
         has_title = "title" in inv_cols
         sel_cols = "target_id, raw_input, config_json, stop_reason, objectives_json" + (", title" if has_title else "")
-        for row in conn.execute(f"SELECT {sel_cols} FROM investigations").fetchall():
+        for row in conn.execute(f"SELECT {sel_cols} FROM investigations").fetchall():  # nosec B608 - sel_cols built from fixed literals only
             if has_title:
                 conn.execute(
                     """UPDATE investigations
@@ -867,8 +867,9 @@ def _rewrite_db_target_id(db_path: Path, old_id: str, new_id: str) -> None:
             "iterations",
         ):
             if _table_exists(conn, table):
+                # `table` is constrained to the hardcoded allowlist tuple above.
                 conn.execute(
-                    f"UPDATE {table} SET investigation_id=? WHERE investigation_id=?",
+                    f"UPDATE {table} SET investigation_id=? WHERE investigation_id=?",  # nosec B608
                     (new_id, old_id),
                 )
         if _table_exists(conn, "ai_insights"):
