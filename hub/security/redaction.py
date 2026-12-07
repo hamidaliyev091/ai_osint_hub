@@ -7,6 +7,7 @@ reach SQLite evidence artifacts, the execution ledger, CLI output or the web UI.
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import Any
 
@@ -14,6 +15,17 @@ _SECRETS: dict[str, str] = {}
 _LOCK = threading.RLock()
 _MIN_SECRET_LEN = 4
 _PLACEHOLDER = "[REDACTED:{provider}]"
+_PROXY_CRED_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^@\s/]+)@")
+
+
+def scrub_proxy_credentials(text: Any) -> str:
+    """Scrub embedded ``user:pass@`` credentials from proxy URLs in text."""
+    if text is None:
+        return ""
+    value = str(text)
+    if not value:
+        return value
+    return _PROXY_CRED_RE.sub(r"\1***@", value)
 
 
 def register_secret(value: Any, provider: str) -> None:
@@ -55,7 +67,7 @@ def redact(text: Any) -> str:
     """Replace every registered secret occurrence with ``[REDACTED:<PROVIDER>]``."""
     if text is None:
         return ""
-    result = str(text)
+    result = scrub_proxy_credentials(str(text))
     if not result:
         return result
     with _LOCK:
@@ -94,6 +106,7 @@ __all__ = [
     "unregister_secret",
     "clear_secrets",
     "registered_count",
+    "scrub_proxy_credentials",
     "redact",
     "redact_obj",
     "masked_preview",

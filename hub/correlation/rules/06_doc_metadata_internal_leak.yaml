@@ -1,0 +1,17 @@
+schema_version: "1.0.0"
+rule_id: "doc_metadata_internal_leak"
+title: "Public Document Leaks Internal Usernames, Workstation Paths, or Software"
+severity: "medium"
+risk_score: 6.2
+attack_path:
+  - "Published PDF/OOXML file contains embedded OS file paths or local usernames"
+  - "Reveals internal AD/workstation naming schemes and software patch targets for social engineering"
+remediation: "Strip author/company/path metadata in document publishing pipelines before public release."
+match:
+  kind: "entity_match"
+  any_of:
+    - entity_types: ["hash", "username", "person"]
+      attr_equals:
+        doc_leak: "true"
+    - entity_types: ["hash", "username", "person"]
+      attr_present: ["internal_paths"]

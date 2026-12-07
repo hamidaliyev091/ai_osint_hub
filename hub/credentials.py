@@ -129,6 +129,38 @@ PROVIDERS: dict[str, ProviderSpec] = {
         docs_url="https://api.tineye.com/",
         notes="Optional BYOK provider for opt-in TinEye reverse-image matching.",
     ),
+    "urlscan": ProviderSpec(
+        provider="urlscan",
+        label="urlscan.io",
+        fields=(CredentialField(("URLSCAN_API_KEY",), "api_key", "urlscan.io API Key"),),
+        docs_url="https://urlscan.io/docs/api/",
+    ),
+    "greynoise": ProviderSpec(
+        provider="greynoise",
+        label="GreyNoise",
+        fields=(CredentialField(("GREYNOISE_API_KEY",), "api_key", "GreyNoise API Key"),),
+        docs_url="https://docs.greynoise.io/",
+    ),
+    "abuseipdb": ProviderSpec(
+        provider="abuseipdb",
+        label="AbuseIPDB",
+        fields=(CredentialField(("ABUSEIPDB_API_KEY",), "api_key", "AbuseIPDB API Key"),),
+        docs_url="https://docs.abuseipdb.com/",
+    ),
+    "otx": ProviderSpec(
+        provider="otx",
+        label="AlienVault OTX",
+        fields=(CredentialField(("OTX_API_KEY", "ALIENVAULT_OTX_API_KEY"), "api_key", "AlienVault OTX API Key"),),
+        docs_url="https://otx.alienvault.com/api",
+    ),
+    "nvd": ProviderSpec(
+        provider="nvd",
+        label="NVD API v2",
+        fields=(CredentialField(("NVD_API_KEY",), "api_key", "NVD API Key"),),
+        required=False,
+        docs_url="https://nvd.nist.gov/developers/request-an-api-key",
+        notes="Optional key raises NVD rate limits; keyless enrichment still supported.",
+    ),
 }
 
 #: Tool id → credential provider (used by health checks and the pivot planner).
@@ -138,6 +170,11 @@ TOOL_PROVIDER: dict[str, str] = {
     "shodan_lookup": "shodan",
     "censys_lookup": "censys",
     "hunter_lookup": "hunter",
+    "urlscan_lookup": "urlscan",
+    "greynoise_lookup": "greynoise",
+    "abuseipdb_lookup": "abuseipdb",
+    "otx_lookup": "otx",
+    "cve_enrich": "nvd",
 }
 
 _CACHE: dict[str, dict[str, str]] | None = None
@@ -251,8 +288,8 @@ def _provider_status(spec: ProviderSpec, values: dict[str, str]) -> dict[str, An
         for field_spec in spec.fields
     }
     missing = [name for name, item in fields.items() if not item["configured"]]
-    if spec.provider == "github":
-        configured = bool(values.get("token"))
+    if spec.provider in {"github", "nvd"}:
+        configured = bool(values.get("token") if spec.provider == "github" else values.get("api_key"))
         auth_status = CONFIGURED if configured else KEYLESS_LIMITED
     elif spec.mode == "any_required":
         token_ok = bool(values.get("token"))

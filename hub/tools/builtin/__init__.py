@@ -29,3 +29,4 @@ class BuiltinOutput(BaseModel):
     exit_code: int = 0
     error_code: ErrorCode | None = None
     error_message: str = Field(default="")
+    retry_after_sec: float | None = None

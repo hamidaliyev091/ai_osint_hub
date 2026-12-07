@@ -31,6 +31,7 @@ from hub.models import (
     utc_now,
 )
 from hub.security.quarantine import detect_injection, sanitize_untrusted
+from hub.security.redaction import scrub_proxy_credentials
 
 DOSSIER_VERSION = "2.0.0"
 _MAX_MD_VALUE = 200
@@ -373,8 +374,17 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "artifact_ids": [ent.created_by_artifact] if ent.created_by_artifact else [],
         })
 
+    from hub.correlation import evaluate_correlation
     from hub.erkg.analytics import correlate_visual_assets
+
     visual_correlations = correlate_visual_assets(graph)
+    correlated_findings = [
+        f.model_dump(mode="json") for f in evaluate_correlation(store, target_id)
+    ]
+
+    scope_payload = investigation.config.scope.model_dump(mode="json")
+    if scope_payload.get("proxy_url"):
+        scope_payload["proxy_url"] = scrub_proxy_credentials(scope_payload["proxy_url"])
 
     return {
         "dossier_version": DOSSIER_VERSION,
@@ -389,7 +399,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "iterations": investigation.iteration_count,
             "tool_calls": investigation.tool_calls,
             "seed_entity_ids": investigation.seed_entity_ids,
-            "scope": investigation.config.scope.model_dump(mode="json"),
+            "scope": scope_payload,
             "budgets": investigation.config.budgets.model_dump(mode="json"),
             "pivot_weights": investigation.config.weights.model_dump(mode="json"),
             "min_pivot_threshold": investigation.config.min_pivot_threshold,
@@ -403,6 +413,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "artifact_count": len(artifacts),
             "contradiction_count": len(contradictions),
             "vulnerability_count": len(vulnerabilities),
+            "correlated_finding_count": len(correlated_findings),
             "visual_asset_count": len(visual_assets),
             "ledger_statuses": ledger_status_counts,
             "hypothesis_statuses": hypothesis_status_counts,
@@ -429,6 +440,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
         "provenance_artifacts": [_artifact_summary(artifact) for artifact in artifacts],
         "ai_insights": ai_insights,
         "vulnerabilities": vulnerabilities,
+        "correlated_findings": correlated_findings,
         "visual_assets": visual_assets,
         "visual_correlations": visual_correlations,
     }
@@ -757,6 +769,23 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"max score={corr.get('max_score', 0.0)}"
                 )
             lines.append("")
+
+    correlated = dossier.get("correlated_findings") or []
+    if correlated:
+        lines += [
+            "## 11. Correlated Attack-Path Findings",
+            "",
+            "| Rule | Title | Severity | Risk | Status | Summary | Evidence |",
+            "|---|---|---|---:|---|---|---|",
+        ]
+        for cf in correlated:
+            lines.append(
+                f"| `{_md_value(cf.get('rule_id'), 40)}` | {_md_value(cf.get('title'), 80)} "
+                f"| {_md_value(cf.get('severity'), 16)} | {float(cf.get('risk_score') or 0.0):.1f} "
+                f"| {cf.get('epistemic_status')} | {_md_value(cf.get('evidence_summary'), 90)} "
+                f"| {_cite(cf.get('cited_artifact_ids') or [])} |"
+            )
+        lines.append("")
 
     return "\n".join(lines)
 
@@ -1263,6 +1292,27 @@ footer {{
                     f"max score={_h(corr.get('max_score', 0.0))}</li>"
                 )
             parts.append("</ul>")
+
+    correlated = dossier.get("correlated_findings") or []
+    if correlated:
+        parts.append("<h2>11. Correlated Attack-Path Findings</h2>")
+        parts.append(
+            "<table><tr><th>Rule</th><th>Title</th><th>Severity</th><th>Risk</th>"
+            "<th>Status</th><th>Summary</th><th>Evidence</th></tr>"
+        )
+        for cf in correlated:
+            cites = ", ".join(
+                f"<code>{_h(aid)}</code>" for aid in (cf.get("cited_artifact_ids") or [])[:8]
+            )
+            parts.append(
+                f"<tr><td><code>{_h(cf.get('rule_id'), 50)}</code></td>"
+                f"<td>{_h(cf.get('title'), 100)}</td>"
+                f"<td>{_h(cf.get('severity'), 24)}</td>"
+                f"<td>{_h(round(float(cf.get('risk_score') or 0.0), 1))}</td>"
+                f"<td><span class=\"badge {_h(cf.get('epistemic_status'))}\">{_h(cf.get('epistemic_status'))}</span></td>"
+                f"<td>{_h(cf.get('evidence_summary'), 140)}</td><td>{cites}</td></tr>"
+            )
+        parts.append("</table>")
 
     parts.append(f"<footer>{_h(DOSSIER_VERSION)} · generated {_h(generated_at)}</footer>")
     parts.append("</main></body></html>")

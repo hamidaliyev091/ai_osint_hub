@@ -1,0 +1,12 @@
+schema_version: "1.0.0"
+rule_id: "unresolved_high_conf_contradiction"
+title: "Unresolved High-Confidence Evidentiary Contradiction Requires Analyst Review"
+severity: "medium"
+risk_score: 5.5
+attack_path:
+  - "Two independent sources produced conflicting functional claims at >= 0.70 confidence"
+  - "Unresolved contradiction leaves asset attribution, status, or exposure ambiguous"
+remediation: "Inspect competing EvidenceArtifacts and resolve the contradiction via 'ai-osint-hub resolve'."
+match:
+  kind: "unresolved_contradiction"
+  min_confidence: 0.70

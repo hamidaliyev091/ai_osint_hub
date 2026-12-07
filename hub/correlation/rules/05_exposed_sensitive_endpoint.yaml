@@ -1,0 +1,17 @@
+schema_version: "1.0.0"
+rule_id: "exposed_sensitive_endpoint"
+title: "Exposed Sensitive Admin, Environment, VCS, or API Spec Endpoint"
+severity: "high"
+risk_score: 8.0
+attack_path:
+  - "Sensitive endpoint path (/admin, /.env, /.git, /swagger, /actuator) discovered"
+  - "Exposes configuration secrets, source metadata, or unauthenticated management/API attack surface"
+remediation: "Restrict sensitive management/API paths behind VPN/SSO auth and strip .env/.git artifacts from web roots."
+match:
+  kind: "entity_match"
+  any_of:
+    - entity_types: ["url"]
+      value_regex_any:
+        - "(?i)/(?:admin|wp-admin|administrator|phpmyadmin|swagger|openapi\\.json|api-docs|\\.env|\\.git(?:/|$)|phpinfo\\.php|actuator)"
+      attr_not_equals:
+        status_code: "404"

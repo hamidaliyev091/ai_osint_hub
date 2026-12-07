@@ -739,6 +739,23 @@ def cmd_timeline(service: InvestigationService, args) -> int:
     return 0
 
 
+def cmd_findings(service: InvestigationService, args) -> int:
+    result = service.findings(args.target_id, rules_dir=getattr(args, "rules_dir", None))
+    if args.json:
+        _print_json(result)
+        return 1 if _is_error(result) else 0
+    if _is_error(result):
+        print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])), file=sys.stderr)
+        return 1
+    print(f"Correlated Findings for {result['target_id']} ({result['count']} finding(s)):")
+    for item in result.get("findings", []):
+        print(
+            f"  [{item['severity'].upper():8}] risk={float(item['risk_score']):.1f} "
+            f"{item['rule_id']}: {item['title']} — {item['evidence_summary']}"
+        )
+    return 0
+
+
 def cmd_diff(service: InvestigationService, args) -> int:
     result = service.diff(args.target_id_a, args.target_id_b)
     if args.json:
@@ -936,6 +953,12 @@ def _parse_scope(args) -> Optional[dict[str, Any]]:
         scope["trusted_roe_pubkeys"] = resolve_trusted_pubkeys(args.trusted_pubkey)
     if getattr(args, "require_signed_roe", False):
         scope["require_signed_roe"] = True
+    if getattr(args, "proxy", None):
+        scope["proxy_url"] = str(args.proxy).strip()
+    if getattr(args, "ua_profile", None):
+        scope["ua_profile"] = str(args.ua_profile).strip().lower()
+    if getattr(args, "target_max_rps", None) is not None:
+        scope["target_max_rps"] = float(args.target_max_rps)
     return scope or None
 
 
@@ -1059,6 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
                              help="pinned Ed25519 public key (base64, PEM, or path) for RoE verification")
     investigate.add_argument("--require-signed-roe", action="store_true", default=False,
                              help="fail closed unless a verified signed RoE envelope is active")
+    investigate.add_argument("--proxy", default=None,
+                             help="optional egress proxy URL (http, https, socks5, socks5h)")
+    investigate.add_argument("--ua-profile", choices=["default", "browser", "minimal"], default=None,
+                             help="HTTP User-Agent profile for builtin collectors")
+    investigate.add_argument("--target-max-rps", type=float, default=None,
+                             help="unified per-target-host max requests/second (default 5.0)")
     investigate.add_argument("--no-reflection", action="store_true",
                              help="skip the quarantine-safe LLM reflection packet")
     investigate.add_argument("--report", choices=["md", "json", "html"], default=None,
@@ -1268,6 +1297,12 @@ def build_parser() -> argparse.ArgumentParser:
     resolve_cmd.add_argument("--note", default="", help="resolution note")
     resolve_cmd.add_argument("--json", action="store_true")
     resolve_cmd.set_defaults(handler=cmd_resolve)
+
+    findings_cmd = subparsers.add_parser("findings", help="evaluate YAML attack-path correlation findings")
+    findings_cmd.add_argument("target_id")
+    findings_cmd.add_argument("--rules-dir", default=None, help="optional directory of extra YAML rules")
+    findings_cmd.add_argument("--json", action="store_true")
+    findings_cmd.set_defaults(handler=cmd_findings)
     return parser
 
 

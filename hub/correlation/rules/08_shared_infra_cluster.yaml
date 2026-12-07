@@ -1,0 +1,14 @@
+schema_version: "1.0.0"
+rule_id: "shared_infra_cluster"
+title: "Shared Infrastructure Cluster via Favicon Hash or TLS Certificate Fingerprint"
+severity: "medium"
+risk_score: 5.8
+attack_path:
+  - "Multiple domains, subdomains, or IPs share an identical favicon mmh3 hash or TLS certificate SHA-256"
+  - "Indicates shared origin backend, shadow IT staging host, or shared reverse-proxy surface"
+remediation: "Confirm ownership of every clustered asset, remove orphaned aliases, and enforce TLS/SNI origin isolation."
+match:
+  kind: "shared_attribute_cluster"
+  entity_types: ["domain", "subdomain", "ip", "url"]
+  attribute_keys: ["mmh3", "favicon_hash", "tls_sha256", "cert_sha256", "san_cluster"]
+  min_entities: 2

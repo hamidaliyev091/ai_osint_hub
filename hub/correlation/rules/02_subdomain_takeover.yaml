@@ -1,0 +1,18 @@
+schema_version: "1.0.0"
+rule_id: "subdomain_takeover"
+title: "Dangling Subdomain Takeover Vulnerability"
+severity: "high"
+risk_score: 8.8
+attack_path:
+  - "DNS CNAME/NS/MX record points to deprovisioned external cloud resource"
+  - "Unclaimed provider HTTP fingerprint confirmed; attacker can claim hostname and serve arbitrary content"
+remediation: "Remove stale DNS records immediately or reclaim the backing cloud resource/tenant."
+match:
+  kind: "entity_match"
+  any_of:
+    - entity_types: ["vulnerability"]
+      attr_equals:
+        takeover: "true"
+    - entity_types: ["vulnerability"]
+      value_regex_any:
+        - "(?i)^subdomain takeover\\s*\\("

@@ -18,7 +18,10 @@ import asyncio
 import contextvars
 import ipaddress
 import json
+import os
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
@@ -27,10 +30,13 @@ import httpx
 
 from hub.models import ErrorCode, ScopeConfig
 from hub.security.policy import assert_safe_host, is_public_ip, resolve_safe_ips, url_in_scope
+from hub.security.redaction import register_secret, scrub_proxy_credentials
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
     "USER_AGENT",
+    "UA_PROFILES",
+    "ALLOWED_PROXY_SCHEMES",
     "MAX_BODY_BYTES",
     "MAX_JSON_BYTES",
     "REDIRECT_STATUSES",
@@ -38,6 +44,10 @@ __all__ = [
     "_PinnedIPBackend",
     "FetchResult",
     "timeout_of",
+    "validate_proxy_url",
+    "resolve_proxy_url",
+    "resolve_user_agent",
+    "parse_retry_after",
     "make_client",
     "extract_host",
     "origin_of",
@@ -50,6 +60,15 @@ __all__ = [
 ]
 
 USER_AGENT = "AI-OSINT-Hub/2.2 (+https://github.com/hamidaliyev091/ai_osint_hub)"
+UA_PROFILES: dict[str, str] = {
+    "default": USER_AGENT,
+    "browser": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "minimal": "Mozilla/5.0",
+}
+ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 #: Bound for page/text bodies (photon crawler: root, robots.txt, sitemap.xml).
 MAX_BODY_BYTES = 200 * 1024
 #: Bound for JSON API payloads (GitHub events/repos can be a few hundred KB).
@@ -57,9 +76,27 @@ MAX_JSON_BYTES = 4 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECT_HOPS = 3
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+_INTERNAL_EXACT_HOSTS = frozenset({"localhost", "metadata.google.internal", "instance-data"})
+_INTERNAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _PINNED_HOST_IPS: contextvars.ContextVar[dict[str, tuple[str, ...]] | None] = (
     contextvars.ContextVar("_pinned_host_ips", default=None)
 )
+
+
+def _assert_safe_host_offline(host: str) -> tuple[bool, str]:
+    """Offline SSRF host gate for ``socks5h://`` so no local DNS lookup leaks."""
+    norm = str(host or "").strip().lower().rstrip(".").strip("[]")
+    if not norm or "/" in norm or "@" in norm or any(ch.isspace() for ch in norm):
+        return False, f"invalid or empty host: {host!r}"
+    try:
+        ipaddress.ip_address(norm)
+    except ValueError:
+        if norm in _INTERNAL_EXACT_HOSTS or norm.endswith(_INTERNAL_HOST_SUFFIXES):
+            return False, f"blocked internal hostname {norm!r}"
+        return True, f"offline SSRF check passed for {norm} via remote-DNS proxy"
+    if not is_public_ip(norm):
+        return False, f"blocked non-public IP address {norm}"
+    return True, f"public IP address {norm}"
 
 
 class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
@@ -139,18 +176,100 @@ def timeout_of(timeout_sec: int) -> httpx.Timeout:
     return httpx.Timeout(total, connect=min(10, total))
 
 
-def make_client(*, timeout_sec: int, follow_redirects: bool = False,
-                headers: dict[str, str] | None = None) -> httpx.AsyncClient:
-    """Build the shared httpx client (https, single User-Agent, bounded timeouts)."""
-    merged = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+def validate_proxy_url(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError(
+            f"Unsupported proxy URL {scrub_proxy_credentials(text)!r}; "
+            f"allowed schemes: {sorted(ALLOWED_PROXY_SCHEMES)}"
+        )
+    if parsed.password:
+        register_secret(parsed.password, "PROXY")
+    return text
+
+
+def resolve_proxy_url(scope: ScopeConfig | None = None, explicit: str | None = None) -> str | None:
+    """Resolve egress proxy URL from explicit arg, ScopeConfig, or ``AI_OSINT_HUB_PROXY``."""
+    for candidate in (
+        explicit,
+        getattr(scope, "proxy_url", None) if scope is not None else None,
+        os.environ.get("AI_OSINT_HUB_PROXY"),
+    ):
+        validated = validate_proxy_url(candidate)
+        if validated:
+            return validated
+    return None
+
+
+def resolve_user_agent(scope: ScopeConfig | None = None, ua_profile: str | None = None) -> str:
+    profile = str(
+        ua_profile or (getattr(scope, "ua_profile", None) if scope is not None else None) or "default"
+    ).strip().lower()
+    return UA_PROFILES.get(profile, USER_AGENT)
+
+
+def parse_retry_after(value: Any, *, cap_sec: int = 3600) -> int | None:
+    """Parse HTTP ``Retry-After`` seconds or HTTP-date into a capped positive int."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    cap = max(1, int(cap_sec))
+    try:
+        secs = float(text)
+        if secs <= 0:
+            return 1
+        return min(cap, max(1, int(round(secs))))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    return min(cap, max(1, int(round(delta))))
+
+
+def make_client(
+    *,
+    timeout_sec: int,
+    follow_redirects: bool = False,
+    headers: dict[str, str] | None = None,
+    scope: ScopeConfig | None = None,
+    proxy_url: str | None = None,
+    ua_profile: str | None = None,
+) -> httpx.AsyncClient:
+    """Build the shared httpx client with OPSEC proxy, UA profile, and bounded timeouts."""
+    effective_ua = resolve_user_agent(scope=scope, ua_profile=ua_profile)
+    effective_proxy = resolve_proxy_url(scope=scope, explicit=proxy_url)
+    merged = {"User-Agent": effective_ua, "Accept": "*/*"}
     if headers:
         merged.update({str(key): str(value) for key, value in headers.items()})
-    client = httpx.AsyncClient(
-        timeout=timeout_of(timeout_sec),
-        follow_redirects=follow_redirects,
-        headers=merged,
+    client_kwargs: dict[str, Any] = {
+        "timeout": timeout_of(timeout_sec),
+        "follow_redirects": follow_redirects,
+        "headers": merged,
+        "trust_env": False,
+    }
+    if effective_proxy:
+        client_kwargs["proxy"] = effective_proxy
+    client = httpx.AsyncClient(**client_kwargs)
+    setattr(client, "_osint_proxy_url", effective_proxy)
+    setattr(
+        client,
+        "_osint_proxy_scheme",
+        urlsplit(effective_proxy).scheme.lower() if effective_proxy else "",
     )
-    _ensure_pinned_transport(client)
+    if not effective_proxy:
+        _ensure_pinned_transport(client)
     return client
 
 
@@ -225,11 +344,11 @@ async def fetch(client: httpx.AsyncClient, url: str,
             )
     except httpx.TimeoutException as exc:
         return FetchResult(url=url,
-                           error=f"request timed out: {type(exc).__name__}: {exc}",
+                           error=scrub_proxy_credentials(f"request timed out: {type(exc).__name__}: {exc}"),
                            error_code=ErrorCode.TIMEOUT)
     except httpx.HTTPError as exc:
         return FetchResult(url=url,
-                           error=f"HTTP request failed: {type(exc).__name__}: {exc}",
+                           error=scrub_proxy_credentials(f"HTTP request failed: {type(exc).__name__}: {exc}"),
                            error_code=ErrorCode.SPAWN_ERROR)
 
 
@@ -238,16 +357,24 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                      scope: ScopeConfig | None = None,
                      enforce_allowlist: bool = False,
                      max_hops: int = MAX_REDIRECT_HOPS,
-                     max_bytes: int = MAX_BODY_BYTES) -> FetchResult:
-    """GET ``url`` following redirects manually, validating every hop's host.
+                     max_bytes: int = MAX_BODY_BYTES,
+                     method: str = "GET") -> FetchResult:
+    """HTTP GET/HEAD ``url`` following redirects manually, validating every hop's host.
 
     ``client`` must be created with ``follow_redirects=False``. Redirects are
     only followed for http(s) and only after ``validate(host)`` and optional
     ``scope`` checks allow the hop.
     """
+    http_method = "HEAD" if str(method or "GET").strip().upper() == "HEAD" else "GET"
     current = str(url or "").strip()
     hops: list[str] = []
-    is_real_transport = _ensure_pinned_transport(client)
+    proxy_url_val = getattr(client, "_osint_proxy_url", None)
+    proxy_active = bool(proxy_url_val)
+    proxy_scheme = (
+        str(getattr(client, "_osint_proxy_scheme", "") or "").lower()
+        or (urlsplit(str(proxy_url_val)).scheme.lower() if proxy_active else "")
+    )
+    is_real_transport = False if proxy_active else _ensure_pinned_transport(client)
     for hop in range(max_hops + 1):
         try:
             scheme = urlsplit(current).scheme.lower()
@@ -271,7 +398,9 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                                    error=f"scope guard blocked {current!r}: {scope_reason}",
                                    error_code=ErrorCode.SCOPE_BLOCKED)
         pinned_ips: list[str] = []
-        if validate is assert_safe_host:
+        if validate is assert_safe_host and proxy_scheme == "socks5h":
+            safe, reason = _assert_safe_host_offline(host)
+        elif validate is assert_safe_host:
             safe, pinned_ips, reason = await asyncio.to_thread(resolve_safe_ips, host)
         else:
             safe, reason = await asyncio.to_thread(validate, host)
@@ -294,7 +423,7 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                 stream_kwargs["extensions"] = {"sni_hostname": host}
         try:
             try:
-                async with client.stream("GET", current, **stream_kwargs) as response:
+                async with client.stream(http_method, current, **stream_kwargs) as response:
                     status = int(response.status_code)
                     headers = header_map(response)
                     final_url = str(response.url)
@@ -316,7 +445,7 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                         hops.append(target)
                         current = target
                         continue
-                    body = await read_limited(response, max_bytes)
+                    body = b"" if http_method == "HEAD" else await read_limited(response, max_bytes)
                     return FetchResult(url=final_url, status_code=status, headers=headers,
                                        body=body, hops=hops,
                                        truncated=len(body) >= max_bytes)
@@ -325,11 +454,11 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                     _PINNED_HOST_IPS.reset(token)
         except httpx.TimeoutException as exc:
             return FetchResult(url=current, hops=hops,
-                               error=f"request timed out: {type(exc).__name__}: {exc}",
+                               error=scrub_proxy_credentials(f"request timed out: {type(exc).__name__}: {exc}"),
                                error_code=ErrorCode.TIMEOUT)
         except httpx.HTTPError as exc:
             return FetchResult(url=current, hops=hops,
-                               error=f"HTTP request failed: {type(exc).__name__}: {exc}",
+                               error=scrub_proxy_credentials(f"HTTP request failed: {type(exc).__name__}: {exc}"),
                                error_code=ErrorCode.SPAWN_ERROR)
     return FetchResult(url=current, hops=hops,
                        error=f"too many redirects (more than {max_hops})",

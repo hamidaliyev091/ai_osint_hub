@@ -316,7 +316,7 @@ class TestCredentialsWebApi:
         rows = {row["tool_id"]: row for row in payload["tools"]}
         assert rows["virustotal_lookup"]["auth_status"] == "CONFIGURED"
         assert rows["virustotal_lookup"]["auth_ready"] is True
-        assert payload["total"] == 33
+        assert payload["total"] == 42
 
 
 # ════════════════════════════════════════════════════════════════════════

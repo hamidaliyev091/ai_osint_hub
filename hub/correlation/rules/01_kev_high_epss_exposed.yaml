@@ -1,0 +1,21 @@
+schema_version: "1.0.0"
+rule_id: "kev_high_epss_exposed"
+title: "CISA KEV or High-EPSS Critical Vulnerability Exposed"
+severity: "critical"
+risk_score: 9.5
+attack_path:
+  - "Exposed network or web service identified by active scanner"
+  - "Vulnerability actively exploited (CISA KEV) or high exploit probability (EPSS >= 0.5 / CVSS >= 9.0)"
+remediation: "Patch or mitigate affected service immediately per CISA KEV due dates and verify exposure removal."
+match:
+  kind: "entity_match"
+  any_of:
+    - entity_types: ["vulnerability"]
+      attr_equals:
+        cisa_kev: "true"
+    - entity_types: ["vulnerability"]
+      attr_gte:
+        epss_score: 0.5
+    - entity_types: ["vulnerability"]
+      attr_gte:
+        cvss_v3: 9.0

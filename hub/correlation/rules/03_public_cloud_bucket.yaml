@@ -1,0 +1,18 @@
+schema_version: "1.0.0"
+rule_id: "public_cloud_bucket"
+title: "Publicly Accessible or Listable Cloud Storage Bucket"
+severity: "high"
+risk_score: 8.5
+attack_path:
+  - "Predictable organization/domain bucket slug resolves on S3, GCS, or Azure Blob"
+  - "Bucket ACL permits anonymous directory listing or public object read access"
+remediation: "Enable Block Public Access / uniform IAM, remove AllUsers/AuthenticatedUsers grants, and audit bucket contents."
+match:
+  kind: "entity_match"
+  any_of:
+    - entity_types: ["vulnerability"]
+      attr_contains_any:
+        exposure: ["public_listable", "public_readable"]
+    - entity_types: ["url"]
+      attr_contains_any:
+        exposure: ["public_listable", "public_readable"]

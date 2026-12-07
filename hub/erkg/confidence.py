@@ -59,6 +59,15 @@ _TOOL_DEFAULT_UPSTREAMS: dict[str, str] = {
     "tls_cert": "upstream:active_tls",
     "rdap_lookup": "upstream:rdap",
     "whois_lookup": "upstream:whois",
+    "subdomain_takeover": "upstream:subdomain_takeover",
+    "cloud_buckets": "upstream:cloud_buckets",
+    "repo_secrets": "upstream:repo_secrets",
+    "doc_metadata": "upstream:doc_metadata",
+    "cve_enrich": "upstream:nvd_epss_kev",
+    "urlscan_lookup": "upstream:urlscan.io",
+    "greynoise_lookup": "upstream:greynoise.io",
+    "abuseipdb_lookup": "upstream:abuseipdb.com",
+    "otx_lookup": "upstream:alienvault_otx",
 }
 
 

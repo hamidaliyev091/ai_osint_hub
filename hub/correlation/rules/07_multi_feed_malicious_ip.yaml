@@ -1,0 +1,15 @@
+schema_version: "1.0.0"
+rule_id: "multi_feed_malicious_ip"
+title: "Multi-Feed Corroborated Malicious Infrastructure IP"
+severity: "high"
+risk_score: 8.2
+attack_path:
+  - "Host IP resolved or observed in target infrastructure graph"
+  - "Flagged as malicious by >= 2 independent CTI upstream origins (deduplicated by lineage)"
+remediation: "Audit host integrity, inspect outbound connections/C2 indicators, and rotate shared hosting IPs."
+match:
+  kind: "multi_upstream_flag"
+  entity_types: ["ip"]
+  attribute_key: "malicious"
+  attribute_value: "true"
+  min_distinct_upstreams: 2

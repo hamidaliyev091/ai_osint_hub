@@ -90,6 +90,12 @@ def _scope_dict(request: InvestigateRequest) -> Optional[dict[str, Any]]:
         scope["roe"] = request.roe
     if request.require_signed_roe:
         scope["require_signed_roe"] = True
+    if request.proxy_url and str(request.proxy_url).strip():
+        scope["proxy_url"] = str(request.proxy_url).strip()
+    if request.ua_profile and str(request.ua_profile).strip():
+        scope["ua_profile"] = str(request.ua_profile).strip().lower()
+    if request.target_max_rps is not None:
+        scope["target_max_rps"] = float(request.target_max_rps)
     return scope or None
 
 
@@ -811,6 +817,23 @@ def build_cases_router(svc: InvestigationService, tasks: set[asyncio.Task[Any]])
             raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
         except Exception as exc:  # noqa: BLE001
             return JSONResponse(_error_payload(f"overview failed: {type(exc).__name__}: {exc}"), status_code=500)
+        if isinstance(result, dict) and result.get("status") == "error":
+            message = "; ".join(str(err) for err in result.get("errors", []))
+            if "not found" in message.lower():
+                raise HTTPException(status_code=404, detail=message)
+            return JSONResponse(jsonable_encoder(result), status_code=400)
+        return JSONResponse(jsonable_encoder(_value(result, 1500)))
+
+    @router.get("/api/investigations/{target_id}/findings")
+    async def get_investigation_findings(target_id: str) -> Any:
+        if not _investigation_exists(svc, target_id):
+            raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
+        try:
+            result = await _call_maybe_async(svc.findings, target_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(_error_payload(f"findings failed: {type(exc).__name__}: {exc}"), status_code=500)
         if isinstance(result, dict) and result.get("status") == "error":
             message = "; ".join(str(err) for err in result.get("errors", []))
             if "not found" in message.lower():

@@ -18,7 +18,8 @@ import ipaddress
 import json
 import re
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -161,6 +162,7 @@ NON_FUNCTIONAL_ATTRIBUTE_KEYS = frozenset({
     "derived_from_email",
     "epistemic_provenance", "ai_provider", "ai_model",
     "phash", "dhash", "mmh3", "sha256",
+    "reputation_source", "reputation_tag", "malware_family",
 })
 
 
@@ -755,6 +757,9 @@ class ScopeConfig(BaseModel):
     roe: Optional[RoEEnvelope] = None
     require_signed_roe: bool = False
     trusted_roe_pubkeys: list[str] = Field(default_factory=list)
+    proxy_url: Optional[str] = None
+    ua_profile: Literal["default", "browser", "minimal"] = "default"
+    target_max_rps: float = Field(default=5.0, gt=0.0, le=100.0)
 
     @field_validator("allow_cidrs", "deny_cidrs", mode="before")
     @classmethod
@@ -777,6 +782,21 @@ class ScopeConfig(BaseModel):
         if value is None:
             return []
         return [str(v).strip() for v in value if str(v or "").strip()]
+
+    @field_validator("proxy_url", mode="before")
+    @classmethod
+    def _validate_proxy_url(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        parsed = urlsplit(text)
+        if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
+            raise ValueError(
+                f"invalid proxy_url {text!r}: scheme must be http, https, socks5, or socks5h with a valid host"
+            )
+        return text
 
     @model_validator(mode="after")
     def _apply_profile_defaults(self) -> "ScopeConfig":
@@ -991,6 +1011,7 @@ class ToolCapability(BaseModel):
     #: Optional credential provider (``github``, ``virustotal``, ``shodan``,
     #: ``censys``, ``hunter``). Health checks report CONFIGURED / MISSING_KEY etc.
     auth_provider: Optional[str] = None
+    upstream_origin: str = ""
     notes: str = ""
 
     @model_validator(mode="after")

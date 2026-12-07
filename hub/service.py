@@ -563,6 +563,35 @@ class InvestigationService:
             "cancelled": bool(res.get("cancelled", True)),
         }
 
+    def findings(
+        self,
+        target_id: str,
+        *,
+        rules_dir: Optional[str | Path] = None,
+    ) -> dict[str, Any]:
+        """Evaluate deterministic YAML attack-path correlation rules for a case."""
+        from hub.correlation import evaluate_correlation
+
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        try:
+            if store.get_investigation(target_id) is None:
+                return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            items = evaluate_correlation(store, target_id, rules_dir=rules_dir)
+            payloads = [f.model_dump(mode="json") for f in items]
+            return {
+                "status": "ok",
+                "target_id": target_id,
+                "count": len(payloads),
+                "findings": payloads,
+            }
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        finally:
+            store.close()
+
     def delete_investigation(self, target_id: str) -> dict[str, Any]:
         """Permanently delete a stored investigation."""
         try:

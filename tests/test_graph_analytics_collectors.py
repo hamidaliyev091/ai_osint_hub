@@ -377,9 +377,9 @@ def test_favicon_hash_mmh3_exact_vector_fallback_and_ssrf(monkeypatch):
 # 5. Registry 32 Tools & MCP Server Tools + ui:// App Resource
 # ════════════════════════════════════════════════════════════════════════
 
-def test_registry_has_33_tools_and_mcp_exposes_new_tools_and_ui_resource(tmp_hub_home):
+def test_registry_has_42_tools_and_mcp_exposes_new_tools_and_ui_resource(tmp_hub_home):
     tool_ids = set(capabilities.list_tools())
-    assert len(tool_ids) == 33
+    assert len(tool_ids) == 42
     assert {
         "crtsh_lookup", "asn_bgp_lookup", "favicon_hash", "media_forensics",
         "subfinder", "nuclei_scan", "ffuf_fuzz", "reverse_image_search",

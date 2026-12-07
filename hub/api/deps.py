@@ -94,6 +94,9 @@ class InvestigateRequest(BaseModel):
     allow_authorized_tools: bool = False
     roe: Optional[dict[str, Any]] = None
     require_signed_roe: bool = False
+    proxy_url: Optional[str] = None
+    ua_profile: Optional[str] = None
+    target_max_rps: Optional[float] = Field(default=None, gt=0.0, le=100.0)
     seed_images: list[dict[str, Any]] = Field(default_factory=list)
     max_iterations: int = Field(default=16, ge=1, le=500)
     max_tool_calls: int = Field(default=20, ge=1, le=1000)
@@ -122,6 +125,11 @@ class CredentialsRequest(BaseModel):
     hunter_api_key: Optional[str] = None
     serpapi_api_key: Optional[str] = None
     tineye_api_key: Optional[str] = None
+    urlscan_api_key: Optional[str] = None
+    greynoise_api_key: Optional[str] = None
+    abuseipdb_api_key: Optional[str] = None
+    otx_api_key: Optional[str] = None
+    nvd_api_key: Optional[str] = None
 
 
 class StepBatchRequest(BaseModel):

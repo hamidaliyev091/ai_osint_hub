@@ -70,9 +70,15 @@ _FORMAT_TO_ENTITY: dict[str, set[EntityType]] = {
     "email": {EntityType.EMAIL},
     "hostname": {EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP},
     "domain": {EntityType.DOMAIN, EntityType.SUBDOMAIN},
+    "subdomain": {EntityType.SUBDOMAIN},
     "ip": {EntityType.IP},
     "ipv4": {EntityType.IP},
     "url": {EntityType.URL},
+    "url_or_domain": {EntityType.URL, EntityType.DOMAIN, EntityType.SUBDOMAIN},
+    "domain_or_org": {EntityType.DOMAIN, EntityType.ORGANIZATION},
+    "repo_or_url": {EntityType.REPOSITORY, EntityType.URL},
+    "vulnerability": {EntityType.VULNERABILITY},
+    "cve": {EntityType.VULNERABILITY},
     "phone": {EntityType.PHONE},
     "hash": {EntityType.HASH},
     "username": {EntityType.USERNAME},
@@ -88,6 +94,7 @@ _FORMAT_TO_ENTITY: dict[str, set[EntityType]] = {
 _PARAM_NAME_TO_ENTITY: dict[str, EntityType] = {
     "email": EntityType.EMAIL,
     "domain": EntityType.DOMAIN,
+    "subdomain": EntityType.SUBDOMAIN,
     "hostname": EntityType.DOMAIN,
     "username": EntityType.USERNAME,
     "usernames": EntityType.USERNAME,
@@ -101,6 +108,8 @@ _PARAM_NAME_TO_ENTITY: dict[str, EntityType] = {
     "organization": EntityType.ORGANIZATION,
     "asn": EntityType.ASN,
     "repository": EntityType.REPOSITORY,
+    "vulnerability": EntityType.VULNERABILITY,
+    "cve": EntityType.VULNERABILITY,
 }
 
 
@@ -306,6 +315,10 @@ def build_argv(capability: ToolCapability, params: dict[str, Any]) -> list[str]:
         if pname not in params:
             continue
         value = params[pname]
+        if capability.tool_id == "nmap" and pname == "timing":
+            if value not in (None, ""):
+                argv.append(f"-T{str(value).strip()}")
+            continue
         values = value if isinstance(value, list) else [value]
         flag = pspec.cli_flag if pspec.cli_flag is not None else invocation.cli_map.get(pname)
         if flag is None:
@@ -319,7 +332,31 @@ def build_argv(capability: ToolCapability, params: dict[str, Any]) -> list[str]:
         else:
             for item in values:
                 argv.extend([flag, str(item)])
-    argv.extend(invocation.extra_flags)
+
+    extra = list(invocation.extra_flags)
+    skip_pairs: set[str] = set()
+    skip_singles: set[str] = set()
+    if capability.tool_id == "nmap":
+        if params.get("ports"):
+            skip_pairs.add("--top-ports")
+        if params.get("timing"):
+            skip_singles.add("-T4")
+    elif capability.tool_id == "nuclei_scan" and params.get("severity"):
+        skip_pairs.add("-severity")
+    elif capability.tool_id == "maigret" and params.get("top_sites") is not None:
+        skip_pairs.add("--top-sites")
+
+    idx = 0
+    while idx < len(extra):
+        tok = extra[idx]
+        if tok in skip_pairs:
+            idx += 2
+            continue
+        if tok in skip_singles:
+            idx += 1
+            continue
+        argv.append(tok)
+        idx += 1
     # Trusted writable-path placeholders are expanded for flags as well, so
     # sandboxed tools can be pointed at <repo>/.toolhome/<tool> directories.
     if any("{" in str(arg) and "}" in str(arg) for arg in argv):
@@ -699,11 +736,15 @@ def _install_default_registry() -> None:
     ))
     register(_cap(
         tool_id="maigret", display_name="Maigret Username Search",
-        description="Search a username across 2500+ social platforms and report claimed profiles.",
+        description="Search a username across top social platforms (default top 50, configurable via top_sites) and report claimed profiles.",
         accepted_entity_types=[EntityType.USERNAME],
         produced_entity_types=[EntityType.SERVICE, EntityType.SOCIAL_PROFILE],
         execution_mode=ExecutionMode.PASSIVE,
-        parameters={"username": _param("username", format_="username", description="Username handle")},
+        parameters={
+            "username": _param("username", format_="username", description="Username handle"),
+            "top_sites": _param("top_sites", type_="integer", required=False, cli_flag="--top-sites",
+                                description="Optional limit of top sites to check (default 50)"),
+        },
         timeout_sec=900, rate_limit_rps=0.2, reliability=0.80, prior_yield=0.75,
         invocation=InvocationSpec(
             kind="binary", binary="maigret", cli_map={"username": None},
@@ -812,7 +853,13 @@ def _install_default_registry() -> None:
         execution_mode=ExecutionMode.ACTIVE_RECON,
         touches_target=True,
         impact_level=ImpactLevel.ACTIVE_SCAN,
-        parameters={"target": _param("target", format_="hostname", description="Host or IP")},
+        parameters={
+            "target": _param("target", format_="hostname", description="Host or IP"),
+            "ports": _param("ports", required=False, cli_flag="-p",
+                            description="Optional comma-separated ports or range (defaults to --top-ports 100)"),
+            "timing": _param("timing", required=False, enum=["1", "2", "3", "4"],
+                             description="Optional Nmap timing template 1-4 (defaults to 4)"),
+        },
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.95, prior_yield=0.70,
         invocation=InvocationSpec(kind="binary", binary="nmap", cli_map={"target": None},
                                   extra_flags=["-oX", "-", "-sV", "--top-ports", "100", "-T4"]),
@@ -1260,7 +1307,15 @@ def _install_default_registry() -> None:
         execution_mode=ExecutionMode.ACTIVE_RECON,
         touches_target=True,
         impact_level=ImpactLevel.ACTIVE_SCAN,
-        parameters={"target": _param("target", format_="hostname", cli_flag="-u")},
+        parameters={
+            "target": _param("target", format_="hostname", cli_flag="-u"),
+            "tags": _param("tags", required=False, cli_flag="-tags",
+                           description="Optional comma-separated template tags"),
+            "severity": _param("severity", required=False, cli_flag="-severity",
+                               description="Optional severity filter (e.g. high,critical)"),
+            "rate_limit": _param("rate_limit", type_="integer", required=False, cli_flag="-rl",
+                                 description="Optional max requests per second"),
+        },
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.90, prior_yield=0.75,
         invocation=InvocationSpec(
             kind="binary", binary="nuclei", cli_map={"target": "-u"},
@@ -1286,6 +1341,8 @@ def _install_default_registry() -> None:
             "url": _param("url", format_="url", cli_flag="-u"),
             "wordlist": _param("wordlist", required=False, cli_flag="-w",
                                description="Path to wordlist (defaults to built-in common_web.txt)"),
+            "rate_limit": _param("rate_limit", type_="integer", required=False, cli_flag="-rate",
+                                 description="Optional max requests per second"),
         },
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.80, prior_yield=0.60,
         invocation=InvocationSpec(
@@ -1317,6 +1374,161 @@ def _install_default_registry() -> None:
         ),
         parser_ref="hub.tools.parsers.reverse_image_search:parse",
         notes="Strictly opt-in (allow_external_upload=True + BYOK serpapi/tineye key); emits visual leads only.",
+    ))
+    # ── Stage 3 v3.0-alpha high-signal collectors ──────────────────
+    register(_cap(
+        tool_id="subdomain_takeover",
+        display_name="Subdomain Takeover Detector",
+        description="Check CNAME/NS/MX records and HTTP fingerprints across 11 hosting providers for dangling takeovers.",
+        accepted_entity_types=[EntityType.SUBDOMAIN],
+        produced_entity_types=[EntityType.VULNERABILITY, EntityType.SERVICE, EntityType.SUBDOMAIN],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
+        upstream_origin="subdomain_takeover",
+        parameters={"subdomain": _param("subdomain", format_="subdomain", description="Subdomain hostname")},
+        timeout_sec=30, rate_limit_rps=2.0, reliability=0.90, prior_yield=0.75,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.subdomain_takeover:collect"),
+        parser_ref="hub.tools.parsers.subdomain_takeover:parse",
+        notes="Probes scoped subdomains over SSRF-safe fetch_safe() for unclaimed service fingerprints.",
+    ))
+    register(_cap(
+        tool_id="cloud_buckets",
+        display_name="Cloud Bucket Exposure Probe",
+        description="Deterministic S3/GCS/Azure Blob bucket permutation probe with SSRF-safe ACL classification.",
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.ORGANIZATION],
+        produced_entity_types=[EntityType.URL, EntityType.SERVICE, EntityType.VULNERABILITY],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
+        upstream_origin="cloud_buckets",
+        parameters={"target": _param("target", format_="domain_or_org", description="Domain or organization name")},
+        timeout_sec=30, rate_limit_rps=2.0, reliability=0.85, prior_yield=0.72,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cloud_buckets:collect"),
+        parser_ref="hub.tools.parsers.cloud_buckets:parse",
+        notes="Unlocks ORGANIZATION entities with bounded <=12 public bucket permutation probes.",
+    ))
+    register(_cap(
+        tool_id="repo_secrets",
+        display_name="Repository & JS Secret Scanner",
+        description="Scan public repos/URLs for regex & high-entropy leaked secrets (masked + SHA-256 only).",
+        accepted_entity_types=[EntityType.REPOSITORY, EntityType.URL],
+        produced_entity_types=[EntityType.CREDENTIAL, EntityType.VULNERABILITY],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
+        upstream_origin="repo_secrets",
+        parameters={
+            "target": _param("target", format_="repo_or_url", description="Repository slug or URL"),
+            "local_path": _param("local_path", required=False, description="Optional local file/dir path"),
+        },
+        timeout_sec=30, rate_limit_rps=2.0, reliability=0.88, prior_yield=0.80,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.repo_secrets:collect"),
+        parser_ref="hub.tools.parsers.repo_secrets:parse",
+        notes="Unlocks REPOSITORY entities; never persists raw matched live secrets.",
+    ))
+    register(_cap(
+        tool_id="doc_metadata",
+        display_name="PDF & OOXML Metadata Forensics",
+        description="Extract authors, software, internal OS paths, emails & URLs from PDF/DOCX/XLSX/PPTX within 25 MiB cap.",
+        accepted_entity_types=[EntityType.URL],
+        produced_entity_types=[
+            EntityType.PERSON, EntityType.EMAIL, EntityType.USERNAME,
+            EntityType.ORGANIZATION, EntityType.URL, EntityType.HASH,
+        ],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=True,
+        impact_level=ImpactLevel.DIRECT_PROBE,
+        upstream_origin="doc_metadata",
+        parameters={
+            "url": _param("url", format_="url", required=False, description="Document URL"),
+            "file_path": _param("file_path", required=False, description="Local PDF/OOXML file path"),
+        },
+        timeout_sec=30, rate_limit_rps=2.0, reliability=0.90, prior_yield=0.70,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.doc_metadata:collect"),
+        parser_ref="hub.tools.parsers.doc_metadata:parse",
+        notes="Enforces XXE rejection and 25 MiB uncompressed ZIP/PDF stream bounds.",
+    ))
+    register(_cap(
+        tool_id="cve_enrich",
+        display_name="NVD + EPSS + CISA KEV CVE Enricher",
+        description="Enrich VULNERABILITY CVEs with NVD CVSSv3, FIRST EPSS scores, and CISA KEV status.",
+        accepted_entity_types=[EntityType.VULNERABILITY],
+        produced_entity_types=[EntityType.VULNERABILITY],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        auth_provider="nvd",
+        upstream_origin="nvd_epss_kev",
+        parameters={"vulnerability": _param("vulnerability", format_="vulnerability", description="Vulnerability/CVE label")},
+        timeout_sec=30, rate_limit_rps=1.0, reliability=0.95, prior_yield=0.85,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cve_enrich:collect"),
+        parser_ref="hub.tools.parsers.cve_enrich:parse",
+        notes="Unlocks VULNERABILITY entities; optional NVD_API_KEY increases rate allowance.",
+    ))
+    register(_cap(
+        tool_id="urlscan_lookup",
+        display_name="urlscan.io Passive Search",
+        description="Query urlscan.io BYOK API for historical scan verdicts, IPs, and URLs.",
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.URL],
+        produced_entity_types=[EntityType.URL, EntityType.DOMAIN, EntityType.IP, EntityType.HASH],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        auth_provider="urlscan",
+        upstream_origin="urlscan.io",
+        parameters={"target": _param("target", format_="url_or_domain", description="Domain or URL")},
+        timeout_sec=25, rate_limit_rps=1.0, reliability=0.85, prior_yield=0.70,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cti_reputation:collect_urlscan"),
+        parser_ref="hub.tools.parsers.cti_reputation:parse",
+    ))
+    register(_cap(
+        tool_id="greynoise_lookup",
+        display_name="GreyNoise Community IP Lookup",
+        description="Query GreyNoise BYOK Community API for scanner/malicious classification on IPs.",
+        accepted_entity_types=[EntityType.IP],
+        produced_entity_types=[EntityType.IP, EntityType.SERVICE, EntityType.ORGANIZATION],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        auth_provider="greynoise",
+        upstream_origin="greynoise.io",
+        parameters={"ip": _param("ip", format_="ip", description="IPv4/IPv6 address")},
+        timeout_sec=25, rate_limit_rps=1.0, reliability=0.85, prior_yield=0.68,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cti_reputation:collect_greynoise"),
+        parser_ref="hub.tools.parsers.cti_reputation:parse",
+    ))
+    register(_cap(
+        tool_id="abuseipdb_lookup",
+        display_name="AbuseIPDB IP Reputation",
+        description="Query AbuseIPDB v2 BYOK API for abuse confidence score and report count on IPs.",
+        accepted_entity_types=[EntityType.IP],
+        produced_entity_types=[EntityType.IP, EntityType.ORGANIZATION, EntityType.LOCATION],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        auth_provider="abuseipdb",
+        upstream_origin="abuseipdb.com",
+        parameters={"ip": _param("ip", format_="ip", description="IPv4/IPv6 address")},
+        timeout_sec=25, rate_limit_rps=1.0, reliability=0.85, prior_yield=0.68,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cti_reputation:collect_abuseipdb"),
+        parser_ref="hub.tools.parsers.cti_reputation:parse",
+    ))
+    register(_cap(
+        tool_id="otx_lookup",
+        display_name="AlienVault OTX Threat Intel",
+        description="Query AlienVault OTX BYOK API for threat-pulse exposure on domains and IPs.",
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP],
+        produced_entity_types=[EntityType.DOMAIN, EntityType.IP, EntityType.URL, EntityType.VULNERABILITY],
+        execution_mode=ExecutionMode.PASSIVE,
+        touches_target=False,
+        impact_level=ImpactLevel.PASSIVE,
+        auth_provider="otx",
+        upstream_origin="alienvault_otx",
+        parameters={"target": _param("target", format_="hostname", description="Domain or IP")},
+        timeout_sec=25, rate_limit_rps=1.0, reliability=0.82, prior_yield=0.66,
+        invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.cti_reputation:collect_otx"),
+        parser_ref="hub.tools.parsers.cti_reputation:parse",
     ))
 
 

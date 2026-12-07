@@ -63,12 +63,13 @@ __all__ = [
 ]
 
 # Parameter formats / names that carry a network location target.
-_HOST_FORMATS = {"hostname", "domain", "ip", "ipv4", "ipv6", "url"}
+_HOST_FORMATS = {"hostname", "domain", "subdomain", "ip", "ipv4", "ipv6", "url", "url_or_domain"}
 _URL_PARAM_NAMES = {"url", "urls", "target_url", "endpoint"}
 _HOST_PARAM_NAMES = {
     "target", "targets", "host", "hosts", "hostname", "domain", "domains",
-    "url", "urls", "ip", "address",
+    "subdomain", "url", "urls", "ip", "address",
 }
+_FLEX_TARGET_FORMATS = frozenset({"domain_or_org", "repo_or_url"})
 
 
 class PolicyDecision(BaseModel):
@@ -219,8 +220,12 @@ def extract_targets(capability: ToolCapability, params: dict[str, Any]) -> list[
     for name, spec in capability.parameters.items():
         if name not in values or values[name] is None:
             continue
-        hostish = ((spec.format or "").strip().lower() in _HOST_FORMATS
-                   or name.strip().lower() in _HOST_PARAM_NAMES)
+        fmt = (spec.format or "").strip().lower()
+        hostish = (
+            fmt in _HOST_FORMATS
+            or fmt in _FLEX_TARGET_FORMATS
+            or name.strip().lower() in _HOST_PARAM_NAMES
+        )
         if not hostish:
             continue
         raw_values = values[name] if isinstance(values[name], (list, tuple)) else [values[name]]
@@ -520,8 +525,12 @@ def _target_entity_groups(
     for name, spec in capability.parameters.items():
         if name not in values or values[name] is None:
             continue
-        hostish = ((spec.format or "").strip().lower() in _HOST_FORMATS
-                   or name.strip().lower() in _HOST_PARAM_NAMES)
+        fmt = (spec.format or "").strip().lower()
+        hostish = (
+            fmt in _HOST_FORMATS
+            or fmt in _FLEX_TARGET_FORMATS
+            or name.strip().lower() in _HOST_PARAM_NAMES
+        )
         if not hostish:
             continue
         raw_values = values[name] if isinstance(values[name], (list, tuple)) else [values[name]]
@@ -552,8 +561,8 @@ def _target_entity_groups(
 
 
 def _is_local_media_forensics(capability: ToolCapability, params: dict[str, Any]) -> bool:
-    """True when ``media_forensics`` inspects a local file without a remote URL/target."""
-    if capability.tool_id != "media_forensics" or not isinstance(params, dict):
+    """True when ``media_forensics`` or ``doc_metadata`` inspects a local file offline."""
+    if capability.tool_id not in {"media_forensics", "doc_metadata"} or not isinstance(params, dict):
         return False
     has_local = bool(str(params.get("file_path") or "").strip())
     has_remote = bool(str(params.get("url") or params.get("target") or "").strip())
@@ -709,7 +718,15 @@ def _check_scope_core(
     )
     has_network_allowlist = bool(scope.allow_domains or scope.allow_ips or scope.allow_cidrs)
     if requires_target_allowlist and (has_network_allowlist or scope.allow_asns):
-        if has_network_allowlist:
+        is_org_or_repo_target = (
+            capability.tool_id in {"cloud_buckets", "repo_secrets"}
+            and bool(entity_values)
+            and any(
+                EntityType.ORGANIZATION in types or EntityType.REPOSITORY in types
+                for _v, types in entity_values
+            )
+        )
+        if has_network_allowlist and not (is_org_or_repo_target and not targets):
             if not targets:
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,

@@ -326,8 +326,8 @@ class TestERKGAndParserAccuracyFixes:
         assert rows["hydra"]["policy_blocked"] is True
         assert rows["hydra"]["ui_status"] == "blocked"
         doc = run_doctor()
-        assert doc["total"] == 33
-        assert 0 <= doc["available"] <= 33
+        assert doc["total"] == 42
+        assert 0 <= doc["available"] <= 42
         hydra_check = next(t for t in doc["tools"] if t["tool_id"] == "hydra")
         assert hydra_check["policy_blocked"] is True
         assert hydra_check["ui_status"] == "blocked"

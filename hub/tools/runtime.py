@@ -46,7 +46,7 @@ from hub.models import (
     utc_now,
 )
 from hub.security import policy
-from hub.tools import capabilities, locator
+from hub.tools import capabilities, cooldown, locator
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
@@ -157,6 +157,11 @@ class TokenBucket:
         self._last_refill = time.monotonic()
         self._lock = asyncio.Lock()
 
+    def set_rate(self, rate_per_sec: float) -> None:
+        rate = float(rate_per_sec)
+        if rate > 0:
+            self.rate_per_sec = rate
+
     async def acquire(self) -> None:
         """Wait until one token is available, then consume it."""
         async with self._lock:
@@ -198,6 +203,7 @@ class _Outcome:
     stderr: str = ""
     exit_code: int = -1
     error_message: str = ""
+    retry_after_sec: Optional[float] = None
 
 
 def _decode(data: Any) -> str:
@@ -272,6 +278,7 @@ class ToolRuntime:
                               if scratch_root is not None else None)
         self._env_extra = {str(key): str(value) for key, value in (env_extra or {}).items()}
         self._buckets: dict[str, TokenBucket] = {}
+        self._host_buckets: dict[str, TokenBucket] = {}
         self._context_slots: dict[str, tuple[int, asyncio.Semaphore]] = {}
         self._temp_dirs: set[str] = set()
         self._closed = False
@@ -374,8 +381,10 @@ class ToolRuntime:
         except (TypeError, ValueError):
             timeout_s = capability.timeout_sec
 
-        # 4. Per-tool rate limit, then concurrency slots (heavy local tools last).
+        # 4. Per-tool AIMD rate limit, unified per-host RPS cap, then concurrency slots.
         await self._bucket_for(capability).acquire()
+        for host_bucket in self._host_buckets_for(capability, safe_params, context.scope):
+            await host_bucket.acquire()
         heavy = capability.execution_mode in {
             ExecutionMode.ACTIVE_RECON, ExecutionMode.INTRUSIVE_BLOCKED,
         }
@@ -397,6 +406,36 @@ class ToolRuntime:
                 ExecutionStatus.ERROR, ErrorCode.SPAWN_ERROR,
                 error_message=f"runtime error: {type(exc).__name__}: {exc}",
             )
+        if outcome.status == ExecutionStatus.SUCCESS:
+            try:
+                cooldown.record_success(
+                    capability.tool_id, base_rps=capability.rate_limit_rps
+                )
+                self._bucket_for(capability)
+            except Exception:  # noqa: BLE001
+                pass
+        elif outcome.error_code == ErrorCode.RATE_LIMITED:
+            try:
+                retry_val = outcome.retry_after_sec
+                if retry_val is None:
+                    from hub.tools.builtin._http import parse_retry_after
+
+                    for candidate in (outcome.stderr, outcome.error_message):
+                        lower = candidate.lower()
+                        if "retry-after" in lower or "retry_after" in lower:
+                            tail = candidate.split(":", 1)[-1].strip().split()[0]
+                            parsed_ra = parse_retry_after(tail)
+                            if parsed_ra is not None:
+                                retry_val = float(parsed_ra)
+                                break
+                cooldown.record_throttle(
+                    capability.tool_id,
+                    retry_after=retry_val,
+                    base_rps=capability.rate_limit_rps,
+                )
+                self._bucket_for(capability)
+            except Exception:  # noqa: BLE001
+                pass
         return finish(outcome)
 
     async def aclose(self) -> None:
@@ -406,6 +445,7 @@ class ToolRuntime:
             shutil.rmtree(path, ignore_errors=True)
         self._temp_dirs.clear()
         self._buckets.clear()
+        self._host_buckets.clear()
         self._context_slots.clear()
 
     # ── internals ─────────────────────────────────────────────────────
@@ -434,11 +474,40 @@ class ToolRuntime:
             return await self._execute(capability, params, context, timeout_s)
 
     def _bucket_for(self, capability: ToolCapability) -> TokenBucket:
+        effective = cooldown.effective_rps(capability.tool_id, capability.rate_limit_rps)
         bucket = self._buckets.get(capability.tool_id)
         if bucket is None:
-            bucket = TokenBucket(capability.rate_limit_rps)
+            bucket = TokenBucket(effective)
             self._buckets[capability.tool_id] = bucket
+        else:
+            bucket.set_rate(effective)
         return bucket
+
+    def _host_buckets_for(
+        self,
+        capability: ToolCapability,
+        params: dict[str, Any],
+        scope: ScopeConfig,
+    ) -> list[TokenBucket]:
+        try:
+            target_rps = max(0.05, float(getattr(scope, "target_max_rps", 5.0) or 5.0))
+        except (TypeError, ValueError):
+            target_rps = 5.0
+        hosts = sorted({
+            str(h).strip().lower().rstrip(".")
+            for h in policy.extract_targets(capability, params)
+            if str(h or "").strip()
+        })
+        buckets: list[TokenBucket] = []
+        for host in hosts:
+            bucket = self._host_buckets.get(host)
+            if bucket is None:
+                bucket = TokenBucket(target_rps, burst=1.0)
+                self._host_buckets[host] = bucket
+            else:
+                bucket.set_rate(target_rps)
+            buckets.append(bucket)
+        return buckets
 
     def _availability(self, capability: ToolCapability) -> tuple[bool, str]:
         invocation = capability.invocation
@@ -488,7 +557,8 @@ class ToolRuntime:
                       else ExecutionStatus.ERROR)
             return _Outcome(status, output.error_code, output.stdout, output.stderr,
                             output.exit_code,
-                            output.error_message or output.stderr or str(output.error_code.value))
+                            output.error_message or output.stderr or str(output.error_code.value),
+                            retry_after_sec=output.retry_after_sec)
         if output.exit_code != 0:
             return _Outcome(
                 ExecutionStatus.ERROR, ErrorCode.NONZERO_EXIT,
@@ -563,6 +633,13 @@ class ToolRuntime:
             environment = locator.enrich_child_env(
                 scrub_environment(self._env_extra), resolved)
             environment.update(capabilities.invocation_env(capability))
+            from hub.tools.builtin._http import resolve_proxy_url
+
+            proxy_val = resolve_proxy_url(context.scope)
+            if proxy_val and capability.execution_mode != ExecutionMode.INTRUSIVE_BLOCKED:
+                environment.setdefault("HTTP_PROXY", proxy_val)
+                environment.setdefault("HTTPS_PROXY", proxy_val)
+                environment.setdefault("ALL_PROXY", proxy_val)
             try:
                 process = await _spawn_process(
                     argv, cwd=scratch_dir, env=environment, flags=_process_flags()

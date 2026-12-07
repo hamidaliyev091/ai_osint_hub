@@ -1631,8 +1631,18 @@ class InvestigationEngine:
             try:
                 from hub.tools import cooldown
 
-                if pivot.tool_id in cooldown.COOLDOWN_TOOLS:
-                    cooldown.mark_rate_limited(pivot.tool_id)
+                if pivot.tool_id in cooldown.COOLDOWN_TOOLS and not cooldown.is_cooling(pivot.tool_id):
+                    retry_after = None
+                    if error_message and "retry-after" in error_message.lower():
+                        from hub.tools.builtin._http import parse_retry_after
+
+                        tail = error_message.split(":", 1)[-1].strip().split()[0]
+                        retry_after = parse_retry_after(tail)
+                    cooldown.record_throttle(
+                        pivot.tool_id,
+                        retry_after=retry_after,
+                        base_rps=(capability.rate_limit_rps if capability is not None else None),
+                    )
             except Exception:  # noqa: BLE001 - cooldown must never break a run
                 pass
         if run_status == ExecutionStatus.SUCCESS and capability is not None:
@@ -2282,7 +2292,7 @@ def build_config(raw_input: str,
         "allow_ips", "allow_cidrs", "deny_cidrs", "allow_asns",
         "deny_urls", "allow_entities", "deny_entities",
         "block_private_addresses", "roe", "require_signed_roe",
-        "trusted_roe_pubkeys",
+        "trusted_roe_pubkeys", "proxy_url", "ua_profile", "target_max_rps",
     ):
         if scope_key in overrides:
             value = overrides.pop(scope_key)

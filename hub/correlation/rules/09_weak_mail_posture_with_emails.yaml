@@ -1,0 +1,21 @@
+schema_version: "1.0.0"
+rule_id: "weak_mail_posture_with_emails"
+title: "Weak SPF/DMARC Posture Co-Occurring With Exposed Corporate Emails"
+severity: "medium"
+risk_score: 6.4
+attack_path:
+  - "Domain exhibits permissive/missing SPF (~all/+all/missing) or non-enforcing DMARC (none/p=none)"
+  - "Verified employee/organizational email addresses increase phishing and domain-spoofing risk"
+remediation: "Enforce SPF '-all' and DMARC 'p=reject' (after 'p=quarantine' monitoring) with DKIM signing."
+match:
+  kind: "co_occurring_posture"
+  primary_entity_types: ["domain"]
+  attr_contains_any:
+    spf: ["~all", "?all", "+all", "none", "missing", "softfail", "weak"]
+    spf_record: ["~all", "?all", "+all", "none", "missing", "softfail", "weak"]
+    dmarc: ["p=none", "none", "missing", "weak"]
+    dmarc_record: ["p=none", "none", "missing", "weak"]
+    dmarc_policy: ["none", "missing", "weak"]
+    mail_posture: ["weak", "spoofable", "no dmarc", "no spf", "p=none", "~all"]
+  co_occurring_entity_type: "email"
+  min_co_occurring: 1

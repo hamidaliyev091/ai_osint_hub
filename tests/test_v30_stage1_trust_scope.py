@@ -622,7 +622,7 @@ class TestVaultAndBundleHygiene:
 
 
 # ════════════════════════════════════════════════════════════════════════
-# 5. Intake without cooking, cloud PSL suffixes, reporting, subprocess cap, 33 tools
+# 5. Intake without cooking, cloud PSL suffixes, reporting, subprocess cap, 42 tools
 # ════════════════════════════════════════════════════════════════════════
 
 class TestStage1RemainingHardening:
@@ -668,7 +668,7 @@ class TestStage1RemainingHardening:
         assert len(stdout_bytes) == MAX_SUBPROCESS_OUTPUT_BYTES == 10 * 1024 * 1024
         assert stderr_bytes == b""
 
-    def test_33_base_capabilities_and_removed_tools_absent(self):
+    def test_42_base_capabilities_and_removed_tools_absent(self):
         ids = set(capabilities.list_tools())
-        assert len(ids) == 33
+        assert len(ids) == 42
         assert not (ids & {"sherlock", "gobuster", "snscrape"})

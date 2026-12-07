@@ -31,9 +31,9 @@ from hub.tools.runtime import RunContext, ToolRuntime
 
 
 class TestRedTeamParsersAndRegistry:
-    def test_33_capabilities_and_operational_classification(self):
+    def test_42_capabilities_and_operational_classification(self):
         caps = {c.tool_id: c for c in capabilities.all_capabilities()}
-        assert len(caps) == 33
+        assert len(caps) == 42
         assert caps["amass"].execution_mode == ExecutionMode.PASSIVE
         assert caps["amass"].touches_target is False
         assert caps["subfinder"].execution_mode == ExecutionMode.PASSIVE

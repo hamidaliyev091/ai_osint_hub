@@ -1,8 +1,10 @@
 # Runtime dependencies
 pydantic>=2.5
 httpx>=0.28
+socksio>=1.0
 mcp>=1.0,<2
 pyyaml>=6.0
+pypdf>=6.7.1
 cryptography>=43.0
 publicsuffix2>=2.2019
 

@@ -477,6 +477,12 @@ def verify_bundle(
         }
 
 
+@mcp.tool(meta=_APP_CALLABLE_META)
+def findings(target_id: str) -> dict[str, Any]:
+    """Evaluate deterministic YAML attack-path correlation rules and return cited findings."""
+    return _service.findings(target_id)
+
+
 WORKBENCH_UI_URI = "ui://ai-osint-hub/workbench.html"
 _WORKBENCH_TOOL_META = {
     "ui": {

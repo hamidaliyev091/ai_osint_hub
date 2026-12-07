@@ -262,5 +262,5 @@ class TestInfrastructurePivots:
         assert positions["censys_lookup"] < positions["pgp_keyserver"]
 
 
-def test_rate_limit_cooldown_is_24_hours():
-    assert RATE_LIMIT_COOLDOWN_SEC == 24 * 60 * 60
+def test_rate_limit_cooldown_is_bounded():
+    assert RATE_LIMIT_COOLDOWN_SEC == 3600
