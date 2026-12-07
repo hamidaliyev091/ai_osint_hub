@@ -20,6 +20,7 @@ from typing import Iterable, Optional
 from hub.erkg.graph import GraphView
 from hub.erkg.resolution import derive_entity_drafts
 from hub.erkg.store import ERKGStore
+from hub.investigation.pivot import entity_host_outside_allowlist
 from hub.models import (
     EdgeType,
     EntityType,
@@ -90,6 +91,7 @@ class HypothesisGenerator:
                  available_tool_ids: Iterable[str]) -> list[Hypothesis]:
         inv = investigation.target_id
         now = utc_now()
+        scope = investigation.config.scope
         available = {t.lower() for t in available_tool_ids}
         new_hypotheses: list[Hypothesis] = []
 
@@ -116,6 +118,8 @@ class HypothesisGenerator:
         for claim in lead_claims[:10]:
             subject = graph.entity(claim.subject_id)
             if subject is None:
+                continue
+            if (subject.metadata or {}).get("pivotable") is False or entity_host_outside_allowlist(subject, scope):
                 continue
             seen_tools = set(claim.independent_sources) | {
                 s.source_tool for s in self.store.get_claim_sources(claim.claim_id)
@@ -162,6 +166,8 @@ class HypothesisGenerator:
         for entity_id in sorted(seed_ids):
             entity = graph.entity(entity_id)
             if entity is None:
+                continue
+            if (entity.metadata or {}).get("pivotable") is False or entity_host_outside_allowlist(entity, scope):
                 continue
             for capability in cap_registry.for_entity(entity.type):
                 if capability.tool_id.lower() not in available:
@@ -225,6 +231,8 @@ class HypothesisGenerator:
 
         # ── 5. Verification of HYPOTHESIS-only entities ────────────
         for entity_id, entity in sorted(graph.entities.items()):
+            if (entity.metadata or {}).get("pivotable") is False or entity_host_outside_allowlist(entity, scope):
+                continue
             claims = graph.subject_claims(entity_id)
             if not claims:
                 continue

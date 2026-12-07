@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from typing import Any, Optional
 
 from docx import Document
@@ -20,6 +21,10 @@ from ee.reporting.branding import (
 __all__ = ["render_docx"]
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ZEBRA_ROW_HEX = "F8FAFC"
+
+
 def _rgb(hex_color: str) -> RGBColor:
     cleaned = hex_color.lstrip("#")
     return RGBColor(int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
@@ -29,6 +34,43 @@ def _shade_cell(cell, hex_color: str) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color.lstrip("#")}"/>')
     tc_pr.append(shd)
+
+
+def _set_cell_margins(
+    cell,
+    *,
+    top: int = 80,
+    bottom: int = 80,
+    left: int = 120,
+    right: int = 120,
+) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_mar = parse_xml(
+        f'<w:tcMar {nsdecls("w")}>'
+        f'<w:top w:w="{int(top)}" w:type="dxa"/>'
+        f'<w:left w:w="{int(left)}" w:type="dxa"/>'
+        f'<w:bottom w:w="{int(bottom)}" w:type="dxa"/>'
+        f'<w:right w:w="{int(right)}" w:type="dxa"/>'
+        "</w:tcMar>"
+    )
+    tc_pr.append(tc_mar)
+
+
+def _populate_body_cell(para, raw_text: str) -> None:
+    para.paragraph_format.space_before = Pt(0)
+    para.paragraph_format.space_after = Pt(0)
+    cleaned = raw_text.strip()
+    if _SHA256_RE.match(cleaned):
+        r1 = para.add_run(cleaned[:32])
+        r1.font.name = "Consolas"
+        r1.font.size = Pt(8)
+        r1.add_break()
+        r2 = para.add_run(cleaned[32:])
+        r2.font.name = "Consolas"
+        r2.font.size = Pt(8)
+        return
+    run = para.add_run(raw_text)
+    run.font.size = Pt(9)
 
 
 def _mark_header_row(row) -> None:
@@ -52,8 +94,11 @@ def _add_native_table(
     _mark_header_row(hdr_row)
     for idx, title in enumerate(headers):
         cell = hdr_row.cells[idx]
+        _set_cell_margins(cell, top=80, bottom=80, left=120, right=120)
         _shade_cell(cell, header_hex)
         para = cell.paragraphs[0]
+        para.paragraph_format.space_before = Pt(0)
+        para.paragraph_format.space_after = Pt(0)
         run = para.add_run(str(title))
         run.bold = True
         run.font.color.rgb = RGBColor(255, 255, 255)
@@ -63,11 +108,13 @@ def _add_native_table(
         row = table.rows[r_idx]
         tr_pr = row._tr.get_or_add_trPr()
         tr_pr.append(OxmlElement("w:cantSplit"))
+        zebra = (r_idx % 2 == 0)
         for c_idx, val in enumerate(row_vals):
             cell = row.cells[c_idx]
-            para = cell.paragraphs[0]
-            run = para.add_run(str(val if val is not None else ""))
-            run.font.size = Pt(9)
+            _set_cell_margins(cell, top=80, bottom=80, left=120, right=120)
+            if zebra:
+                _shade_cell(cell, _ZEBRA_ROW_HEX)
+            _populate_body_cell(cell.paragraphs[0], str(val if val is not None else ""))
 
 
 def render_docx(

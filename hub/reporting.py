@@ -18,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from hub import __version__ as HUB_VERSION
 from hub.erkg.confidence import unique_sources
 from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
@@ -161,6 +162,50 @@ def _dispatch_ee_report(
             http_status=501,
         ) from exc
 _MAX_MD_VALUE = 200
+INTERNAL_INTAKE_ATTRIBUTE_KEYS = frozenset({"clue_field", "clue_source", "provenance"})
+_DOSSIER_FAVICON_DATA_URI = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='6' fill='%23282828'/%3E"
+    "%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23af3a03' stroke-width='2.5'/%3E"
+    "%3Ccircle cx='16' cy='16' r='3.5' fill='%23fbf1c7'/%3E"
+    "%3Cpath d='M16 3v5M16 24v5M3 16h5M24 16h5' stroke='%23d5c4a1' stroke-width='2' stroke-linecap='round'/%3E"
+    "%3C/svg%3E"
+)
+
+
+def is_internal_intake_attribute(key: str) -> bool:
+    """True for internal seed-intake bookkeeping attributes hidden from client Findings."""
+    return str(key or "").strip().lower() in INTERNAL_INTAKE_ATTRIBUTE_KEYS
+
+
+def is_internal_intake_claim(predicate: str) -> bool:
+    """True when ``predicate`` encodes an internal seed-intake bookkeeping attribute."""
+    text = str(predicate or "")
+    if not text.upper().startswith("HAS_ATTRIBUTE:"):
+        return False
+    return is_internal_intake_attribute(text.split(":", 1)[1])
+
+
+def _extract_roe_attestation(investigation: dict[str, Any]) -> Optional[dict[str, str]]:
+    """Normalized RoE attestation fields when an investigation carries a signed RoE."""
+    scope = investigation.get("scope") or {}
+    roe = scope.get("roe")
+    if not isinstance(roe, dict):
+        return None
+    allow_domains = roe.get("allow_domains") or scope.get("allow_domains") or []
+    return {
+        "roe_id": str(roe.get("roe_id") or ""),
+        "client_name": str(roe.get("client_name") or ""),
+        "engagement_id": str(roe.get("engagement_id") or investigation.get("target_id") or ""),
+        "approved_by": str(roe.get("approved_by") or ""),
+        "signer_key_id": str(roe.get("signer_key_id") or ""),
+        "profile": str(scope.get("profile") or "standard"),
+        "profile_cap": str(roe.get("profile_cap") or scope.get("profile") or "standard"),
+        "allow_domains": ", ".join(str(d) for d in allow_domains if d) or "none",
+        "valid_from": str(roe.get("valid_from") or ""),
+        "valid_until": str(roe.get("valid_until") or ""),
+        "sow_reference_sha256": str(roe.get("sow_reference_sha256") or ""),
+    }
 
 _STATUS_ORDER = {
     EpistemicStatus.CONFIRMED: 0,
@@ -594,6 +639,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     summary = dossier["summary"]
     lines: list[str] = []
     target_id = investigation["target_id"]
+    scope = investigation.get("scope") or {}
+    roe_info = _extract_roe_attestation(investigation)
+    scoped_domains = (
+        (roe_info or {}).get("allow_domains")
+        if roe_info is not None
+        else (", ".join(scope.get("allow_domains") or []) or "n/a")
+    )
 
     lines += [
         f"# Intelligence Dossier — `{target_id}`",
@@ -614,9 +666,27 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         f"{summary['claim_count']} / {summary['relationship_count']} |",
         f"| Evidence artifacts | {summary['artifact_count']} |",
         f"| Contradictions | {summary['contradiction_count']} |",
-        f"| Scope (allowed domains) | "
-        f"{', '.join(investigation['scope'].get('allow_domains') or []) or 'n/a'} |",
+        f"| Scope (allowed domains) | {_md_value(scoped_domains)} |",
         "",
+    ]
+    if roe_info is not None:
+        lines += [
+            "### Rules of Engagement (RoE) Attestation",
+            "",
+            "| Control | Attested Value |",
+            "|---|---|",
+            "| Attestation Status | SIGNED ROE ATTACHED |",
+            f"| RoE Envelope ID | `{_md_value(roe_info['roe_id'])}` |",
+            f"| Client / Engagement | {_md_value(roe_info['client_name'] or 'n/a')} · `{_md_value(roe_info['engagement_id'])}` |",
+            f"| Approved By | {_md_value(roe_info['approved_by'] or 'n/a')} |",
+            f"| Signer Key ID | `{_md_value(roe_info['signer_key_id'] or 'n/a')}` |",
+            f"| Profile / Cap | `{_md_value(roe_info['profile'])}` (cap: `{_md_value(roe_info['profile_cap'])}`) |",
+            f"| Allowed Domains | `{_md_value(roe_info['allow_domains'])}` |",
+            f"| Valid Window (UTC) | `{_md_value(roe_info['valid_from'] or 'n/a')}` → `{_md_value(roe_info['valid_until'] or 'n/a')}` |",
+            f"| SOW Reference SHA-256 | `{_md_value(roe_info['sow_reference_sha256'] or 'n/a')}` |",
+            "",
+        ]
+    lines += [
         "## 1. Executive Summary",
         "",
         "| Epistemic status | Claims |",
@@ -661,7 +731,11 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         lines.append(f"### {entity_type.replace('_', ' ').title()} ({len(group)})")
         lines.append("")
         for entity in group[:50]:
-            attributes = entity.get("attributes") or {}
+            attributes = {
+                key: value
+                for key, value in (entity.get("attributes") or {}).items()
+                if not is_internal_intake_attribute(key)
+            }
             attribute_text = ""
             if attributes:
                 attribute_text = " — " + ", ".join(
@@ -669,9 +743,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     for key, value in list(attributes.items())[:6])
             lines.append(f"- **`{_md_value(entity['value'])}`** "
                          f"(`{entity['entity_id']}`){attribute_text}")
-            for claim in entity.get("claims", [])[:25]:
-                if claim["predicate"] == "IDENTIFIED_AS":
-                    continue
+            visible_claims = [
+                claim
+                for claim in entity.get("claims", [])
+                if claim.get("predicate") != "IDENTIFIED_AS"
+                and not is_internal_intake_claim(str(claim.get("predicate") or ""))
+            ]
+            for claim in visible_claims[:25]:
                 if "entity" in claim["object"] and claim["object"].get("entity"):
                     object_text = (f"{claim['object']['entity']['type']}:"
                                    f"{_md_value(claim['object']['entity']['value'])}")
@@ -684,7 +762,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"**{claim['status']}** (confidence {claim['confidence']:.2f}; "
                     f"sources: {', '.join(claim['independent_sources']) or 'none'}) "
                     f"{_cite(claim['artifact_ids'])}")
-            remaining = len(entity.get("claims", [])) - 25
+            remaining = len(visible_claims) - 25
             if remaining > 1:
                 lines.append(f"  - _… {remaining} more claim(s) in JSON dossier_")
         lines.append("")
@@ -944,6 +1022,7 @@ def render_html(dossier: dict[str, Any]) -> str:
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="__FAVICON__">
 <title>Intelligence Dossier — __TARGET__</title>
 <style>
 :root {
@@ -1131,7 +1210,7 @@ footer {{
   footer {{ margin-top: 20px; border-color: #bdae93; color: #504945; }}
 }}
 </style></head><body><main>
-""".replace("{{", "{").replace("}}", "}").replace("__TARGET__", _h(target_id))
+""".replace("{{", "{").replace("}}", "}").replace("__TARGET__", _h(target_id)).replace("__FAVICON__", _DOSSIER_FAVICON_DATA_URI)
     parts.append(head)
     parts.append('<div class="doc-header">')
     parts.append('<div class="kicker">Evidence-Cited Intelligence Dossier</div>')
@@ -1142,6 +1221,24 @@ footer {{
         f'<code>{_h(investigation.get("stop_reason"))}</code> · '
         f'{_h(investigation.get("iterations"))} iterations · '
         f'{_h(investigation.get("tool_calls"))} tool calls</div></div>')
+
+    roe_info = _extract_roe_attestation(investigation)
+    if roe_info is not None:
+        parts.append('<div class="doc-header" style="border-top-color:var(--slate)">')
+        parts.append('<div class="kicker" style="color:var(--slate)">Rules of Engagement (RoE) Attestation</div>')
+        parts.append(
+            "<table><tr><th>Control</th><th>Attested Value</th></tr>"
+            f"<tr><td>Attestation Status</td><td><span class=\"badge CONFIRMED\">SIGNED ROE ATTACHED</span></td></tr>"
+            f"<tr><td>RoE Envelope ID</td><td><code>{_h(roe_info['roe_id'])}</code></td></tr>"
+            f"<tr><td>Client / Engagement</td><td>{_h(roe_info['client_name'] or 'n/a')} · <code>{_h(roe_info['engagement_id'])}</code></td></tr>"
+            f"<tr><td>Approved By</td><td>{_h(roe_info['approved_by'] or 'n/a')}</td></tr>"
+            f"<tr><td>Signer Key ID</td><td><code>{_h(roe_info['signer_key_id'] or 'n/a')}</code></td></tr>"
+            f"<tr><td>Operational Profile</td><td><code>{_h(roe_info['profile'])}</code> (cap: <code>{_h(roe_info['profile_cap'])}</code>)</td></tr>"
+            f"<tr><td>Allowed Domains</td><td><code>{_h(roe_info['allow_domains'])}</code></td></tr>"
+            f"<tr><td>Valid Window (UTC)</td><td><code>{_h(roe_info['valid_from'] or 'n/a')}</code> → <code>{_h(roe_info['valid_until'] or 'n/a')}</code></td></tr>"
+            f"<tr><td>SOW Reference SHA-256</td><td><code>{_h(roe_info['sow_reference_sha256'] or 'n/a')}</code></td></tr>"
+            "</table></div>"
+        )
 
     # Summary cards.
     counters = [
@@ -1189,7 +1286,11 @@ footer {{
     for entity_type, group in grouped.items():
         parts.append(f"<h3>{_h(entity_type.replace('_', ' ').title())} ({len(group)})</h3>")
         for entity in group[:100]:
-            attributes = entity.get("attributes") or {}
+            attributes = {
+                k: v
+                for k, v in (entity.get("attributes") or {}).items()
+                if not is_internal_intake_attribute(k)
+            }
             attr_text = ""
             if attributes:
                 attr_text = " — " + ", ".join(
@@ -1197,9 +1298,13 @@ footer {{
                     for k, v in list(attributes.items())[:6])
             parts.append(f"<div><b>{_h(entity.get('value'))}</b>"
                          f"{attr_text}</div>")
-            for claim in (entity.get("claims") or [])[:40]:
-                if claim.get("predicate") == "IDENTIFIED_AS":
-                    continue
+            visible_claims = [
+                claim
+                for claim in (entity.get("claims") or [])
+                if claim.get("predicate") != "IDENTIFIED_AS"
+                and not is_internal_intake_claim(str(claim.get("predicate") or ""))
+            ]
+            for claim in visible_claims[:40]:
                 obj = claim.get("object") or {}
                 if isinstance(obj.get("entity"), dict):
                     object_text = (f"{_h(obj['entity'].get('type'))}:"
@@ -1338,8 +1443,8 @@ footer {{
         "<li><b>CONTRADICTED</b> — functional claims disagree; confidence 0.30; both values shown.</li>"
         "<li><b>COLLECTION_FAILURE</b> — run failed; recorded as a collection gap.</li>"
         "</ul><p class=\"muted\">External OSINT text is treated as untrusted: control "
-        "characters are stripped and snippets are truncated. This dossier is generated "
-        "by AI OSINT Hub v2.</p>"
+        f"characters are stripped and snippets are truncated. This dossier is generated "
+        f"by AI OSINT Hub v{_h(HUB_VERSION)}.</p>"
     )
 
     ai_insights = dossier.get("ai_insights") or []
@@ -1440,7 +1545,10 @@ footer {{
             )
         parts.append("</table>")
 
-    parts.append(f"<footer>{_h(DOSSIER_VERSION)} · generated {_h(generated_at)}</footer>")
+    parts.append(
+        f"<footer>AI OSINT Hub v{_h(HUB_VERSION)} · dossier schema {_h(DOSSIER_VERSION)} "
+        f"· generated {_h(generated_at)}</footer>"
+    )
     parts.append("</main></body></html>")
     return "".join(parts)
 
@@ -1519,6 +1627,9 @@ __all__ = [
     "DOSSIER_VERSION",
     "EE_REPORT_MEDIA_TYPES",
     "EEUnavailableError",
+    "INTERNAL_INTAKE_ATTRIBUTE_KEYS",
+    "is_internal_intake_attribute",
+    "is_internal_intake_claim",
     "build_dossier",
     "redact_dossier_pii",
     "render_markdown",

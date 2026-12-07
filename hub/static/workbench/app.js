@@ -9,6 +9,8 @@
     analytics: null,
     toolsData: null,
     casesList: [],
+    authLocked: false,
+    authRequired: false,
     cy: null,
     pathSourceId: null,
     selectedNode: null,
@@ -132,11 +134,319 @@
     tick();
   }
 
+  var AUTH_TOKEN_KEY = "ai_osint_hub_bearer_token";
+
+  function getAuthToken() {
+    try {
+      var val = window.sessionStorage ? window.sessionStorage.getItem(AUTH_TOKEN_KEY) : "";
+      return val ? String(val).trim() : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function setAuthToken(token) {
+    var clean = String(token || "").trim();
+    try {
+      if (window.sessionStorage) {
+        if (clean) { window.sessionStorage.setItem(AUTH_TOKEN_KEY, clean); }
+        else { window.sessionStorage.removeItem(AUTH_TOKEN_KEY); }
+      }
+    } catch (err) { /* ignore storage restrictions */ }
+    syncAuthControls();
+  }
+
+  function clearAuthToken() {
+    setAuthToken("");
+  }
+
+  function authHeaders(extra) {
+    var headers = {};
+    if (extra && typeof extra === "object") {
+      Object.keys(extra).forEach(function (k) { headers[k] = extra[k]; });
+    }
+    var tok = getAuthToken();
+    if (tok && !headers.Authorization && !headers.authorization) {
+      headers.Authorization = "Bearer " + tok;
+    }
+    return headers;
+  }
+
+  function syncAuthControls() {
+    var lockBtn = byId("auth-lock-btn");
+    if (lockBtn) {
+      lockBtn.hidden = !getAuthToken();
+    }
+  }
+
+  function openAuthTokenModal(errorMessage) {
+    var modal = byId("auth-token-modal");
+    var errEl = byId("auth-token-error");
+    if (errEl) {
+      if (errorMessage) {
+        errEl.textContent = String(errorMessage);
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+    }
+    if (modal) { modal.hidden = false; }
+    var input = byId("auth-token-input");
+    if (input) { try { input.focus(); } catch (err) { /* ignore */ } }
+  }
+
+  function closeAuthTokenModal() {
+    var modal = byId("auth-token-modal");
+    if (modal) { modal.hidden = true; }
+  }
+
+  function handleAuthRequired(message, usedToken) {
+    var currentTok = getAuthToken();
+    if (usedToken && currentTok && usedToken === currentTok) {
+      clearAuthToken();
+    } else if (!usedToken && currentTok && state.authLocked) {
+      clearAuthToken();
+    }
+    state.authRequired = true;
+    var firstLock = !state.authLocked;
+    state.authLocked = true;
+    setStatus("locked");
+    setText("tools-summary-badge", "locked");
+    setText("ai-status-badge", "locked");
+    setText("ai-config-message", "token required");
+    var caseBox = byId("case-list");
+    if (caseBox && !(state.casesList && state.casesList.length)) {
+      caseBox.textContent = "";
+      caseBox.appendChild(make("div", "muted", "Authentication required — enter Bearer token."));
+    }
+    var banner = byId("auth-locked-banner");
+    if (banner) { banner.hidden = false; }
+    if (message) { setText("auth-locked-msg", message); }
+    var modal = byId("auth-token-modal");
+    if (firstLock || (modal && !modal.hidden)) {
+      openAuthTokenModal(message || "");
+    }
+  }
+
+  function clearLockedWorkbenchViews() {
+    state.analytics = null;
+    state.toolsData = null;
+    state.selectedNode = null;
+    state.pathSourceId = null;
+    state.graphView.shortestPathNodes = {};
+    state.graphView.shortestPathEdges = {};
+    state.graphView.hidden = {};
+    if (state.cy) {
+      try { state.cy.destroy(); } catch (err) { /* ignore */ }
+      state.cy = null;
+    }
+    var cyEl = byId("cy-graph");
+    if (cyEl) { cyEl.textContent = ""; }
+    var svgEl = byId("graph");
+    if (svgEl) { svgEl.textContent = ""; }
+    var tfEl = byId("type-filters");
+    if (tfEl) { tfEl.textContent = ""; }
+    setText("hyp-count", "0");
+    var firstRun = byId("first-run-panel");
+    if (firstRun) { firstRun.hidden = false; }
+    renderOverview(null);
+    var ovContent = byId("overview-content");
+    if (ovContent) { ovContent.textContent = ""; }
+    var visGrid = byId("visuals-grid");
+    if (visGrid) {
+      visGrid.textContent = "";
+      visGrid.appendChild(make("p", "muted", "Unlock Workbench to inspect visual assets."));
+    }
+    var visClusters = byId("visuals-clusters");
+    if (visClusters) { visClusters.textContent = ""; }
+    setText("media-results", "Session locked.");
+    var dosRendered = byId("dossier-rendered");
+    if (dosRendered) {
+      dosRendered.textContent = "";
+      dosRendered.appendChild(make("p", "muted", "Session locked."));
+    }
+    setText("dossier-text", "Session locked.");
+    var tlList = byId("timeline-list");
+    if (tlList) {
+      tlList.textContent = "";
+      tlList.appendChild(make("li", "muted", "Session locked."));
+    }
+    setText("timeline-summary", "");
+    setText("diff-results", "Session locked.");
+    var telEl = byId("telemetry");
+    if (telEl) {
+      telEl.textContent = "";
+      telEl.appendChild(make("p", "muted", "Session locked."));
+    }
+    var aiList = byId("ai-insights-list");
+    if (aiList) { aiList.textContent = ""; }
+    setText("epistemic-badge", "—");
+    setText("inspector-title", "locked");
+    setText("artifact-sha", "—");
+    setText("artifact-tool", "—");
+    setText("artifact-confidence", "—");
+    setText("artifact-snippet", "Session locked.");
+    setText("path-status-line", "");
+    ["inspector-quarantine", "inspector-contradictions", "inspector-claims", "tools-health-list"].forEach(function (cid) {
+      var node = byId(cid);
+      if (node) { node.textContent = ""; }
+    });
+    ["inspect-pivot-btn", "set-path-source-btn", "find-path-btn"].forEach(function (bid) {
+      var btn = byId(bid);
+      if (btn) { btn.disabled = true; }
+    });
+    ["case-select", "diff-target-select", "cluster-filter"].forEach(function (sid, idx) {
+      var sel = byId(sid);
+      if (!sel) { return; }
+      sel.textContent = "";
+      var opt = make("option", "", idx === 2 ? "All clusters" : (idx === 0 ? "— current / new —" : "Diff against case…"));
+      opt.value = "";
+      sel.appendChild(opt);
+    });
+    ["tools-count-ready", "tools-count-blocked", "tools-count-keys", "tools-count-missing"].forEach(function (tid) {
+      setText(tid, "0");
+    });
+    setText("scope-policy-summary", "Locked — unlock to view policy");
+  }
+
+  function lockWorkbenchSession() {
+    clearAuthToken();
+    if (state.source) {
+      try { state.source.close(); } catch (err) { /* ignore */ }
+      state.source = null;
+    }
+    state.casesList = [];
+    state.targetId = null;
+    state.payload = null;
+    state.overview = null;
+    state.visuals = null;
+    state.authLocked = true;
+    setText("target-label", "no active case");
+    setText("stats-line", "");
+    renderCasesList();
+    updateDownloads();
+    clearLockedWorkbenchViews();
+    handleAuthRequired("Session locked. Enter your Bearer API token to unlock.");
+  }
+
+  function submitAuthToken(event) {
+    if (event) { event.preventDefault(); }
+    var input = byId("auth-token-input");
+    var token = input ? String(input.value || "").trim() : "";
+    if (!token) {
+      openAuthTokenModal("Enter a valid Bearer token.");
+      return;
+    }
+    var submitBtn = byId("auth-token-submit");
+    if (submitBtn) { submitBtn.disabled = true; }
+    fetch("/api/tools", {
+      headers: { Authorization: "Bearer " + token }
+    }).then(function (resp) {
+      if (resp.status === 401) {
+        throw new Error("Invalid Bearer token (401 Unauthorized).");
+      }
+      if (!resp.ok) {
+        throw new Error("Verification failed (HTTP " + resp.status + ").");
+      }
+      return resp.json();
+    }).then(function () {
+      setAuthToken(token);
+      if (input) { input.value = ""; }
+      state.authLocked = false;
+      state.authRequired = true;
+      closeAuthTokenModal();
+      var banner = byId("auth-locked-banner");
+      if (banner) { banner.hidden = true; }
+      clearError();
+      setStatus("unlocked");
+      return Promise.all([
+        refreshCases(),
+        refreshToolsHealth(),
+        refreshAiStatus(false)
+      ]).then(function () {
+        if (state.targetId) {
+          refreshState();
+          connectStream();
+        }
+      });
+    }).catch(function (err) {
+      openAuthTokenModal((err && err.message) ? err.message : String(err));
+    }).finally(function () {
+      if (submitBtn) { submitBtn.disabled = false; }
+    });
+  }
+
+  function setAuthImageSrc(img, url) {
+    if (!img || !url) { return; }
+    var rawUrl = String(url);
+    var tok = getAuthToken();
+    if (!tok || rawUrl.indexOf("/api/") !== 0) {
+      img.setAttribute("src", rawUrl);
+      return;
+    }
+    fetch(rawUrl, { headers: authHeaders() }).then(function (resp) {
+      if (resp.status === 401) {
+        handleAuthRequired("Bearer token expired or invalid.", tok);
+        return null;
+      }
+      if (!resp.ok) { return null; }
+      return resp.blob();
+    }).then(function (blob) {
+      if (blob && window.URL && window.URL.createObjectURL) {
+        img.src = window.URL.createObjectURL(blob);
+      }
+    }).catch(function () { /* ignore image load failure */ });
+  }
+
+  function downloadAuthenticated(url, fallbackName) {
+    var usedTok = getAuthToken();
+    return fetch(url, { headers: authHeaders() }).then(function (resp) {
+      if (resp.status === 401) {
+        handleAuthRequired("Bearer token required to download artifacts.", usedTok);
+        throw new Error("401 Unauthorized");
+      }
+      if (!resp.ok) {
+        throw new Error("Download failed (HTTP " + resp.status + ")");
+      }
+      var disp = resp.headers.get("content-disposition") || "";
+      var match = /filename="?([^";]+)"?/i.exec(disp);
+      var filename = (match && match[1]) ? match[1] : (fallbackName || "download.bin");
+      return resp.blob().then(function (blob) {
+        return { blob: blob, filename: filename };
+      });
+    }).then(function (item) {
+      var objUrl = window.URL.createObjectURL(item.blob);
+      var link = document.createElement("a");
+      link.setAttribute("href", objUrl);
+      link.setAttribute("download", item.filename);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(function () {
+        try { window.URL.revokeObjectURL(objUrl); } catch (e) { /* ignore */ }
+      }, 1500);
+    }).catch(function (err) {
+      showError(err);
+    });
+  }
+
   function api(path, options) {
-    return fetch(path, options || {}).catch(function (err) {
+    var opts = options || {};
+    var usedTok = getAuthToken();
+    var reqOpts = {};
+    Object.keys(opts).forEach(function (k) { reqOpts[k] = opts[k]; });
+    reqOpts.headers = authHeaders(opts.headers || {});
+    return fetch(path, reqOpts).catch(function (err) {
       if (isTransientNetworkError(err)) { throw transientError(err); }
       throw err;
     }).then(function (response) {
+      if (response.status === 401) {
+        handleAuthRequired("API authentication required (401 Unauthorized).", usedTok);
+        var authErr = new Error("Bearer token required (HTTP 401)");
+        authErr.status = 401;
+        throw authErr;
+      }
       return response.text().then(function (text) {
         var data = null;
         try { data = text ? JSON.parse(text) : {}; } catch (err) { data = { raw: text }; }
@@ -239,31 +549,109 @@
     }).catch(function (err) { setStatus("error"); showError(err); });
   }
 
+  function handleStreamEvent(name, rawData) {
+    var data = {};
+    try { data = rawData ? JSON.parse(rawData) : {}; } catch (err) { data = {}; }
+    if (name === "snapshot" || name === "iteration") {
+      setStatus(data.investigation ? String(data.investigation.status) : "running");
+    } else if (name === "done") {
+      if (state.source) { state.source.close(); state.source = null; }
+      settleCompleted();
+      return;
+    } else if (name === "timeout") {
+      if (state.source) { state.source.close(); state.source = null; }
+      waitForCompletionAfterTimeout();
+      return;
+    } else if (name === "error") {
+      setStatus("stream error");
+      if (state.source) { state.source.close(); state.source = null; }
+    }
+    refreshState();
+  }
+
+  function connectAuthenticatedStream(url, usedTok) {
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var closed = false;
+    state.source = {
+      close: function () {
+        closed = true;
+        if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
+      }
+    };
+    fetch(url, {
+      headers: authHeaders({ Accept: "text/event-stream" }),
+      signal: controller ? controller.signal : undefined
+    }).then(function (resp) {
+      if (resp.status === 401) {
+        handleAuthRequired("Bearer token rejected by event stream.", usedTok);
+        return null;
+      }
+      if (!resp.ok || !resp.body || !resp.body.getReader) {
+        throw new Error("HTTP " + resp.status);
+      }
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buffer = "";
+      function pump() {
+        return reader.read().then(function (res) {
+          if (closed || res.done) {
+            if (!closed && state.source) { state.source = null; }
+            return null;
+          }
+          buffer += decoder.decode(res.value, { stream: true });
+          var chunks = buffer.split(/\r?\n\r?\n/);
+          buffer = chunks.pop() || "";
+          chunks.forEach(function (frame) {
+            if (!frame.trim() || frame.trim().charAt(0) === ":") { return; }
+            var evName = "message";
+            var dataLines = [];
+            frame.split(/\r?\n/).forEach(function (line) {
+              if (line.indexOf("event:") === 0) {
+                evName = line.slice(6).trim();
+              } else if (line.indexOf("data:") === 0) {
+                dataLines.push(line.slice(5).trim());
+              }
+            });
+            if (dataLines.length) {
+              handleStreamEvent(evName, dataLines.join("\n"));
+            }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () {
+      if (closed) { return; }
+      if (state.source) { state.source = null; }
+      refreshState().then(function () {
+        if (isTerminalStatus(payloadStatus())) {
+          settleCompleted();
+        } else if (byId("status-pill").textContent !== "COMPLETED") {
+          setStatus("stream closed");
+        }
+      }).catch(function () {
+        if (byId("status-pill").textContent !== "COMPLETED") {
+          setStatus("stream closed");
+        }
+      });
+    });
+  }
+
   function connectStream() {
     if (state.source) { state.source.close(); state.source = null; }
     if (!state.targetId) { return; }
-    var source = new EventSource("/api/investigations/" + encodeURIComponent(state.targetId) + "/stream");
+    var streamUrl = "/api/investigations/" + encodeURIComponent(state.targetId) + "/stream";
+    var tok = getAuthToken();
+    if (tok) {
+      connectAuthenticatedStream(streamUrl, tok);
+      return;
+    }
+    var source = new EventSource(streamUrl);
     state.source = source;
     ["snapshot", "iteration", "ledger", "graph_delta", "done", "timeout", "error"]
       .forEach(function (name) {
         source.addEventListener(name, function (event) {
-          var data = {};
-          try { data = JSON.parse(event.data); } catch (err) { data = {}; }
-          if (name === "snapshot" || name === "iteration") {
-            setStatus(data.investigation ? String(data.investigation.status) : "running");
-          } else if (name === "done") {
-            if (state.source) { state.source.close(); state.source = null; }
-            settleCompleted();
-            return;
-          } else if (name === "timeout") {
-            if (state.source) { state.source.close(); state.source = null; }
-            waitForCompletionAfterTimeout();
-            return;
-          } else if (name === "error") {
-            setStatus("stream error");
-            if (state.source) { state.source.close(); state.source = null; }
-          }
-          refreshState();
+          handleStreamEvent(name, event.data);
         });
       });
     source.onerror = function () {
@@ -353,7 +741,7 @@
     var avatar = make("div", "avatar-box");
     if (subj.avatar_url) {
       var img = document.createElement("img");
-      img.setAttribute("src", subj.avatar_url);
+      setAuthImageSrc(img, subj.avatar_url);
       img.setAttribute("alt", String(subj.name || "Subject avatar"));
       avatar.appendChild(img);
     } else {
@@ -589,7 +977,7 @@
       var thumb = make("div", "visual-thumb");
       if (item.media_url) {
         var img = document.createElement("img");
-        img.setAttribute("src", item.media_url);
+        setAuthImageSrc(img, item.media_url);
         img.setAttribute("alt", String(item.filename || item.source_label || "visual asset"));
         thumb.appendChild(img);
       }
@@ -721,10 +1109,16 @@
     fd.append("file", file);
     if (labelVal) { fd.append("source_label", labelVal); }
     setText("visual-upload-status", "Uploading & extracting forensics…");
+    var usedTok = getAuthToken();
     fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/visuals/upload", {
       method: "POST",
+      headers: authHeaders(),
       body: fd
     }).then(function (resp) {
+      if (resp.status === 401) {
+        handleAuthRequired("API authentication required (401 Unauthorized).", usedTok);
+        throw new Error("Bearer token required (HTTP 401)");
+      }
       return resp.text().then(function (txt) {
         var data = {};
         try { data = txt ? JSON.parse(txt) : {}; } catch (err) { data = {}; }
@@ -2146,12 +2540,19 @@
 
   function fetchDossier() {
     if (!state.targetId) { return Promise.resolve(); }
-    return fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/report?format=md")
+    var usedTok = getAuthToken();
+    return fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/report?format=md", {
+      headers: authHeaders()
+    })
       .catch(function (err) {
         if (isTransientNetworkError(err)) { throw transientError(err); }
         throw err;
       })
       .then(function (response) {
+        if (response.status === 401) {
+          handleAuthRequired("API authentication required (401 Unauthorized).", usedTok);
+          throw new Error("Bearer token required (HTTP 401)");
+        }
         return response.text().then(function (text) {
           if (!response.ok) {
             throw new Error(text || ("HTTP " + response.status));
@@ -2449,6 +2850,11 @@
     var url = "/api/investigations/" + encodeURIComponent(state.targetId) +
       "/bundle?redact_pii=" + (redact ? "true" : "false") +
       "&keep_stripped_media=" + (keepMedia ? "true" : "false");
+    if (getAuthToken()) {
+      downloadAuthenticated(url, state.targetId + ".osintcase.zip");
+      markChecklistStep(4);
+      return;
+    }
     var link = document.createElement("a");
     link.setAttribute("href", url);
     link.setAttribute("download", state.targetId + ".osintcase.zip");
@@ -2959,6 +3365,7 @@
         closeApiKeys();
         closeToolsModal();
         closeNewInvestigationModal();
+        closeAuthTokenModal();
         var sm = byId("scope-auth-modal");
         if (sm && !sm.hidden) { closeScopeAuthModal(false); }
       }
@@ -3098,6 +3505,36 @@
         else { syncGraphRendererVisibility(); }
       });
     }
+    ["md", "json", "html"].forEach(function (format) {
+      var dlLink = byId("download-" + format);
+      if (dlLink) {
+        dlLink.addEventListener("click", function (ev) {
+          var href = dlLink.getAttribute("href") || "";
+          if (!state.targetId || href === "#") { return; }
+          if (getAuthToken()) {
+            ev.preventDefault();
+            downloadAuthenticated(href, "dossier-" + state.targetId + "." + format);
+          }
+        });
+      }
+    });
+    var authForm = byId("auth-token-form");
+    if (authForm) { authForm.addEventListener("submit", submitAuthToken); }
+    var authCancelBtn = byId("auth-token-cancel");
+    if (authCancelBtn) { authCancelBtn.addEventListener("click", closeAuthTokenModal); }
+    var authModal = byId("auth-token-modal");
+    if (authModal) {
+      authModal.addEventListener("click", function (ev) {
+        if (ev.target === authModal) { closeAuthTokenModal(); }
+      });
+    }
+    var authBannerBtn = byId("auth-banner-unlock-btn");
+    if (authBannerBtn) {
+      authBannerBtn.addEventListener("click", function () { openAuthTokenModal(""); });
+    }
+    var authLockBtn = byId("auth-lock-btn");
+    if (authLockBtn) { authLockBtn.addEventListener("click", lockWorkbenchSession); }
+    syncAuthControls();
     updateDownloads();
     refreshCases();
     refreshToolsHealth();

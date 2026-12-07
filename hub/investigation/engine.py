@@ -36,7 +36,7 @@ from hub.intake import (
     _email_derived_username,
 )
 from hub.investigation import hypotheses as hypothesis_mod
-from hub.investigation.pivot import PivotRanking, PivotScorer
+from hub.investigation.pivot import PivotRanking, PivotScorer, entity_host_outside_allowlist
 from hub.investigation.reflection import build_reflection_packet
 from hub.investigation.stopping import StopDecision, evaluate_stop
 from hub.models import (
@@ -493,6 +493,7 @@ class InvestigationEngine:
 
             # Scope is derived deterministically from explicit seed identifiers.
             scope = self._derive_scope(store, target_id, config.scope, seed_ids)
+            self._mark_out_of_scope_parent_domains(store, target_id, scope)
             investigation.config = config.model_copy(update={"scope": scope})
             objectives = self._initial_objectives(store, target_id, seed_ids)
             store.update_investigation(
@@ -934,14 +935,64 @@ class InvestigationEngine:
             kept, roe_denied = _filter_one(kept, roe_rule_scope)
             denied = denied or roe_denied
         if not kept:
+            effective = self._effective_scope_allowlists(scope, roe_rule_scope)
+            roe_prefix = f"roe_id={scope.roe.roe_id!r}, " if scope.roe is not None else ""
             raise EngineError(
                 "seed target is outside the explicitly configured scope allowlist "
-                f"(allow_domains={scope.allow_domains}, "
-                f"allow_cidrs={scope.allow_cidrs}, "
-                f"allow_asns={scope.allow_asns}, "
-                f"allow_entities={scope.allow_entities}"
+                f"({roe_prefix}allow_domains={effective['allow_domains']}, "
+                f"allow_ips={effective['allow_ips']}, "
+                f"allow_cidrs={effective['allow_cidrs']}, "
+                f"allow_asns={effective['allow_asns']}, "
+                f"allow_entities={effective['allow_entities']}"
                 + (", seed matched deny_domains/deny_cidrs/deny_urls" if denied else "") + ")")
         return kept
+
+    def _effective_scope_allowlists(
+        self,
+        scope: ScopeConfig,
+        roe_rule_scope: Optional[ScopeConfig],
+    ) -> dict[str, list[str]]:
+        """Return effective merged/RoE scope allowlists for operator diagnostics."""
+        field_names = ("allow_domains", "allow_ips", "allow_cidrs", "allow_asns", "allow_entities")
+        if roe_rule_scope is None:
+            return {name: list(getattr(scope, name, []) or []) for name in field_names}
+        result: dict[str, list[str]] = {}
+        s_domains = list(scope.allow_domains or [])
+        r_domains = list(roe_rule_scope.allow_domains or [])
+        if s_domains and r_domains:
+            merged_domains: list[str] = []
+            for dom in [*s_domains, *r_domains]:
+                target_list = r_domains if dom in s_domains else s_domains
+                if self._host_within(dom, target_list) and dom not in merged_domains:
+                    merged_domains.append(dom)
+            result["allow_domains"] = merged_domains or r_domains
+        else:
+            result["allow_domains"] = s_domains or r_domains
+
+        for name in ("allow_ips", "allow_cidrs", "allow_asns", "allow_entities"):
+            s_vals = list(getattr(scope, name, []) or [])
+            r_vals = list(getattr(roe_rule_scope, name, []) or [])
+            if s_vals and r_vals:
+                r_set = {str(v).strip().lower() for v in r_vals}
+                shared = [v for v in s_vals if str(v).strip().lower() in r_set]
+                result[name] = shared or r_vals
+            else:
+                result[name] = s_vals or r_vals
+        return result
+
+    @staticmethod
+    def _mark_out_of_scope_parent_domains(
+        store: ERKGStore, target_id: str, scope: ScopeConfig
+    ) -> None:
+        """Keep auto-derived out-of-scope parent domains non-pivotable in ERKG."""
+        for entity in store.list_entities(target_id):
+            if (entity.metadata or {}).get("role") != "registrable_parent":
+                continue
+            if entity_host_outside_allowlist(entity, scope):
+                store.merge_entity_metadata(
+                    entity.entity_id,
+                    {"out_of_scope": True, "pivotable": False},
+                )
 
     def _derive_scope(self, store: ERKGStore, target_id: str,
                       scope: ScopeConfig, seed_ids: list[str]) -> ScopeConfig:
@@ -1044,12 +1095,13 @@ class InvestigationEngine:
                 or post_decision.reason not in {"min_pivot_threshold", "no_candidates"}):
             return self._finalize(store, investigation, post_decision)
 
-        pivot = forced_pivot or ranking.selected[0]
-
-        iteration_no = investigation.iteration_count + 1
+        ordered_candidates = self._ordered_above_threshold_candidates(ranking)
+        resolved_ips = self._resolved_in_scope_ips(store, investigation)
         timestamp = utc_now()
         started_monotonic = time.monotonic()
-        capability = cap_registry.get_tool(pivot.tool_id)
+
+        pivot: Optional[PivotCandidate] = None
+        capability: Any = None
         stdout = ""
         run_status = ExecutionStatus.ERROR
         error_code: Optional[ErrorCode] = None
@@ -1058,42 +1110,97 @@ class InvestigationEngine:
         tool_called = False
         policy_denied = False
 
-        if capability is None:
-            error_code = ErrorCode.UNKNOWN_TOOL
-            error_message = f"unknown tool '{pivot.tool_id}'"
-        else:
-            try:
-                decision = self._policy_check(capability, pivot, investigation)
-            except Exception as exc:  # noqa: BLE001 - policy must fail closed
-                from hub.security.policy import PolicyDecision
-
-                decision = PolicyDecision(
-                    allowed=False,
-                    error_code=ErrorCode.SCOPE_BLOCKED,
-                    reason=f"policy gate error: {type(exc).__name__}: {exc}",
-                    rule_reason_code="POLICY_GATE_ERROR",
-                )
-            store.append_policy_event(
-                target_id,
-                capability=capability,
-                params=pivot.params,
-                scope=investigation.config.scope,
-                decision=decision,
-                entity_id=pivot.entity_id,
-                timestamp_utc=timestamp,
-            )
-            if not decision.allowed:
-                policy_denied = True
-                error_code = decision.error_code or ErrorCode.SCOPE_BLOCKED
-                error_message = decision.reason
+        if forced_pivot is not None:
+            pivot = forced_pivot
+            capability = cap_registry.get_tool(pivot.tool_id)
+            if capability is None:
+                error_code = ErrorCode.UNKNOWN_TOOL
+                error_message = f"unknown tool '{pivot.tool_id}'"
             else:
-                if not self._claim_pivot_execution(store, target_id, pivot, timestamp):
+                decision = self._safe_policy_check(
+                    capability, pivot, investigation, resolved_domain_ips=resolved_ips
+                )
+                store.append_policy_event(
+                    target_id,
+                    capability=capability,
+                    params=pivot.params,
+                    scope=investigation.config.scope,
+                    decision=decision,
+                    entity_id=pivot.entity_id,
+                    timestamp_utc=timestamp,
+                )
+                if not decision.allowed:
+                    policy_denied = True
+                    error_code = decision.error_code or ErrorCode.SCOPE_BLOCKED
+                    error_message = decision.reason
+                else:
+                    if not self._claim_pivot_execution(store, target_id, pivot, timestamp):
+                        return IterationOutcome(
+                            target_id=target_id,
+                            stopped=False,
+                            stop_reason="pivot_in_flight",
+                            stop_detail={"pivot_id": pivot.pivot_id,
+                                         "tool_id": pivot.tool_id},
+                            iteration=investigation.iteration_count,
+                            error=("execution already claimed by another worker; "
+                                   "re-run status/step"),
+                            graph_summary=graph.summary(),
+                            stats=store.stats(target_id),
+                            objectives=[o.model_dump(mode="json")
+                                        for o in investigation.objectives],
+                        )
+                    try:
+                        run_result = await self._run_capability(
+                            runner, capability, pivot, investigation, paths,
+                            resolved_domain_ips=resolved_ips)
+                    except Exception as exc:  # noqa: BLE001
+                        run_result = ToolRunResult(
+                            tool_id=capability.tool_id, entity_id=pivot.entity_id,
+                            params=pivot.params, status=ExecutionStatus.ERROR,
+                            error_code=ErrorCode.SPAWN_ERROR,
+                            error_message=f"{type(exc).__name__}: {exc}",
+                            started_at=timestamp,
+                        )
+                    tool_called = True
+                    stdout = run_result.stdout or ""
+                    run_status = run_result.status
+                    error_code = run_result.error_code
+                    error_message = run_result.error_message
+                    duration_ms = run_result.duration_ms or int(
+                        (time.monotonic() - started_monotonic) * 1000)
+        else:
+            for candidate in ordered_candidates:
+                cand_cap = cap_registry.get_tool(candidate.tool_id)
+                if cand_cap is None:
+                    pivot = candidate
+                    capability = None
+                    error_code = ErrorCode.UNKNOWN_TOOL
+                    error_message = f"unknown tool '{candidate.tool_id}'"
+                    break
+                decision = self._safe_policy_check(
+                    cand_cap, candidate, investigation, resolved_domain_ips=resolved_ips
+                )
+                if not decision.allowed:
+                    self._record_skipped_policy_denial(
+                        store, investigation, candidate, cand_cap, decision, timestamp
+                    )
+                    continue
+                store.append_policy_event(
+                    target_id,
+                    capability=cand_cap,
+                    params=candidate.params,
+                    scope=investigation.config.scope,
+                    decision=decision,
+                    entity_id=candidate.entity_id,
+                    timestamp_utc=timestamp,
+                )
+                if not self._claim_pivot_execution(store, target_id, candidate, timestamp):
                     return IterationOutcome(
                         target_id=target_id,
                         stopped=False,
                         stop_reason="pivot_in_flight",
-                        stop_detail={"pivot_id": pivot.pivot_id,
-                                     "tool_id": pivot.tool_id},
+                        stop_detail={"pivot_id": candidate.pivot_id,
+                                     "tool_id": candidate.tool_id},
                         iteration=investigation.iteration_count,
                         error=("execution already claimed by another worker; "
                                "re-run status/step"),
@@ -1102,9 +1209,12 @@ class InvestigationEngine:
                         objectives=[o.model_dump(mode="json")
                                     for o in investigation.objectives],
                     )
+                pivot = candidate
+                capability = cand_cap
                 try:
                     run_result = await self._run_capability(
-                        runner, capability, pivot, investigation, paths)
+                        runner, capability, pivot, investigation, paths,
+                        resolved_domain_ips=resolved_ips)
                 except Exception as exc:  # noqa: BLE001
                     run_result = ToolRunResult(
                         tool_id=capability.tool_id, entity_id=pivot.entity_id,
@@ -1120,6 +1230,31 @@ class InvestigationEngine:
                 error_message = run_result.error_message
                 duration_ms = run_result.duration_ms or int(
                     (time.monotonic() - started_monotonic) * 1000)
+                break
+
+            if pivot is None:
+                graph_after = GraphView(store, target_id, investigation.seed_entity_ids)
+                ranking_after = self._rank_pivots(
+                    store, investigation, graph_after, available_tool_ids=available
+                )
+                stop_decision = evaluate_stop(
+                    investigation=investigation,
+                    elapsed_seconds=elapsed,
+                    pivot_generated=ranking_after.generated,
+                    pivot_above_threshold=ranking_after.above_threshold,
+                    objectives_stop_allowed=self._objectives_stop_allowed(
+                        store, investigation, ranking=ranking_after
+                    ),
+                )
+                if not stop_decision.should_stop:
+                    stop_decision = StopDecision(
+                        should_stop=True,
+                        reason="no_candidates",
+                        detail={"message": "All remaining candidates were excluded by scope policy"},
+                    )
+                return self._finalize(store, investigation, stop_decision)
+
+        iteration_no = investigation.iteration_count + 1
 
         (parse_output, ledger_status, error_code,
          artifact, errors) = self._prepare_execution_outcome(
@@ -1346,40 +1481,37 @@ class InvestigationEngine:
             1, investigation.config.budgets.max_iterations - investigation.iteration_count
         )
         wave_limit = max(1, min(int(max_pivots), remaining_calls, remaining_iters))
-        wave_pivots = self._select_wave_pivots(ranking, wave_limit)
-        if not wave_pivots:
+        candidate_queue = self._ordered_above_threshold_candidates(ranking)
+        if not candidate_queue:
             return self._finalize(store, investigation, post_decision).as_dict()
 
+        resolved_ips = self._resolved_in_scope_ips(store, investigation)
         timestamp = utc_now()
         prepared: list[tuple[PivotCandidate, Any, bool, Optional[ErrorCode], str]] = []
         runnable_indices: list[int] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        saw_in_flight = False
+        skipped_denied = False
 
-        for pivot in wave_pivots:
+        for pivot in candidate_queue:
+            if len(prepared) >= wave_limit:
+                break
+            pair = (pivot.entity_id, pivot.tool_id)
+            if pair in seen_pairs:
+                continue
             capability = cap_registry.get_tool(pivot.tool_id)
             if capability is None:
+                seen_pairs.add(pair)
                 prepared.append((pivot, None, False, ErrorCode.UNKNOWN_TOOL, f"unknown tool '{pivot.tool_id}'"))
                 continue
-            try:
-                decision = self._policy_check(capability, pivot, investigation)
-            except Exception as exc:  # noqa: BLE001 - fail closed
-                from hub.security.policy import PolicyDecision
-
-                err_dec = PolicyDecision(
-                    allowed=False,
-                    error_code=ErrorCode.SCOPE_BLOCKED,
-                    reason=f"policy gate error: {type(exc).__name__}: {exc}",
-                    rule_reason_code="POLICY_GATE_ERROR",
+            decision = self._safe_policy_check(
+                capability, pivot, investigation, resolved_domain_ips=resolved_ips
+            )
+            if not decision.allowed:
+                self._record_skipped_policy_denial(
+                    store, investigation, pivot, capability, decision, timestamp
                 )
-                store.append_policy_event(
-                    target_id,
-                    capability=capability,
-                    params=pivot.params,
-                    scope=investigation.config.scope,
-                    decision=err_dec,
-                    entity_id=pivot.entity_id,
-                    timestamp_utc=timestamp,
-                )
-                prepared.append((pivot, capability, True, ErrorCode.SCOPE_BLOCKED, err_dec.reason))
+                skipped_denied = True
                 continue
             store.append_policy_event(
                 target_id,
@@ -1390,34 +1522,56 @@ class InvestigationEngine:
                 entity_id=pivot.entity_id,
                 timestamp_utc=timestamp,
             )
-            if not decision.allowed:
-                prepared.append((pivot, capability, True,
-                                 decision.error_code or ErrorCode.SCOPE_BLOCKED, decision.reason))
-                continue
             if not self._claim_pivot_execution(store, target_id, pivot, timestamp):
+                saw_in_flight = True
                 continue
+            seen_pairs.add(pair)
             runnable_indices.append(len(prepared))
             prepared.append((pivot, capability, False, None, ""))
 
         if not prepared:
-            return {
-                "target_id": target_id,
-                "status": "active",
-                "stopped": False,
-                "stop_reason": "pivot_in_flight",
-                "iteration": investigation.iteration_count,
-                "executed": [],
-                "next_pivots": [p.model_dump(mode="json") for p in ranking.selected],
-                "graph_summary": graph.summary(),
-                "stats": store.stats(target_id),
-                "objectives": [o.model_dump(mode="json") for o in investigation.objectives],
-            }
+            if saw_in_flight and not skipped_denied:
+                return {
+                    "target_id": target_id,
+                    "status": "active",
+                    "stopped": False,
+                    "stop_reason": "pivot_in_flight",
+                    "iteration": investigation.iteration_count,
+                    "executed": [],
+                    "next_pivots": [p.model_dump(mode="json") for p in ranking.selected],
+                    "graph_summary": graph.summary(),
+                    "stats": store.stats(target_id),
+                    "objectives": [o.model_dump(mode="json") for o in investigation.objectives],
+                }
+            graph_after = GraphView(store, target_id, investigation.seed_entity_ids)
+            ranking_after = self._rank_pivots(
+                store, investigation, graph_after, available_tool_ids=available
+            )
+            stop_decision = evaluate_stop(
+                investigation=investigation,
+                elapsed_seconds=elapsed,
+                pivot_generated=ranking_after.generated,
+                pivot_above_threshold=ranking_after.above_threshold,
+                objectives_stop_allowed=self._objectives_stop_allowed(
+                    store, investigation, ranking=ranking_after
+                ),
+            )
+            if not stop_decision.should_stop:
+                stop_decision = StopDecision(
+                    should_stop=True,
+                    reason="no_candidates",
+                    detail={"message": "All remaining candidates were excluded by scope policy"},
+                )
+            return self._finalize(store, investigation, stop_decision).as_dict()
 
         async def _exec_one(idx: int) -> tuple[int, ToolRunResult, int]:
             piv, cap, _pd, _ec, _em = prepared[idx]
             t0 = time.monotonic()
             try:
-                res = await self._run_capability(runner, cap, piv, investigation, paths)
+                res = await self._run_capability(
+                    runner, cap, piv, investigation, paths,
+                    resolved_domain_ips=resolved_ips,
+                )
             except Exception as exc:  # noqa: BLE001
                 res = ToolRunResult(
                     tool_id=cap.tool_id,
@@ -1848,6 +2002,7 @@ class InvestigationEngine:
             EntityType.EMAIL,
             EntityType.PHONE,
             EntityType.DOMAIN,
+            EntityType.SUBDOMAIN,
             EntityType.IP,
             EntityType.URL,
         }
@@ -1904,7 +2059,8 @@ class InvestigationEngine:
                            blocked_tool_ids=blocked,
                            successful_entity_ids=successful_entities,
                            executed_github_handles=executed_github_handles,
-                           profile=investigation.config.scope.profile)
+                           profile=investigation.config.scope.profile,
+                           scope=investigation.config.scope)
 
     def _executed_github_handles(
         self,
@@ -2025,20 +2181,103 @@ class InvestigationEngine:
         return bool(status and status.available and status.auth_ready)
 
     @staticmethod
-    def _policy_check(capability, pivot: PivotCandidate,
-                      investigation: InvestigationState):
+    def _ordered_above_threshold_candidates(ranking: PivotRanking) -> list[PivotCandidate]:
+        """Ordered above-threshold candidates prioritizing diversified selections."""
+        above = [c for c in ranking.all_candidates if c.score >= ranking.threshold]
+        ordered = [c for c in ranking.selected if c.score >= ranking.threshold]
+        seen = {c.pivot_id for c in ordered}
+        for candidate in above:
+            if candidate.pivot_id not in seen:
+                ordered.append(candidate)
+                seen.add(candidate.pivot_id)
+        return ordered
+
+    @staticmethod
+    def _record_skipped_policy_denial(
+        store: ERKGStore,
+        investigation: InvestigationState,
+        pivot: PivotCandidate,
+        capability: Any,
+        decision: Any,
+        timestamp: str,
+    ) -> None:
+        """Audit and dedupe a policy-blocked pivot without consuming an iteration slot."""
+        if capability is not None:
+            store.append_policy_event(
+                investigation.target_id,
+                capability=capability,
+                params=pivot.params,
+                scope=investigation.config.scope,
+                decision=decision,
+                entity_id=pivot.entity_id,
+                timestamp_utc=timestamp,
+            )
+        store.record_execution(
+            ExecutionRecord(
+                investigation_id=investigation.target_id,
+                entity_id=pivot.entity_id,
+                tool_id=pivot.tool_id,
+                param_hash=param_hash(pivot.tool_id, pivot.params),
+                status=ExecutionStatus.ERROR,
+                error_code=(
+                    getattr(decision, "error_code", None)
+                    or ErrorCode.SCOPE_BLOCKED
+                ),
+                artifact_id=None,
+                run_at=timestamp,
+                duration_ms=0,
+                error_message=str(getattr(decision, "reason", "") or "policy denied"),
+            )
+        )
+
+    @staticmethod
+    def _policy_check(
+        capability,
+        pivot: PivotCandidate,
+        investigation: InvestigationState,
+        *,
+        resolved_domain_ips: Iterable[str] = (),
+    ):
         from hub.security.policy import check_capability
 
         return check_capability(
             capability, pivot.params, investigation.config.scope,
             allow_authorized_tools=investigation.config.scope.allow_authorized_tools,
             allow_intrusive=investigation.config.scope.allow_intrusive,
+            resolved_domain_ips=resolved_domain_ips or None,
         )
+
+    def _safe_policy_check(
+        self,
+        capability,
+        pivot: PivotCandidate,
+        investigation: InvestigationState,
+        *,
+        resolved_domain_ips: Iterable[str] = (),
+    ):
+        try:
+            return self._policy_check(
+                capability,
+                pivot,
+                investigation,
+                resolved_domain_ips=resolved_domain_ips,
+            )
+        except Exception as exc:  # noqa: BLE001 - policy must fail closed
+            from hub.security.policy import PolicyDecision
+
+            return PolicyDecision(
+                allowed=False,
+                error_code=ErrorCode.SCOPE_BLOCKED,
+                reason=f"policy gate error: {type(exc).__name__}: {exc}",
+                rule_reason_code="POLICY_GATE_ERROR",
+            )
 
     async def _run_capability(self, runner: Any, capability,
                               pivot: PivotCandidate,
                               investigation: InvestigationState,
-                              paths: "InvestigationPaths") -> ToolRunResult:
+                              paths: "InvestigationPaths",
+                              *,
+                              resolved_domain_ips: Iterable[str] = ()) -> ToolRunResult:
         from hub.tools.runtime import RunContext
 
         context = RunContext(
@@ -2049,6 +2288,7 @@ class InvestigationEngine:
             allow_intrusive=investigation.config.scope.allow_intrusive,
             max_concurrent_tools=investigation.config.max_concurrent_tools,
             scratch_dir=str(paths.scratch),
+            resolved_domain_ips=tuple(resolved_domain_ips),
         )
         return await runner.run(capability, pivot.params, context)
 
@@ -2096,28 +2336,42 @@ class InvestigationEngine:
         except (ValueError, TypeError):
             return 0.0
 
-    def _refresh_scope_ips(self, store: ERKGStore,
-                           investigation: Optional[InvestigationState]) -> None:
-        """Extend scope.allow_ips with public IPs of allow-listed domains.
-
-        A domain allowlist authorizes reconnaissance of that domain's
-        infrastructure. Only IPs *observed via evidence-backed RESOLVES_TO
-        claims* from entities inside the allowlist are added, and private /
-        loopback / metadata addresses are excluded regardless.
-        """
+    def _resolved_in_scope_ips(
+        self,
+        store: ERKGStore,
+        investigation: Optional[InvestigationState],
+    ) -> tuple[str, ...]:
+        """Public non-denied IPs resolved via evidence from allow-listed domains."""
         if investigation is None:
-            return
+            return ()
         from hub.erkg.resolution import is_public_ip, split_hostname
 
         scope = investigation.config.scope
-        if not scope.allow_domains:
-            return
-        allowed_domains = {normalize_domain(domain) for domain in scope.allow_domains
-                           if domain}
-        current = set(scope.allow_ips)
-        added: set[str] = set()
+        scope_domains = [
+            normalize_domain(domain) for domain in scope.allow_domains if normalize_domain(domain)
+        ]
+        roe_domains = [
+            normalize_domain(domain)
+            for domain in (scope.roe.allow_domains if scope.roe else [])
+            if normalize_domain(domain)
+        ]
+        if not scope_domains and not roe_domains:
+            return ()
+        roe_scope: Optional[ScopeConfig] = None
+        if scope.roe is not None:
+            roe_scope = ScopeConfig(
+                deny_domains=list(scope.roe.deny_domains),
+                deny_cidrs=list(scope.roe.deny_cidrs),
+            )
+        ips: set[str] = set()
         for claim in store.get_edges(investigation.target_id):
             if claim.predicate != "RESOLVES_TO" or claim.object_id is None:
+                continue
+            if claim.status in {
+                EpistemicStatus.HYPOTHESIS,
+                EpistemicStatus.CONTRADICTED,
+                EpistemicStatus.COLLECTION_FAILURE,
+            }:
                 continue
             subject = store.get_entity(claim.subject_id)
             obj = store.get_entity(claim.object_id)
@@ -2126,12 +2380,38 @@ class InvestigationEngine:
             parts = split_hostname(subject.canonical_value)
             if parts is None:
                 continue
-            host, registrable, _is_sub = parts
-            if not any(host == domain or host.endswith("." + domain)
-                       for domain in allowed_domains):
+            host, _registrable, _is_sub = parts
+            if scope_domains and not self._host_within(host, scope_domains):
                 continue
-            if is_public_ip(obj.canonical_value) and obj.canonical_value not in current:
-                added.add(obj.canonical_value)
+            if roe_domains and not self._host_within(host, roe_domains):
+                continue
+            if _host_denied(host, scope) or (roe_scope is not None and _host_denied(host, roe_scope)):
+                continue
+            ip_val = obj.canonical_value
+            if not is_public_ip(ip_val):
+                continue
+            if _host_denied(ip_val, scope) or (roe_scope is not None and _host_denied(ip_val, roe_scope)):
+                continue
+            ips.add(ip_val)
+        return tuple(sorted(ips))
+
+    def _refresh_scope_ips(self, store: ERKGStore,
+                           investigation: Optional[InvestigationState]) -> None:
+        """Extend scope.allow_ips with public IPs of allow-listed domains.
+
+        A domain allowlist authorizes reconnaissance of that domain's
+        infrastructure. Only IPs *observed via evidence-backed RESOLVES_TO
+        claims* from entities inside the allowlist are added, and private /
+        loopback / metadata / denied addresses are excluded regardless.
+        """
+        if investigation is None:
+            return
+        scope = investigation.config.scope
+        if not scope.allow_domains and not (scope.roe and scope.roe.allow_domains):
+            return
+        current = set(scope.allow_ips)
+        resolved = set(self._resolved_in_scope_ips(store, investigation))
+        added = resolved - current
         if not added:
             return
         new_scope = scope.model_copy(update={"allow_ips": sorted(current | added)})

@@ -15,13 +15,31 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from hub import __version__ as HUB_VERSION
 from hub.investigation.engine import EngineError
 from hub.models import EpistemicStatus
 from hub.security.quarantine import sanitize_untrusted
 from hub.service import InvestigationService
 
 APP_TITLE = "AI OSINT Hub Intelligence Workbench"
-APP_VERSION = "3.0.0a2"
+APP_VERSION = HUB_VERSION
+
+WORKBENCH_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="6" fill="#282828"/>'
+    '<circle cx="16" cy="16" r="9" fill="none" stroke="#af3a03" stroke-width="2.5"/>'
+    '<circle cx="16" cy="16" r="3.5" fill="#fbf1c7"/>'
+    '<path d="M16 3v5M16 24v5M3 16h5M24 16h5" stroke="#d5c4a1" stroke-width="2" stroke-linecap="round"/>'
+    '</svg>'
+)
+WORKBENCH_FAVICON_DATA_URI = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='6' fill='%23282828'/%3E"
+    "%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23af3a03' stroke-width='2.5'/%3E"
+    "%3Ccircle cx='16' cy='16' r='3.5' fill='%23fbf1c7'/%3E"
+    "%3Cpath d='M16 3v5M16 24v5M3 16h5M24 16h5' stroke='%23d5c4a1' stroke-width='2' stroke-linecap='round'/%3E"
+    "%3C/svg%3E"
+)
 
 MAX_VISUAL_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_BUNDLE_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -445,6 +463,7 @@ def _ensure_html_document(content: str) -> str:
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
         "<meta name=\"color-scheme\" content=\"light\">"
+        f"<link rel=\"icon\" type=\"image/svg+xml\" href=\"{WORKBENCH_FAVICON_DATA_URI}\">"
         "<title>Intelligence Dossier</title>"
         "<style>body{background:#fbf1c7;color:#3c3836;font:14px/1.55 sans-serif;"
         "padding:32px}pre{white-space:pre-wrap;word-break:break-word;"
@@ -459,6 +478,7 @@ def assemble_workbench_html() -> str:
     html_tpl = (static_dir / "index.html").read_text(encoding="utf-8")
     css_src = (static_dir / "styles.css").read_text(encoding="utf-8")
     js_src = (static_dir / "app.js").read_text(encoding="utf-8")
-    out = html_tpl.replace("/* __WORKBENCH_CSS__ */", css_src.strip())
+    out = html_tpl.replace("__HUB_VERSION__", html.escape(HUB_VERSION))
+    out = out.replace("/* __WORKBENCH_CSS__ */", css_src.strip())
     out = out.replace("/* __WORKBENCH_JS__ */", js_src.strip())
     return out

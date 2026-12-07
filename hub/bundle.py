@@ -583,7 +583,7 @@ class VerificationReport(BaseModel):
     trust_status: Literal["verified_trusted", "self_signed_unpinned", "unsigned", "invalid"] = "invalid"
     signer_key_id: str = ""
     public_key_b64: str = ""
-    chain_valid: bool = True
+    chain_valid: bool = False
     chain_event_count: int = 0
     chain_head_sha256: str = GENESIS_HASH
     audit_chain_redacted: bool = False
@@ -974,6 +974,7 @@ def _extract_and_verify_bundle(
             VerificationReport(
                 valid=False,
                 trust_status="invalid",
+                chain_valid=False,
                 errors=[f"Invalid ZIP archive: {exc}"],
             ),
             None,
@@ -1059,6 +1060,7 @@ def _extract_and_verify_bundle(
             VerificationReport(
                 valid=False,
                 trust_status="invalid",
+                chain_valid=False,
                 errors=[str(exc)],
             ),
             None,
@@ -1073,6 +1075,7 @@ def _extract_and_verify_bundle(
             VerificationReport(
                 valid=False,
                 trust_status="invalid",
+                chain_valid=False,
                 errors=[f"Invalid manifest.json: {exc}"],
             ),
             None,
@@ -1083,6 +1086,7 @@ def _extract_and_verify_bundle(
             VerificationReport(
                 valid=False,
                 trust_status="invalid",
+                chain_valid=False,
                 errors=["manifest.json must be a JSON object"],
             ),
             None,
@@ -1408,7 +1412,12 @@ def verify_case_bundle(
     try:
         zip_stream, zip_source_bytes = _open_bundle_stream(source)
     except ValueError as exc:
-        return VerificationReport(valid=False, trust_status="invalid", errors=[str(exc)])
+        return VerificationReport(
+            valid=False,
+            trust_status="invalid",
+            chain_valid=False,
+            errors=[str(exc)],
+        )
 
     with tempfile.TemporaryDirectory(prefix="osint_bundle_verify_") as tmp_dir:
         report, _manifest = _extract_and_verify_bundle(

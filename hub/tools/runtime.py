@@ -191,6 +191,7 @@ class RunContext:
     now_utc: datetime | None = None
     trusted_pubkeys: list[str] | None = None
     audit_sink: Callable[..., Any] | None = None
+    resolved_domain_ips: tuple[str, ...] = ()
 
 
 @dataclass
@@ -330,6 +331,7 @@ class ToolRuntime:
             allow_intrusive=True if context.allow_intrusive else None,
             now_utc=context.now_utc,
             trusted_pubkeys=context.trusted_pubkeys,
+            resolved_domain_ips=context.resolved_domain_ips or None,
         )
         if context.audit_sink is not None:
             sink_res = context.audit_sink(capability, safe_params, context, decision)

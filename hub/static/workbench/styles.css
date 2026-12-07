@@ -1001,6 +1001,30 @@ a.dl-link:hover { border-color: var(--accent); color: var(--accent); }
   background: var(--bg);
   color: var(--muted);
 }
+.auth-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 7px;
+  background: var(--ochre-bg);
+  border: 1px solid var(--ochre-bd);
+  color: var(--text);
+  font-size: 12px;
+}
+.auth-banner[hidden] { display: none !important; }
+.auth-error {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--crimson-bg);
+  border: 1px solid var(--crimson-bd);
+  color: var(--crimson);
+  font-size: 12px;
+}
+.auth-error[hidden] { display: none !important; }
 @media print {
   @page { margin: 14mm; size: auto; }
   body { background: #ffffff !important; color: #282828 !important; }

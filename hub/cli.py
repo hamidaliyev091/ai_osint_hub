@@ -23,10 +23,11 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Optional
 
+from hub import __version__ as HUB_VERSION
 from hub.bundle import BUNDLE_EXTENSION
 from hub.service import InvestigationService
 
-CLI_VERSION = "3.0.0a2"
+CLI_VERSION = HUB_VERSION
 
 
 def _configure_stdio() -> None:
@@ -369,15 +370,13 @@ def cmd_report(service: InvestigationService, args) -> int:
         return 1
     if args.json:
         _print_json({k: v for k, v in result.items() if k != "content_bytes"})
-    elif fmt in {"pdf", "docx"}:
+    elif fmt in {"pdf", "docx"} or result.get("path"):
         print(
             f"✅ Report written to {result.get('path')} "
             f"({result.get('bytes', 0)} bytes, format={fmt}, redacted={result.get('redacted')})"
         )
     else:
         print(result["content"])
-        if result.get("path"):
-            print(f"\nReport written to {result['path']}", file=sys.stderr)
     return 0
 
 
@@ -569,7 +568,13 @@ def cmd_verify_bundle(service: InvestigationService, args) -> int:
             require_signature=bool(getattr(args, "require_signature", False)),
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
-        err = {"valid": False, "trust_status": "invalid", "errors": [str(exc)]}
+        err = {
+            "valid": False,
+            "trust_status": "invalid",
+            "chain_valid": False,
+            "chain_event_count": 0,
+            "errors": [str(exc)],
+        }
         if args.json:
             _print_json(err)
         else:

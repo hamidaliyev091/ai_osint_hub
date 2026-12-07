@@ -28,7 +28,7 @@ import ipaddress
 import re
 import socket
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
@@ -708,7 +708,8 @@ def _check_scope_core(
                     roe_trust_status=roe_trust_status,
                 )
 
-    # 6. Host allow-list for active recon and direct target-touching probes.
+    # 6. Host allow-list for active recon, direct target-touching probes, and passive
+    # host/IP collectors whenever an explicit domain/IP/CIDR allowlist is configured.
     requires_target_allowlist = (
         effective_touches_target
         or (
@@ -717,55 +718,64 @@ def _check_scope_core(
         )
     )
     has_network_allowlist = bool(scope.allow_domains or scope.allow_ips or scope.allow_cidrs)
-    if requires_target_allowlist and (has_network_allowlist or scope.allow_asns):
-        is_org_or_repo_target = (
-            capability.tool_id in {"cloud_buckets", "repo_secrets"}
-            and bool(entity_values)
-            and any(
-                EntityType.ORGANIZATION in types or EntityType.REPOSITORY in types
-                for _v, types in entity_values
-            )
+    is_org_or_repo_target = (
+        capability.tool_id in {"cloud_buckets", "repo_secrets"}
+        and bool(entity_values)
+        and any(
+            EntityType.ORGANIZATION in types or EntityType.REPOSITORY in types
+            for _v, types in entity_values
         )
-        if has_network_allowlist and not (is_org_or_repo_target and not targets):
-            if not targets:
+    )
+    roe_tag = f", roe_id={roe_id!r}" if roe_id else ""
+    if has_network_allowlist and targets and not (is_org_or_repo_target and not targets):
+        for host in targets:
+            is_ip = _as_ip(host) is not None
+            if is_ip and not (scope.allow_ips or scope.allow_cidrs):
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
-                    f"{capability.tool_id}: target-touching capability requires an in-scope host target",
+                    f"{capability.tool_id}: target IP {host!r} is outside allow_ips/allow_cidrs "
+                    f"(domain-only scope; allow_domains={scope.allow_domains}, "
+                    f"allow_ips={scope.allow_ips}, allow_cidrs={scope.allow_cidrs}{roe_tag})",
                     rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
                     roe_id=roe_id,
                     roe_signer_key_id=roe_signer_key_id,
                     roe_trust_status=roe_trust_status,
                 )
-            for host in targets:
-                is_ip = _as_ip(host) is not None
-                if is_ip and not (scope.allow_ips or scope.allow_cidrs):
-                    return _deny(
-                        ErrorCode.SCOPE_BLOCKED,
-                        f"{capability.tool_id}: target IP {host!r} is outside allow_ips/allow_cidrs (domain-only scope)",
-                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
-                        roe_id=roe_id,
-                        roe_signer_key_id=roe_signer_key_id,
-                        roe_trust_status=roe_trust_status,
-                    )
-                if not is_ip and not scope.allow_domains:
-                    return _deny(
-                        ErrorCode.SCOPE_BLOCKED,
-                        f"{capability.tool_id}: target host {host!r} is outside allow_domains (IP/CIDR-only scope)",
-                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
-                        roe_id=roe_id,
-                        roe_signer_key_id=roe_signer_key_id,
-                        roe_trust_status=roe_trust_status,
-                    )
-                if not _host_allowed(host, scope):
-                    return _deny(
-                        ErrorCode.SCOPE_BLOCKED,
-                        f"{capability.tool_id}: target host {host!r} is outside "
-                        f"allow_domains/allow_ips/allow_cidrs",
-                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
-                        roe_id=roe_id,
-                        roe_signer_key_id=roe_signer_key_id,
-                        roe_trust_status=roe_trust_status,
-                    )
+            if not is_ip and not scope.allow_domains:
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target host {host!r} is outside allow_domains "
+                    f"(IP/CIDR-only scope; allow_domains={scope.allow_domains}, "
+                    f"allow_ips={scope.allow_ips}, allow_cidrs={scope.allow_cidrs}{roe_tag})",
+                    rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
+                )
+            if not _host_allowed(host, scope):
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target host {host!r} is outside "
+                    f"allow_domains={scope.allow_domains}, allow_ips={scope.allow_ips}, "
+                    f"allow_cidrs={scope.allow_cidrs}{roe_tag}",
+                    rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
+                )
+    if requires_target_allowlist and (has_network_allowlist or scope.allow_asns):
+        if has_network_allowlist and not (is_org_or_repo_target and not targets):
+            if not targets:
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target-touching capability requires an in-scope host target "
+                    f"(allow_domains={scope.allow_domains}, allow_ips={scope.allow_ips}, "
+                    f"allow_cidrs={scope.allow_cidrs}{roe_tag})",
+                    rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
+                )
         elif scope.allow_asns and not asn_candidates:
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
@@ -824,6 +834,7 @@ def check_capability(
     allow_intrusive: bool | None = None,
     now_utc: Optional[datetime] = None,
     trusted_pubkeys: Optional[Any] = None,
+    resolved_domain_ips: Optional[Iterable[str]] = None,
 ) -> PolicyDecision:
     """Deterministic pre-spawn gate for one capability invocation."""
     roe_id = ""
@@ -950,10 +961,48 @@ def check_capability(
             block_private_addresses=scope.block_private_addresses,
         )
 
+    verified_resolved_ips: list[str] = []
+    if resolved_domain_ips:
+        for candidate_ip in resolved_domain_ips:
+            norm_ip = _normalise_host(candidate_ip)
+            if not norm_ip or _as_ip(norm_ip) is None or not is_public_ip(norm_ip):
+                continue
+            if _ip_in_cidrs(norm_ip, scope.deny_cidrs) or _host_denied(norm_ip, scope):
+                continue
+            if roe_scope is not None and (
+                _ip_in_cidrs(norm_ip, roe_scope.deny_cidrs)
+                or _host_denied(norm_ip, roe_scope)
+            ):
+                continue
+            if norm_ip not in verified_resolved_ips:
+                verified_resolved_ips.append(norm_ip)
+
+    effective_outer_scope = scope
+    if (
+        verified_resolved_ips
+        and scope.allow_domains
+        and not scope.allow_ips
+        and not scope.allow_cidrs
+    ):
+        effective_outer_scope = scope.model_copy(
+            update={"allow_ips": sorted(verified_resolved_ips)}
+        )
+
+    if (
+        roe_scope is not None
+        and verified_resolved_ips
+        and roe_scope.allow_domains
+        and not roe_scope.allow_ips
+        and not roe_scope.allow_cidrs
+    ):
+        roe_scope = roe_scope.model_copy(
+            update={"allow_ips": sorted(verified_resolved_ips)}
+        )
+
     outer_decision = _check_scope_core(
         capability,
         params,
-        scope,
+        effective_outer_scope,
         allow_authorized_tools=allow_authorized_tools,
         allow_intrusive=allow_intrusive,
         roe_id=roe_id,

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23282828'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23af3a03' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23fbf1c7'/%3E%3Cpath d='M16 3v5M16 24v5M3 16h5M24 16h5' stroke='%23d5c4a1' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <title>AI OSINT Hub Intelligence Workbench</title>
 <!-- offline; replaces https://cdn.tailwindcss.com -->
 <style>
@@ -16,7 +17,7 @@
     <button id="toggle-left-rail" class="secondary compact" type="button" title="Toggle Left Rail">Cases</button>
     <span class="brand-wrap">
       <h1>AI OSINT Hub</h1>
-      <span class="ver-pill mono">v2.2</span>
+      <span class="ver-pill mono">v__HUB_VERSION__</span>
     </span>
     <span id="status-pill" class="pill" aria-live="polite">idle</span>
     <span id="target-label" class="muted">no active case</span>
@@ -39,6 +40,7 @@
       <button id="open-api-keys" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="api-keys-modal">API Keys</button>
       <button id="open-mcp-modal" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="mcp-setup-modal">MCP</button>
       <button id="open-cmd-palette" class="secondary compact" type="button" title="Command Palette (Ctrl+K / Cmd+K)">Cmd+K</button>
+      <button id="auth-lock-btn" class="secondary compact" type="button" hidden title="Clear stored Bearer token and lock Workbench">Lock</button>
       <button id="toggle-right-rail" class="secondary compact" type="button" title="Toggle Inspector">Inspector</button>
     </span>
   </header>
@@ -47,6 +49,10 @@
     <section class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
       <h2>Cases &amp; Environment</h2>
       <div class="panel-body">
+        <div id="auth-locked-banner" class="auth-banner" hidden>
+          <span id="auth-locked-msg">API authentication required.</span>
+          <button id="auth-banner-unlock-btn" class="compact" type="button">Unlock</button>
+        </div>
         <div class="row">
           <input id="case-filter" type="search" placeholder="Filter cases…" aria-label="Filter cases" style="flex:1">
           <button id="refresh-cases-btn" class="secondary compact" type="button">Refresh</button>
@@ -192,7 +198,7 @@
           <div id="overview-empty" class="overview-stack">
             <div class="first-run-card" style="width:min(760px,100%);margin:12px auto">
               <div class="row">
-                <span class="badge AI_INFERRED">V2.2 WORKBENCH</span>
+                <span class="badge AI_INFERRED">v__HUB_VERSION__ WORKBENCH</span>
                 <span class="muted mono" style="font-size:11px">Deterministic ERKG · Zero-LLM Default · SSRF-Guarded</span>
               </div>
               <h3 style="margin-top:10px">Start an Investigation or Explore the Synthetic Demo</h3>
@@ -604,6 +610,26 @@
         <button id="close-mcp-setup" class="secondary" type="button">Close</button>
         <span id="mcp-copy-status" class="muted" style="font-size:12px"></span>
       </div>
+    </div>
+  </div>
+  <div id="auth-token-modal" class="modal-backdrop" hidden role="dialog"
+       aria-modal="true" aria-labelledby="auth-token-title">
+    <div class="modal-card">
+      <h2 id="auth-token-title">Unlock AI OSINT Hub Workbench</h2>
+      <p class="muted" style="margin:0 0 12px;font-size:12.5px">
+        This workbench requires an API Bearer token (<code>AI_OSINT_HUB_API_TOKEN</code>).
+        The token is stored only in browser <code>sessionStorage</code> for this tab.
+      </p>
+      <form id="auth-token-form">
+        <label for="auth-token-input">Bearer API Token</label>
+        <input id="auth-token-input" type="password" autocomplete="off" spellcheck="false"
+               placeholder="Paste Bearer token…" required>
+        <div id="auth-token-error" class="auth-error" role="alert" hidden></div>
+        <div class="row" style="margin-top:14px">
+          <button id="auth-token-submit" type="submit">Unlock</button>
+          <button id="auth-token-cancel" class="secondary" type="button">Dismiss</button>
+        </div>
+      </form>
     </div>
   </div>
 </div>

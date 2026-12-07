@@ -213,7 +213,7 @@ def extract_deliverable_sections(
     redact_pii: bool = False,
 ) -> dict[str, Any]:
     """Build normalized consultancy report data shared across PDF & DOCX renderers."""
-    from hub.reporting import redact_dossier_pii
+    from hub.reporting import is_internal_intake_claim, redact_dossier_pii
 
     clean = redact_dossier_pii(dossier) if redact_pii else copy.deepcopy(dossier)
     inv = clean.get("investigation") or {}
@@ -241,7 +241,7 @@ def extract_deliverable_sections(
         "valid_until": str((roe or {}).get("valid_until") or "n/a"),
         "profile": str(scope.get("profile") or "standard"),
         "profile_cap": str((roe or {}).get("profile_cap") or scope.get("profile") or "standard"),
-        "allow_domains": ", ".join(scope.get("allow_domains") or []) or "none",
+        "allow_domains": ", ".join((roe or {}).get("allow_domains") or scope.get("allow_domains") or []) or "none",
     }
 
     sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -299,6 +299,9 @@ def extract_deliverable_sections(
     evidence_claims: list[dict[str, Any]] = []
     for ent in entities:
         for cl in ent.get("claims") or []:
+            pred = str(cl.get("predicate") or "")
+            if is_internal_intake_claim(pred):
+                continue
             aids = list(cl.get("artifact_ids") or [])
             if not aids and cl.get("status") != "HYPOTHESIS":
                 continue

@@ -83,11 +83,21 @@ def test_deny_domain_applies_to_passive_capabilities():
     assert decision.error_code == ErrorCode.SCOPE_BLOCKED
 
 
-def test_passive_capabilities_are_not_domain_restricted():
+def test_passive_host_capabilities_respect_domain_allowlist():
     scope = ScopeConfig(allow_domains=["example.com"])
-    # dns_lookup is PASSIVE: an out-of-allowlist domain that is not deny-listed
-    # may still be processed (it may be a discovered email domain etc.).
-    assert check_capability(_dns_lookup(), {"target": "unlisted.org"}, scope).allowed
+    # Explicit/RoE allow_domains restricts all host/domain OSINT collectors
+    # (including passive DNS/subdomain enumerators) to in-scope targets.
+    blocked = check_capability(_dns_lookup(), {"target": "unlisted.org"}, scope)
+    assert not blocked.allowed
+    assert blocked.error_code == ErrorCode.SCOPE_BLOCKED
+    assert check_capability(_dns_lookup(), {"target": "sub.example.com"}, scope).allowed
+    assert check_capability(_dns_lookup(), {"target": "unlisted.org"}, ScopeConfig()).allowed
+
+    subfinder = capabilities.get_tool("subfinder")
+    assert subfinder is not None
+    parent_scope = ScopeConfig(allow_domains=["scanme.nmap.org"])
+    assert not check_capability(subfinder, {"domain": "nmap.org"}, parent_scope).allowed
+    assert check_capability(subfinder, {"domain": "scanme.nmap.org"}, parent_scope).allowed
 
 
 def test_deny_entities_always_win():

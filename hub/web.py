@@ -1,9 +1,4 @@
-"""FastAPI web workbench entrypoint for AI OSINT Hub (v2.2.0).
-
-Assembles the modular ``hub/api/`` routers, static Gruvbox workbench assets
-(``hub/static/workbench/``), security/CSRF/Bearer middleware, and re-exports the
-historical helpers tested across the verification suite.
-"""
+"""FastAPI web workbench entrypoint for AI OSINT Hub."""
 
 from __future__ import annotations
 
@@ -12,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from hub.api import (
@@ -39,6 +34,7 @@ from hub.api.deps import (
     STREAM_MAX_SECONDS,
     STREAM_POLL_INTERVAL_SEC,
     TERMINAL_STATUSES,
+    WORKBENCH_FAVICON_SVG,
     AIConfigRequest,
     CredentialsRequest,
     DemoRequest,
@@ -93,6 +89,10 @@ def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def get_index() -> HTMLResponse:
         return HTMLResponse(content=WORKBENCH_HTML)
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def get_favicon() -> Response:
+        return Response(content=WORKBENCH_FAVICON_SVG, media_type="image/svg+xml")
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

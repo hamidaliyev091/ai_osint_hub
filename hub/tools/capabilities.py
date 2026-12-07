@@ -973,7 +973,7 @@ def _install_default_registry() -> None:
     register(_cap(
         tool_id="http_headers", display_name="Builtin HTTP Header Collector",
         description="Fetch public HTTP response headers from an in-scope host (SSRF-guarded).",
-        accepted_entity_types=[EntityType.DOMAIN, EntityType.URL],
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.URL],
         produced_entity_types=[EntityType.URL, EntityType.SERVICE],
         execution_mode=ExecutionMode.PASSIVE,
         touches_target=True,
@@ -1049,7 +1049,7 @@ def _install_default_registry() -> None:
         tool_id="virustotal_lookup", display_name="VirusTotal v3 Lookup",
         description=("VirusTotal API v3 passive DNS: subdomains, resolutions, ASN/owner, "
                      "reputation verdicts for domains/IPs."),
-        accepted_entity_types=[EntityType.DOMAIN, EntityType.IP],
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP],
         produced_entity_types=[EntityType.SUBDOMAIN, EntityType.IP,
                                EntityType.ORGANIZATION, EntityType.SERVICE],
         execution_mode=ExecutionMode.PASSIVE,
@@ -1065,7 +1065,7 @@ def _install_default_registry() -> None:
         tool_id="shodan_lookup", display_name="Shodan Host/DNS Lookup",
         description=("Shodan API: open ports, service banners, hostnames/subdomains and "
                      "ISP/ASN organization for IPs/domains."),
-        accepted_entity_types=[EntityType.IP, EntityType.DOMAIN],
+        accepted_entity_types=[EntityType.IP, EntityType.DOMAIN, EntityType.SUBDOMAIN],
         produced_entity_types=[EntityType.IP, EntityType.PORT, EntityType.SERVICE,
                                EntityType.SUBDOMAIN, EntityType.ORGANIZATION],
         execution_mode=ExecutionMode.PASSIVE,
@@ -1235,7 +1235,7 @@ def _install_default_registry() -> None:
         tool_id="favicon_hash", display_name="Favicon MurmurHash3 Fingerprinter",
         description=("Fetch /favicon.ico (or <link rel=icon> fallback) via SSRF-safe HTTP "
                      "and compute Shodan-compatible 32-bit signed MurmurHash3 + SHA-256."),
-        accepted_entity_types=[EntityType.DOMAIN, EntityType.URL],
+        accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.URL],
         produced_entity_types=[EntityType.HASH, EntityType.SERVICE, EntityType.URL],
         execution_mode=ExecutionMode.PASSIVE,
         touches_target=True,

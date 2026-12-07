@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
 from hub.erkg.graph import GraphView
+from hub.erkg.resolution import is_public_ip
 from hub.models import (
     EdgeType,
     EntityType,
@@ -26,28 +28,86 @@ from hub.models import (
     OperationalProfile,
     PivotCandidate,
     PivotWeights,
+    ScopeConfig,
     param_hash,
     short_id,
 )
 from hub.tools import capabilities as cap_registry
 
+#: Fast foundational resolvers prioritized ahead of speculative sweeps on host seeds.
+_FOUNDATIONAL_HOST_TOOLS = frozenset({
+    "dns_lookup", "http_headers", "tls_cert", "rdap_lookup",
+})
 #: Fast python-native collectors that must run before slow theHarvester on a domain.
 _FAST_DOMAIN_TOOLS = frozenset({
-    "dns_lookup", "tls_cert", "rdap_lookup", "virustotal_lookup",
+    "dns_lookup", "http_headers", "tls_cert", "rdap_lookup", "virustotal_lookup",
     "photon_crawler", "crtsh_lookup", "asn_bgp_lookup", "favicon_hash",
     "subfinder",
 })
-#: Fastest yields for initial domain resolution/certificate coverage.
-_PRIORITY_DOMAIN_TOOLS = frozenset({"dns_lookup", "virustotal_lookup", "tls_cert"})
+#: Highest-priority initial host resolvers for domain/subdomain seeds.
+_PRIORITY_DOMAIN_TOOLS = frozenset({
+    "dns_lookup", "http_headers", "tls_cert", "rdap_lookup", "virustotal_lookup",
+})
+#: Speculative/slow subdomain sweeps deferred behind fast foundational host resolvers.
+_SPECULATIVE_HOST_TOOLS = frozenset({
+    "crtsh_lookup", "subdomain_takeover", "wayback_cdx", "subfinder",
+    "amass", "theharvester", "darkweb_ahmia",
+})
 #: High-precision username search tools prioritized on seed handles.
 _USERNAME_PRIORITY_TOOLS = frozenset({"maigret"})
-#: Infrastructure-corroboration pivots once a seed domain resolves to an IP.
-_INFRA_IP_TOOLS = frozenset({"shodan_lookup", "censys_lookup", "asn_bgp_lookup", "nmap"})
-_INFRA_DOMAIN_TOOLS = frozenset({"rdap_lookup", "http_headers", "favicon_hash"})
+#: Infrastructure-corroboration pivots once a seed domain/subdomain resolves to an IP.
+_INFRA_IP_TOOLS = frozenset({
+    "shodan_lookup", "censys_lookup", "asn_bgp_lookup", "rdap_lookup",
+    "virustotal_lookup", "nmap",
+})
+_INFRA_DOMAIN_TOOLS = frozenset({"rdap_lookup", "http_headers", "tls_cert", "favicon_hash"})
 #: Authorized active reconnaissance / vulnerability tools elevated in DEEP profile.
 _DEEP_ACTIVE_TOOLS = frozenset({
     "nmap", "whatweb", "nuclei_scan", "ffuf_fuzz",
 })
+
+
+def _normalise_scope_domains(domains: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for raw in domains:
+        text = str(raw or "").strip().lower().lstrip("*.").rstrip(".")
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _host_matches_any(host: str, domains: list[str]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def entity_host_outside_allowlist(entity, scope: Optional[ScopeConfig]) -> bool:
+    """True when ``entity`` is a host/URL excluded by explicit domain or RoE allowlists.
+
+    Intentionally does NOT filter ``deny_domains`` or private IPs so policy audit
+    checks in ``InvestigationEngine`` still evaluate and record them cleanly.
+    """
+    if scope is None:
+        return False
+    scope_domains = _normalise_scope_domains(scope.allow_domains)
+    roe_domains = _normalise_scope_domains(scope.roe.allow_domains if scope.roe else [])
+    if not scope_domains and not roe_domains:
+        return False
+    if entity.type not in {EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.URL}:
+        return False
+    if entity.type is EntityType.URL:
+        try:
+            host = (urlsplit(entity.canonical_value).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            host = ""
+    else:
+        host = str(entity.canonical_value or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if scope_domains and not _host_matches_any(host, scope_domains):
+        return True
+    if roe_domains and not _host_matches_any(host, roe_domains):
+        return True
+    return False
 
 
 @dataclass
@@ -154,6 +214,7 @@ class PivotScorer:
              successful_entity_ids: Optional[Iterable[str]] = None,
              executed_github_handles: Optional[Iterable[str]] = None,
              profile: OperationalProfile = OperationalProfile.STANDARD,
+             scope: Optional[ScopeConfig] = None,
              ) -> PivotRanking:
         # In-run circuit breaker: tools that already failed with RATE_LIMITED /
         # AUTHORIZATION_REQUIRED / MISSING_BINARY in this investigation are never
@@ -213,7 +274,7 @@ class PivotScorer:
         # compete on score (usernames, emails, phones, domains, etc.).
         primary_seed_types = {
             EntityType.USERNAME, EntityType.EMAIL, EntityType.PHONE,
-            EntityType.DOMAIN, EntityType.IP, EntityType.URL,
+            EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP, EntityType.URL,
         }
         uncovered_seed_types = {
             entity.type for seed_id in graph.seed_entity_ids
@@ -224,9 +285,8 @@ class PivotScorer:
         seed_coverage_complete = not uncovered_seed_types
         candidate_flags: dict[str, tuple[bool, bool, bool]] = {}
 
-        # Phase 16: once a root domain has an evidence-backed RESOLVES_TO IP,
-        # pivot onto that primary IP with Shodan/Censys and onto the root domain
-        # with RDAP/HTTP headers before low-yield secondary username/email tools.
+        # Phase 16: once an in-scope host has an evidence-backed RESOLVES_TO IP,
+        # pivot onto that primary IP (public, non-denied) and foundational host tools.
         infrastructure_ips: set[str] = set()
         infrastructure_domains: set[str] = set()
         for claim in graph.claims:
@@ -240,10 +300,18 @@ class PivotScorer:
             obj = graph.entities.get(claim.object_id) if claim.object_id else None
             if subject is None or obj is None:
                 continue
-            if subject.type is EntityType.DOMAIN and obj.type is EntityType.IP:
-                if not (subject.metadata or {}).get("provider_infrastructure"):
-                    infrastructure_domains.add(subject.entity_id)
-                    infrastructure_ips.add(obj.entity_id)
+            if (subject.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN}
+                    and obj.type is EntityType.IP):
+                if (subject.metadata or {}).get("provider_infrastructure"):
+                    continue
+                if (subject.metadata or {}).get("pivotable") is False:
+                    continue
+                if entity_host_outside_allowlist(subject, scope):
+                    continue
+                if scope is not None and scope.block_private_addresses and not is_public_ip(obj.canonical_value):
+                    continue
+                infrastructure_domains.add(subject.entity_id)
+                infrastructure_ips.add(obj.entity_id)
 
         candidates: list[PivotCandidate] = []
         ordered_entities = sorted(
@@ -251,6 +319,10 @@ class PivotScorer:
             key=lambda e: (hop_distances.get(e.entity_id, 3), e.type.value, e.entity_id),
         )[: self.max_entities]
         for entity in ordered_entities:
+            if (entity.metadata or {}).get("pivotable") is False:
+                continue
+            if entity_host_outside_allowlist(entity, scope):
+                continue
             signal = signals.get(entity.entity_id, EntitySignal())
             capabilities = cap_registry.for_entity(entity.type)
             for capability in capabilities:
@@ -283,11 +355,11 @@ class PivotScorer:
                                    and entity.entity_id in uncovered_seed_entities)
                 fast_domain = bool(
                     signal.is_user_seed and not signal.is_provider_infra
-                    and entity.type == EntityType.DOMAIN
+                    and entity.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN}
                     and capability.tool_id.lower() in _FAST_DOMAIN_TOOLS)
                 priority_domain = bool(
                     signal.is_user_seed and not signal.is_provider_infra
-                    and entity.type == EntityType.DOMAIN
+                    and entity.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN}
                     and capability.tool_id.lower() in _PRIORITY_DOMAIN_TOOLS)
                 username_priority = bool(
                     signal.is_user_seed and entity.type == EntityType.USERNAME
@@ -297,7 +369,7 @@ class PivotScorer:
                     and ((entity.type is EntityType.IP
                           and entity.entity_id in infrastructure_ips
                           and capability.tool_id.lower() in _INFRA_IP_TOOLS)
-                         or (entity.type is EntityType.DOMAIN
+                         or (entity.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN}
                              and entity.entity_id in infrastructure_domains
                              and capability.tool_id.lower() in _INFRA_DOMAIN_TOOLS)))
                 deep_recon = bool(
@@ -365,6 +437,22 @@ class PivotScorer:
                         and candidate.entity_id not in preferred_username_attempted):
                     preferred_rank = (0 if candidate.tool_id.lower()
                                       in _USERNAME_PRIORITY_TOOLS else 1)
+                elif (seed_entity is not None
+                        and seed_entity.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN}):
+                    tool_lower = candidate.tool_id.lower()
+                    if tool_lower == "dns_lookup":
+                        preferred_rank = 0
+                    elif tool_lower in {"http_headers", "tls_cert", "rdap_lookup"}:
+                        preferred_rank = 1
+                    elif tool_lower in {
+                        "virustotal_lookup", "shodan_lookup",
+                        "favicon_hash", "photon_crawler",
+                    }:
+                        preferred_rank = 2
+                    elif tool_lower in _SPECULATIVE_HOST_TOOLS:
+                        preferred_rank = 4
+                    else:
+                        preferred_rank = 3
             elif is_hypothesis and not seed_coverage_complete:
                 tier = 2          # guessed permutations starve until seeds covered
                 attempt_rank = 0
@@ -549,4 +637,10 @@ class PivotScorer:
         return None
 
 
-__all__ = ["PivotScorer", "PivotRanking", "EntitySignal", "entity_signals"]
+__all__ = [
+    "PivotScorer",
+    "PivotRanking",
+    "EntitySignal",
+    "entity_signals",
+    "entity_host_outside_allowlist",
+]
