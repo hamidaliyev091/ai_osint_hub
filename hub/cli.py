@@ -26,7 +26,7 @@ from typing import Any, Optional
 from hub.bundle import BUNDLE_EXTENSION
 from hub.service import InvestigationService
 
-CLI_VERSION = "3.0.0a1"
+CLI_VERSION = "3.0.0a2"
 
 
 def _configure_stdio() -> None:

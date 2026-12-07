@@ -19,7 +19,7 @@
 
 ## Why AI OSINT Hub?
 
-Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a1** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
+Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a2** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
 
 - **Epistemic Rigor (`hub/models.py`, `hub/erkg/`)**: Every non-hypothesis claim cites at least one immutable `EvidenceArtifact` (SHA-256 raw hash) with closed 6-state status (`CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, `COLLECTION_FAILURE`). Seed intake never inflates independent collector corroboration.
 - **Explicit Operational Profiles (`PASSIVE` / `STANDARD` / `DEEP`)**:

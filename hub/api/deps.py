@@ -21,7 +21,7 @@ from hub.security.quarantine import sanitize_untrusted
 from hub.service import InvestigationService
 
 APP_TITLE = "AI OSINT Hub Intelligence Workbench"
-APP_VERSION = "3.0.0a1"
+APP_VERSION = "3.0.0a2"
 
 MAX_VISUAL_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_BUNDLE_UPLOAD_BYTES = 50 * 1024 * 1024

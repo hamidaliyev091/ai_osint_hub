@@ -2,6 +2,18 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.0a2] — 2026-12-08
+
+Supply-chain CI hardening and `master` alpha release promotion after full 8/8 cross-OS CI verification on `feat/v3.0-alpha`.
+
+### Changed
+
+- **CI Supply-Chain Pinning (`.github/workflows/ci.yml`):** Pinned all GitHub Actions (`checkout`, `setup-python`, `upload-artifact`, `setup-buildx-action`, `trivy-action` `v0.36.0`) to full 40-character immutable commit SHAs and enabled `cyclonedx-py environment --pyproject pyproject.toml`.
+- **SAST & XML/Crypto Hygiene:** Resolved all Bandit `-ll` medium/high findings across `hub/` (`usedforsecurity=False` for Gravatar MD5 digests in `gravatar_lookup.py` and `visual_harvester.py`, explicit `https://` download validation in `provision.py`, `<!DOCTYPE`/`<!ENTITY` stripping before XML parsing in `nmap.py`, and documented allowlist SQL/SSRF annotations).
+- **Release Metadata:** Bumped package, CLI, API, MCP App, and EE version strings to `3.0.0a2` (`SCHEMA_VERSION = "2.0.0"` and `BUNDLE_FORMAT_VERSION = "2.0.0"` unchanged).
+
+---
+
 ## [3.0.0a1] — 2026-12-08
 
 Consultancy pilot build transforming AI OSINT Hub into an Open-Core platform (`Apache-2.0` core + commercial `ee/` namespace) while keeping `SCHEMA_VERSION = "2.0.0"` and `BUNDLE_FORMAT_VERSION = "2.0.0"` backward-compatible.

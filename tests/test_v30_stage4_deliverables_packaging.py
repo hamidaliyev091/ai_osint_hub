@@ -451,7 +451,7 @@ class TestOpenCoreLicensingContainersAndCI:
         assert (REPO_ROOT / "ee" / "LICENSE-COMMERCIAL.md").is_file()
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        assert pyproject["project"]["version"] == "3.0.0a1"
+        assert pyproject["project"]["version"] == "3.0.0a2"
         assert pyproject["project"]["license"] == "Apache-2.0"
         assert pyproject["project"]["license-files"] == ["LICENSE", "NOTICE"]
         assert "ee" in pyproject["project"]["optional-dependencies"]
