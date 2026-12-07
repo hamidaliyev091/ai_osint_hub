@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from hub.cooking import parse_raw_input
 from hub.erkg.ingestion import EvidenceIngestor
 from hub.erkg.resolution import derive_entity_drafts, normalize_phone
 from hub.erkg.store import ERKGStore
@@ -150,8 +149,6 @@ class TestGlobalNeutrality:
             "Security researcher from california studying quality engineering",
             "Investigative journalist writing from memory in Python and GitHub",
         ):
-            parsed = parse_raw_input(text)
-            assert not any(p["name"].lower() == "ali" for p in parsed["persons"])
             extracted = MultiClueIntake().extract(text)
             assert not any(
                 c.entity_type is EntityType.PERSON and c.value.lower() == "ali"

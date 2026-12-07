@@ -34,6 +34,8 @@ class EntityCandidate(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     attributes: dict[str, Any] = Field(default_factory=dict)
     direct: bool = True
+    upstream_origin: str = ""
+    observed_at: Optional[str] = None
 
     @field_validator("type", mode="before")
     @classmethod
@@ -65,6 +67,8 @@ class RelationCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     evidence: str = ""
     direct: bool = True
+    upstream_origin: str = ""
+    observed_at: Optional[str] = None
 
     @field_validator("subject_type", "object_type", mode="before")
     @classmethod

@@ -15,10 +15,12 @@ import json
 from collections import defaultdict
 from typing import Any, Iterable, Optional
 
+from hub.erkg.confidence import unique_sources
 from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.models import (
     Claim,
+    ClaimSource,
     Entity,
     EntityType,
     EpistemicStatus,
@@ -46,6 +48,7 @@ _ENTITY_ORDER = [
     "person", "email", "username", "phone", "domain", "subdomain", "ip", "asn",
     "organization", "repository", "social_profile", "breach_record",
     "crypto_address", "service", "credential", "hash", "port", "location", "url",
+    "vulnerability",
 ]
 
 
@@ -79,7 +82,8 @@ def _artifact_summary(artifact: EvidenceArtifact) -> dict[str, Any]:
 
 
 def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
-                   artifact_index: dict[str, EvidenceArtifact]) -> dict[str, Any]:
+                   artifact_index: dict[str, EvidenceArtifact],
+                   claim_sources: Optional[list[ClaimSource]] = None) -> dict[str, Any]:
     artifacts = [
         _artifact_summary(artifact_index[artifact_id])
         for artifact_id in claim.artifact_ids if artifact_id in artifact_index
@@ -92,6 +96,13 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         }
     else:
         object_payload = {"literal": claim.object_literal}
+    sources_list = claim_sources if claim_sources is not None else []
+    independent_origins = sorted(unique_sources(sources_list).keys()) if sources_list else []
+    contributing_tools = (
+        sorted({s.source_tool for s in sources_list})
+        if sources_list
+        else list(claim.independent_sources)
+    )
     return {
         "claim_id": claim.claim_id,
         "predicate": claim.predicate,
@@ -99,6 +110,8 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         "status": claim.status.value,
         "confidence": round(claim.confidence, 3),
         "independent_sources": claim.independent_sources,
+        "independent_origins": independent_origins,
+        "contributing_tools": contributing_tools,
         "artifact_ids": list(claim.artifact_ids),
         "evidence": [
             {
@@ -130,6 +143,10 @@ def build_dossier(store: ERKGStore, target_id: str, *,
     contradictions = store.list_contradictions(target_id)
     entity_index = {entity.entity_id: entity for entity in entities}
     artifact_index = {artifact.artifact_id: artifact for artifact in artifacts}
+    sources_by_claim = {
+        claim.claim_id: store.get_claim_sources(claim.claim_id)
+        for claim in claims
+    }
     claims_by_subject: dict[str, list[Claim]] = defaultdict(list)
     for claim in claims:
         claims_by_subject[claim.subject_id].append(claim)
@@ -156,8 +173,15 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "first_seen": entity.first_seen,
             "last_seen": entity.last_seen,
             "attributes": attributes,
-            "claims": [_claim_payload(claim, entity_index, artifact_index)
-                       for claim in subject_claims],
+            "claims": [
+                _claim_payload(
+                    claim,
+                    entity_index,
+                    artifact_index,
+                    sources_by_claim.get(claim.claim_id),
+                )
+                for claim in subject_claims
+            ],
         })
 
     relationships = []
@@ -192,10 +216,24 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "predicate": contradiction.predicate,
             "created_at": contradiction.created_at,
             "resolved": contradiction.resolved,
-            "claim_a": (_claim_payload(claim_a, entity_index, artifact_index)
-                        if claim_a else None),
-            "claim_b": (_claim_payload(claim_b, entity_index, artifact_index)
-                        if claim_b else None),
+            "claim_a": (
+                _claim_payload(
+                    claim_a,
+                    entity_index,
+                    artifact_index,
+                    sources_by_claim.get(claim_a.claim_id),
+                )
+                if claim_a else None
+            ),
+            "claim_b": (
+                _claim_payload(
+                    claim_b,
+                    entity_index,
+                    artifact_index,
+                    sources_by_claim.get(claim_b.claim_id),
+                )
+                if claim_b else None
+            ),
         })
 
     failed_runs = [entry for entry in ledger

@@ -22,7 +22,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "parsers"
 
 ALL_TOOLS = [
     "holehe", "maigret", "h8mail", "theharvester", "nmap", "amass", "hashcat",
-    "hydra", "gobuster", "ghunt", "phoneinfoga", "sherlock", "snscrape", "whatweb",
+    "hydra", "ghunt", "phoneinfoga", "whatweb",
 ]
 
 #: CLI target used to drive the fixture for each tool.
@@ -35,11 +35,8 @@ TARGETS = {
     "amass": "example.com",
     "hashcat": "5f4dcc3b5aa765d61d8327deb882cf99",
     "hydra": "ssh",
-    "gobuster": "http://example.com",
     "ghunt": "alice@example.com",
     "phoneinfoga": "+14155552671",
-    "sherlock": "alice",
-    "snscrape": "alice",
     "whatweb": "example.com",
 }
 
@@ -302,19 +299,6 @@ class TestHydra:
         assert all(entity.evidence for entity in out.entities)
 
 
-class TestGobuster:
-    def test_fixture_urls(self):
-        out = parse_fixture("gobuster")
-        urls = values(out, EntityType.URL)
-        assert {"http://example.com/admin", "http://example.com/login",
-                "http://example.com/server-status"} <= urls
-        login = next(e for e in out.entities
-                     if e.type is EntityType.URL and e.value == "http://example.com/login")
-        assert login.attributes["status_code"] == 200
-        assert out.relations == []  # no relations are invented for gobuster
-        assert all(entity.evidence for entity in out.entities)
-
-
 class TestGhunt:
     def test_fixture_google_account(self):
         out = parse_fixture("ghunt")
@@ -343,32 +327,6 @@ class TestPhoneinfoga:
         assert any(r.object_value == "AT&T Mobility" for r in carriers)
         assert any(r.object_value == "California, United States" for r in locations)
         assert all(r.subject_value == "+14155552671" for r in out.relations)
-
-
-class TestSherlock:
-    def test_fixture_profiles(self):
-        out = parse_fixture("sherlock")
-        profiles = values(out, EntityType.SOCIAL_PROFILE)
-        assert {"https://github.com/alice", "https://twitter.com/alice",
-                "https://www.reddit.com/user/alice"} <= profiles
-        assert "github" in values(out, EntityType.SERVICE)
-        relations = [r for r in out.relations if r.predicate is EdgeType.REGISTERED_ON]
-        assert len(relations) == 4
-        assert all(r.subject_value == "alice" for r in relations)
-        assert all(entity.evidence for entity in out.entities)
-
-
-class TestSnscrape:
-    def test_fixture_posts(self):
-        out = parse_fixture("snscrape")
-        urls = values(out, EntityType.URL)
-        assert any("twitter.com/alice/status/" in url for url in urls)
-        assert "alice" in values(out, EntityType.USERNAME)
-        relations = [r for r in out.relations if r.predicate is EdgeType.ASSOCIATED_WITH]
-        assert relations
-        assert all(r.subject_value == "alice" for r in relations)
-        assert any(r.object_type is EntityType.URL for r in relations)
-        assert all(entity.evidence for entity in out.entities)
 
 
 class TestWhatweb:

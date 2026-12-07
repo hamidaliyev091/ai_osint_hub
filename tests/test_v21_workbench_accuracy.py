@@ -45,7 +45,7 @@ from hub.service import InvestigationService
 from hub.toolchain.doctor import run_doctor
 from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
 from hub.tools.capabilities import export_cli_table_rows, reset_registry
-from hub.tools.parsers import github_osint, maigret, phoneinfoga, sherlock
+from hub.tools.parsers import github_osint, maigret, phoneinfoga
 from hub.tools.visual_harvester import (
     MAX_VISUAL_BYTES,
     extract_visual_candidates,
@@ -278,23 +278,7 @@ class TestERKGAndParserAccuracyFixes:
             assert bot not in values_lower
         assert "octocat@example.org" in values_lower
 
-    def test_sherlock_and_maigret_reject_generic_paths_and_mismatches(self):
-        sherlock_stdout = "\n".join([
-            "[+] HuntingRu: https://hunting.ru/members",
-            "[+] GenericLogin: https://example.org/login",
-            "[+] MismatchSite: https://example.net/someoneelse",
-            "[+] GitHub: https://github.com/alice_dev",
-        ])
-        s_out = sherlock.parse(sherlock_stdout, target="alice_dev")
-        s_usernames = {e.value.lower() for e in s_out.entities if e.type == EntityType.USERNAME}
-        s_profiles = {e.value.lower() for e in s_out.entities if e.type == EntityType.SOCIAL_PROFILE}
-        assert "members" not in s_usernames
-        assert "login" not in s_usernames
-        assert "https://hunting.ru/members" not in s_profiles
-        assert "https://example.org/login" not in s_profiles
-        assert "https://example.net/someoneelse" not in s_profiles
-        assert "https://github.com/alice_dev" in s_profiles
-
+    def test_maigret_rejects_generic_paths_and_mismatches(self):
         maigret_json = json.dumps({
             "Hunting": {"url_user": "https://hunting.ru/members", "status": "Claimed"},
             "Forum": {"url_user": "https://forum.example.org/profile", "status": "Claimed"},
@@ -329,7 +313,7 @@ class TestERKGAndParserAccuracyFixes:
             ranking = scorer.rank(
                 support.graph(store, [u_ent.entity_id], investigation_id=INV),
                 store.list_hypotheses(INV),
-                allowed_tool_ids=["github_osint", "sherlock"],
+                allowed_tool_ids=["github_osint", "maigret"],
                 executed_github_handles={"hamid091"},
             )
             assert not any(p.tool_id == "github_osint" for p in ranking.all_candidates)
@@ -342,8 +326,8 @@ class TestERKGAndParserAccuracyFixes:
         assert rows["hydra"]["policy_blocked"] is True
         assert rows["hydra"]["ui_status"] == "blocked"
         doc = run_doctor()
-        assert doc["total"] == 36
-        assert 0 <= doc["available"] <= 36
+        assert doc["total"] == 33
+        assert 0 <= doc["available"] <= 33
         hydra_check = next(t for t in doc["tools"] if t["tool_id"] == "hydra")
         assert hydra_check["policy_blocked"] is True
         assert hydra_check["ui_status"] == "blocked"

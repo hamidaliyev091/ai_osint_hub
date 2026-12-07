@@ -117,10 +117,13 @@ class HypothesisGenerator:
             subject = graph.entity(claim.subject_id)
             if subject is None:
                 continue
+            seen_tools = set(claim.independent_sources) | {
+                s.source_tool for s in self.store.get_claim_sources(claim.claim_id)
+            }
             tools = [
                 cap.tool_id for cap in cap_registry.for_entity(subject.type)
                 if cap.tool_id.lower() in available
-                and cap.tool_id not in claim.independent_sources
+                and cap.tool_id not in seen_tools
             ]
             if not tools:
                 continue

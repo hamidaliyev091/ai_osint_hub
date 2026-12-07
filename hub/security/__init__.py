@@ -20,6 +20,11 @@ from hub.security.quarantine import (
     sanitize_untrusted,
     wrap_untrusted,
 )
+from hub.security.vault import (
+    VaultError,
+    read_encrypted_json,
+    write_encrypted_json,
+)
 
 __all__ = [
     "PolicyDecision",
@@ -33,4 +38,7 @@ __all__ = [
     "sanitize_struct",
     "sanitize_untrusted",
     "wrap_untrusted",
+    "VaultError",
+    "read_encrypted_json",
+    "write_encrypted_json",
 ]

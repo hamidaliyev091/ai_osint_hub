@@ -250,7 +250,8 @@ class EvidenceIngestor:
             self._identity_claim(investigation_id, entity, artifact_id=artifact_id,
                                  tool_id=tool_id, timestamp=timestamp,
                                  snippet=candidate.evidence or candidate.value,
-                                 direct=candidate.direct)
+                                 direct=candidate.direct,
+                                 upstream_origin=candidate.upstream_origin)
         assert primary is not None
         # Relations implied by derivation (email -> mail domain, subdomain -> parent...)
         for relation_draft in relation_drafts:
@@ -264,6 +265,7 @@ class EvidenceIngestor:
                 evidence=candidate.evidence,
                 metadata=relation_draft.metadata,
                 direct=candidate.direct,
+                upstream_origin=candidate.upstream_origin,
             )
             self.ingest_relation(investigation_id, relation, artifact_id=artifact_id,
                                  tool_id=tool_id, timestamp=timestamp)
@@ -274,17 +276,20 @@ class EvidenceIngestor:
         subject = self._resolve_endpoint(investigation_id, relation.subject_type,
                                          relation.subject_value, artifact_id=artifact_id,
                                          tool_id=tool_id, timestamp=timestamp,
-                                         snippet=relation.evidence)
+                                         snippet=relation.evidence,
+                                         upstream_origin=relation.upstream_origin)
         obj = self._resolve_endpoint(investigation_id, relation.object_type,
                                      relation.object_value, artifact_id=artifact_id,
                                      tool_id=tool_id, timestamp=timestamp,
-                                     snippet=relation.evidence)
+                                     snippet=relation.evidence,
+                                     upstream_origin=relation.upstream_origin)
         if subject is None or obj is None or subject.entity_id == obj.entity_id:
             return False
         before = self.store.count_claims(investigation_id)
         self.store.upsert_claim(
             investigation_id, subject.entity_id, relation.predicate.value,
             object_id=obj.entity_id, artifact_id=artifact_id, source_tool=tool_id,
+            upstream_origin=relation.upstream_origin,
             timestamp=timestamp, direct=relation.direct,
             snippet=relation.evidence or f"{subject.canonical_value} "
                                          f"{relation.predicate.value} {obj.canonical_value}",
@@ -301,7 +306,8 @@ class EvidenceIngestor:
 
     def _resolve_endpoint(self, investigation_id: str, entity_type: EntityType,
                           value: str, *, artifact_id: str, tool_id: str,
-                          timestamp: str, snippet: str = "") -> Optional[Entity]:
+                          timestamp: str, snippet: str = "",
+                          upstream_origin: str = "") -> Optional[Entity]:
         try:
             drafts, _ = derive_entity_drafts(entity_type, value)
         except Exception:  # noqa: BLE001
@@ -313,16 +319,19 @@ class EvidenceIngestor:
         if is_new:
             self._identity_claim(investigation_id, entity, artifact_id=artifact_id,
                                  tool_id=tool_id, timestamp=timestamp,
-                                 snippet=snippet or value, direct=True)
+                                 snippet=snippet or value, direct=True,
+                                 upstream_origin=upstream_origin)
         return entity
 
     def _identity_claim(self, investigation_id: str, entity: Entity, *,
                         artifact_id: str, tool_id: str, timestamp: str,
-                        snippet: str, direct: bool) -> None:
+                        snippet: str, direct: bool,
+                        upstream_origin: str = "") -> None:
         self.store.upsert_claim(
             investigation_id, entity.entity_id, EdgeType.IDENTIFIED_AS.value,
             object_literal=entity.canonical_value, artifact_id=artifact_id,
-            source_tool=tool_id, timestamp=timestamp, direct=direct,
+            source_tool=tool_id, upstream_origin=upstream_origin,
+            timestamp=timestamp, direct=direct,
             snippet=snippet or entity.display_value,
         )
 
@@ -340,6 +349,7 @@ class EvidenceIngestor:
             self.store.upsert_claim(
                 investigation_id, entity.entity_id, f"HAS_ATTRIBUTE:{key}",
                 object_literal=value, artifact_id=artifact_id, source_tool=tool_id,
+                upstream_origin=getattr(holder, "upstream_origin", ""),
                 timestamp=timestamp, direct=getattr(holder, "direct", True),
                 snippet=getattr(holder, "evidence", "") or key,
             )
@@ -353,6 +363,7 @@ def _relation_attributes(relation: RelationCandidate) -> EntityCandidate:
     return EntityCandidate(
         type=relation.object_type, value=relation.object_value,
         confidence=relation.confidence, metadata=relation.metadata,
+        upstream_origin=relation.upstream_origin,
         evidence=relation.evidence, attributes=dict(relation.metadata),
         direct=relation.direct,
     )

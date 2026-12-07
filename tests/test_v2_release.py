@@ -112,7 +112,7 @@ class TestCrossPlatformLocatorAndPackaging:
         monkeypatch.setattr(locator, "_probe_dll_init_failed", lambda p: p == exe_path)
         locator.reset_cache()
 
-        resolved = locator.resolve_tool("theharvester", "theHarvester", force=True, allow_wrappers=False)
+        resolved = locator.resolve_tool("theharvester", "theHarvester", force=True)
         assert resolved.available is True
         assert resolved.source == "managed-venv"
         assert resolved.argv_prefix[0] == str(scripts_dir / "python.exe")
@@ -155,7 +155,7 @@ class TestCrossPlatformLocatorAndPackaging:
         )
         locator.reset_cache()
 
-        resolved = locator.resolve_tool("nmap", "nmap", force=True, allow_wrappers=False)
+        resolved = locator.resolve_tool("nmap", "nmap", force=True)
         assert resolved.available is True
         assert resolved.source == "wsl"
         assert resolved.argv_prefix == (str(wsl_exe), "-d", "Ubuntu", "--exec", "nmap")

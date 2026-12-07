@@ -79,6 +79,7 @@ def extract_phones(text: str) -> list[str]:
         if (
             re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", raw)
             or re.fullmatch(r"\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}", raw)
+            or re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", raw)
         ):
             continue
         results.add(("+" if has_plus else "") + digits)

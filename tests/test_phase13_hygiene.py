@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
@@ -16,10 +15,6 @@ from hub.erkg.resolution import (
 from hub.investigation.engine import InvestigationEngine
 from hub.investigation.hypotheses import HypothesisGenerator
 from hub.models import EntityType, HypothesisType, utc_now
-from hub.tools import capabilities as cap_registry
-from hub.tools.builtin import snscrape as snscrape_collector
-from hub.tools.parsers.sherlock import parse as parse_sherlock
-from hub.tools.parsers.snscrape import parse as parse_snscrape
 from hub.tools.parsers.theharvester import parse as parse_theharvester
 from tests import support
 from tests.mock_tools import (
@@ -28,7 +23,6 @@ from tests.mock_tools import (
     make_capability,
     parse_mock,
 )
-from tests.test_api_collectors_phase10 import _install_transport, _response
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -219,88 +213,7 @@ class TestPublicSuffixesAndDomainEdges:
 
 
 # ════════════════════════════════════════════════════════════════════════
-# 3. snscrape native probe (replaces NONZERO_EXIT CLI)
-# ════════════════════════════════════════════════════════════════════════
-
-class TestSnscrapeNative:
-    def test_capability_is_python_native(self):
-        cap = cap_registry.get_tool("snscrape")
-        assert cap.invocation.kind == "builtin"
-        assert cap.invocation.binary is None
-        assert "snscrape" in cap.invocation.builtin_ref
-        status = cap_registry.health_check("snscrape", force=True)
-        assert status is not None and status.available is True
-
-    def test_public_profile_probes_emit_jsonl(self, monkeypatch):
-        async def handler(request):
-            url = str(request.url)
-            if "gitlab.com/api/v4/users" in url:
-                return _response([{"username": "alice", "name": "Alice",
-                                   "web_url": "https://gitlab.com/alice"}])
-            if "lichess.org/api/user" in url:
-                return _response({"username": "alice",
-                                  "url": "https://lichess.org/@/alice"})
-            if "hacker-news.firebaseio.com" in url:
-                return _response({"id": "alice", "karma": 10})
-            return _response({"message": "Not Found"}, status=404)
-
-        _install_transport(monkeypatch, handler)
-        result = asyncio.run(snscrape_collector.collect(
-            {"username": "alice"}, timeout_sec=10, scope=None))
-        assert result.exit_code == 0
-        assert result.error_code is None
-        records = [json.loads(line) for line in result.stdout.splitlines() if line]
-        sources = {record["source"] for record in records}
-        assert {"gitlab", "lichess", "hackernews"} <= sources
-        assert all(record["user"]["username"] == "alice" for record in records)
-        parsed = parse_snscrape(result.stdout, "alice")
-        profiles = {entity.value for entity in parsed.entities
-                    if entity.type is EntityType.SOCIAL_PROFILE}
-        assert "https://gitlab.com/alice" in profiles
-        assert "https://lichess.org/@/alice" in profiles
-
-    def test_no_public_profile_is_clean_empty(self, monkeypatch):
-        async def handler(request):
-            return _response({"message": "Not Found"}, status=404)
-
-        _install_transport(monkeypatch, handler)
-        result = asyncio.run(snscrape_collector.collect(
-            {"username": "nobody-9210"}, timeout_sec=10, scope=None))
-        assert result.exit_code == 0
-        assert result.error_code is None
-        assert result.stdout == ""
-
-    def test_runtime_never_reports_nonzero_exit(self, monkeypatch):
-        from hub.tools.runtime import RunContext, ToolRuntime
-        from hub.models import ScopeConfig
-
-        async def handler(request):
-            if "lichess.org/api/user" in str(request.url):
-                return _response({"username": "alice",
-                                  "url": "https://lichess.org/@/alice"})
-            return _response({"message": "Not Found"}, status=404)
-
-        _install_transport(monkeypatch, handler)
-        cap = cap_registry.get_tool("snscrape")
-
-        async def run():
-            runtime = ToolRuntime()
-            try:
-                return await runtime.run(
-                    cap, {"username": "alice"},
-                    RunContext(investigation_id="t", entity_id="e",
-                               scope=ScopeConfig(), timeout_override_s=20))
-            finally:
-                await runtime.aclose()
-
-        result = asyncio.run(run())
-        assert result.status.value == "SUCCESS"
-        assert result.error_code is None
-        assert result.exit_code == 0
-
-
-# ════════════════════════════════════════════════════════════════════════
-# 4. Hypothesis hygiene + Sherlock soft-404 filtering
+# 4. Hypothesis hygiene
 # ════════════════════════════════════════════════════════════════════════
 
 class TestHypothesisHygiene:
@@ -339,23 +252,6 @@ class TestHypothesisHygiene:
         assert all(hypothesis.hypothesis_type != HypothesisType.CORROBORATION
                    or hypothesis.target_claim_id not in internal_ids
                    for hypothesis in generated)
-
-
-class TestSherlockSoft404:
-    def test_known_soft404_sites_filtered(self):
-        raw = ("[+] 7Cups: https://7cups.com/user/alice\n"
-               "[+] F3.cool: https://f3.cool/alice\n"
-               "[+] Houzz: https://www.houzz.com/user/alice\n"
-               "[+] Envato Forum: https://forums.envato.com/u/alice\n"
-               "[+] GitHub: https://github.com/alice\n")
-        out = parse_sherlock(raw, "alice")
-        services = {entity.value.lower() for entity in out.entities
-                    if entity.type is EntityType.SERVICE}
-        profiles = {entity.value.lower() for entity in out.entities
-                    if entity.type is EntityType.SOCIAL_PROFILE}
-        assert services == {"github"}
-        assert profiles == {"https://github.com/alice"}
-        assert len(out.relations) == 1
 
 
 # ════════════════════════════════════════════════════════════════════════

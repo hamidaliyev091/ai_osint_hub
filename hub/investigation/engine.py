@@ -65,6 +65,7 @@ from hub.models import (
     short_id,
     utc_now,
 )
+from hub.security.policy import _host_allowed, _host_denied, asn_in_scope, url_denied
 from hub.tools import capabilities as cap_registry
 from hub.tools.base import EntityCandidate, ParseOutput, coerce_parse_output
 
@@ -801,10 +802,18 @@ class InvestigationEngine:
                             scope: ScopeConfig) -> list[EntityCandidate]:
         """Reject seeds that fall outside an explicitly supplied allowlist.
 
-        An explicit ``allow_domains`` / ``allow_entities`` is a hard authorization
-        boundary: the investigation must not even start on an out-of-scope seed.
+        An explicit ``allow_domains`` / ``allow_ips`` / ``allow_cidrs`` /
+        ``allow_asns`` / ``allow_entities`` is a hard authorization boundary:
+        the investigation must not even start on an out-of-scope seed.
         """
-        if not (scope.allow_domains or scope.allow_entities):
+        has_allowlist = bool(
+            scope.allow_domains
+            or scope.allow_entities
+            or scope.allow_ips
+            or scope.allow_cidrs
+            or scope.allow_asns
+        )
+        if not has_allowlist:
             kept = list(seeds)
         else:
             kept = []
@@ -819,8 +828,22 @@ class InvestigationEngine:
                         or f"{candidate.type.value}:{lowered}" in allow_entities):
                     kept.append(candidate)
                     continue
+                if candidate.type == EntityType.IP:
+                    if scope.allow_ips or scope.allow_cidrs:
+                        if _host_allowed(value, scope):
+                            kept.append(candidate)
+                        continue
+                    kept.append(candidate)
+                    continue
+                if candidate.type == EntityType.ASN:
+                    if scope.allow_asns:
+                        if asn_in_scope(value, scope):
+                            kept.append(candidate)
+                        continue
+                    kept.append(candidate)
+                    continue
                 if candidate.type not in host_types:
-                    # Person/username/org/location/phone/IP clues are subjects,
+                    # Person/username/org/location/phone clues are subjects,
                     # not collection hosts; active tools remain scope-gated.
                     kept.append(candidate)
                     continue
@@ -835,11 +858,11 @@ class InvestigationEngine:
                     if host and self._host_within(host, scope.allow_domains):
                         kept.append(candidate)
                         continue
-                # Explicit allow_entities but no host allowlist match: drop host clue.
+                # Explicit allow_entities (without allow_domains) or non-matching host: drop.
                 if scope.allow_entities and not scope.allow_domains:
                     continue
         denied = False
-        if scope.deny_domains or scope.deny_entities:
+        if scope.deny_domains or scope.deny_entities or scope.deny_cidrs or scope.deny_urls:
             deny_entities = {value.strip().lower()
                              for value in scope.deny_entities if value}
             filtered: list[EntityCandidate] = []
@@ -848,6 +871,12 @@ class InvestigationEngine:
                 lowered = value.lower()
                 if (lowered in deny_entities
                         or f"{candidate.type.value}:{lowered}" in deny_entities):
+                    denied = True
+                    continue
+                if candidate.type == EntityType.IP and _host_denied(value, scope):
+                    denied = True
+                    continue
+                if candidate.type == EntityType.URL and url_denied(value, scope):
                     denied = True
                     continue
                 host = ""
@@ -866,8 +895,10 @@ class InvestigationEngine:
             raise EngineError(
                 "seed target is outside the explicitly configured scope allowlist "
                 f"(allow_domains={scope.allow_domains}, "
+                f"allow_cidrs={scope.allow_cidrs}, "
+                f"allow_asns={scope.allow_asns}, "
                 f"allow_entities={scope.allow_entities}"
-                + (", seed matched deny_domains" if denied else "") + ")")
+                + (", seed matched deny_domains/deny_cidrs/deny_urls" if denied else "") + ")")
         return kept
 
     def _derive_scope(self, store: ERKGStore, target_id: str,
@@ -2167,6 +2198,9 @@ def build_config(raw_input: str,
     for scope_key in (
         "profile", "allow_active_recon", "allow_authorized_tools",
         "allow_intrusive", "allow_domains", "deny_domains",
+        "allow_ips", "allow_cidrs", "deny_cidrs", "allow_asns",
+        "deny_urls", "allow_entities", "deny_entities",
+        "block_private_addresses",
     ):
         if scope_key in overrides:
             value = overrides.pop(scope_key)

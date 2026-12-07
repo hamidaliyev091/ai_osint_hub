@@ -130,6 +130,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 metadata=meta,
                 attributes={"tls_verified": verified},
                 evidence=evidence[:MAX_EVIDENCE],
+                upstream_origin="active_tls",
             ))
     else:
         warnings.append("missing 'subjectAltName' list in tls_cert output")
@@ -155,6 +156,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             metadata=org_meta,
             attributes={"tls_verified": verified},
             evidence=org_evidence[:MAX_EVIDENCE],
+            upstream_origin="active_tls",
         ))
         if host:
             try:
@@ -169,6 +171,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 object_value=organization,
                 confidence=0.70,
                 evidence=org_evidence[:MAX_EVIDENCE],
+                upstream_origin="active_tls",
             ))
     else:
         warnings.append("no issuer organization found in tls_cert output")

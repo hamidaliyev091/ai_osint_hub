@@ -8,7 +8,7 @@ AI OSINT Hub is an autonomous, offline-first OSINT & authorized Red Team reconna
 flowchart LR
     Intake["Text, Structured & --image Seeds\n(hub/intake.py, hub/extractors.py)"] --> Engine["Autonomous Engine\n(hub/investigation/)"]
     Engine -->|Profile & Scope Gate| Policy["Policy & SSRF Gate\n(hub/security/policy.py)"]
-    Policy --> Locator["36-Tool Locator\n(hub/tools/locator.py)"]
+    Policy --> Locator["33-Tool Locator\n(hub/tools/locator.py)"]
     Locator --> Runtime["Hardened Runtime & Builtins\n(shell=False / fetch_safe)"]
     Runtime --> Parsers["Deterministic Parsers\n(hub/tools/parsers/)"]
     Runtime -->|SSRF-safe images| Visuals["Visual Harvester & Reverse Search\n(hub/tools/visual_harvester.py, reverse_image.py)"]
@@ -31,12 +31,12 @@ flowchart LR
 - **Entity Types & Predicates:** Includes `EntityType.VULNERABILITY` and `EdgeType.HAS_VULNERABILITY` alongside domain, IP, ASN, email, phone, person, social profile, repository, hash, and location nodes.
 - **Atomic SQLite WAL Store (`hub/erkg/store.py`):** One engine iteration executes inside one transaction (`_claim_pivot_execution`, `_prepare_execution_outcome`, `_commit_pivot_iteration`), with idempotent schema migrations (`title`, `Contradiction.{winning_claim_id, resolution_note, resolved_at}`) and crash-recoverable `in_flight:` claim leases.
 
-### 2. Operational Profiles, 36-Tool Runtime & Policy (`hub/tools/`, `hub/security/`)
+### 2. Operational Profiles, 33-Tool Runtime & Policy (`hub/tools/`, `hub/security/`)
 - **3 Operator Profiles (`OperationalProfile`):**
   - `PASSIVE`: Strictly zero target contact (`touches_target=False`).
   - `STANDARD` *(default)*: Passive sources plus direct SSRF-guarded HTTP/TLS/crawl probes; active recon opt-in.
-  - `DEEP`: Enables authorized active recon and vulnerability scanning (`subfinder`, `nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) within explicit scope while keeping deny rules and `INTRUSIVE_BLOCKED` (`hydra`) intact.
-- **7-State `AvailabilityReason`:** Distinguishes `available`, `not_implemented`, `dependency_missing`, `provider_unavailable`, `config_missing`, `policy_blocked`, and `execution_failed`.
+  - `DEEP`: Enables authorized active recon and vulnerability scanning (`subfinder`, `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) within explicit scope while keeping deny rules and `INTRUSIVE_BLOCKED` (`hydra`) intact.
+- **7-State `AvailabilityReason`:** Distinguishes `ready`, `not_implemented`, `dependency_missing`, `provider_unavailable`, `configuration_missing`, `blocked_by_policy`, and `execution_failed`.
 - **SSRF & Process Isolation:** `fetch_safe` checks resolved DNS IPs on initial connect and every manual redirect hop (`allow_redirects=False`); `create_subprocess_exec` runs with `shell=False`, `stdin=DEVNULL`, minimal env allowlists, and process-tree kill on timeout; `tool_home()` defaults under `$AI_OSINT_HUB_HOME/toolhome/<tool_id>`.
 
 ### 3. Visual Forensics & Consent-Gated BYOK Reverse-Image Search (`hub/tools/visual_harvester.py`, `reverse_image.py`, `hub/erkg/analytics.py`)

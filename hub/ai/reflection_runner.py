@@ -178,7 +178,7 @@ async def _run_local_embedded_reflection(
         proposed_hyps.append({
             "question": f"Verify whether low-similarity profile '{item['label'][:80]}' belongs to subject",
             "target_entity_id": item.get("entity_id") or (focus_entity_id or ""),
-            "proposed_tool_ids": ["sherlock", "maigret"],
+            "proposed_tool_ids": ["maigret", "github_osint"],
         })
     if vclusters:
         first_ids = vclusters[0].get("entity_ids") or []

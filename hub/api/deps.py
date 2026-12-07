@@ -80,6 +80,14 @@ class InvestigateRequest(BaseModel):
     urls: list[str] = Field(default_factory=list)
     ips: list[str] = Field(default_factory=list)
     allow_domains: list[str] = Field(default_factory=list)
+    deny_domains: list[str] = Field(default_factory=list)
+    allow_ips: list[str] = Field(default_factory=list)
+    allow_cidrs: list[str] = Field(default_factory=list)
+    deny_cidrs: list[str] = Field(default_factory=list)
+    allow_asns: list[str] = Field(default_factory=list)
+    deny_urls: list[str] = Field(default_factory=list)
+    allow_entities: list[str] = Field(default_factory=list)
+    deny_entities: list[str] = Field(default_factory=list)
     profile: Optional[str] = None
     default_region: Optional[str] = None
     allow_active_recon: bool = False

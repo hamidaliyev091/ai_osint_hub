@@ -67,6 +67,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 confidence=0.80,
                 metadata={"source": "crtsh", "query_domain": domain},
                 evidence=evidence[:MAX_EVIDENCE],
+                upstream_origin="crt.sh",
             )
         )
         if domain and is_sub:
@@ -79,6 +80,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                     object_value=domain,
                     confidence=0.80,
                     evidence=evidence[:MAX_EVIDENCE],
+                    upstream_origin="crt.sh",
                 )
             )
         elif domain and host != domain:
@@ -91,6 +93,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                     object_value=host,
                     confidence=0.70,
                     evidence=evidence[:MAX_EVIDENCE],
+                    upstream_origin="crt.sh",
                 )
             )
 
@@ -107,6 +110,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 confidence=0.75,
                 metadata={"source": "crtsh", "role": "ca_issuer"},
                 evidence=evidence[:MAX_EVIDENCE],
+                upstream_origin="crt.sh",
             )
         )
         if domain:
@@ -119,6 +123,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                     object_value=org,
                     confidence=0.70,
                     evidence=evidence[:MAX_EVIDENCE],
+                    upstream_origin="crt.sh",
                 )
             )
 

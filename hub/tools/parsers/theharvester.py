@@ -150,6 +150,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             metadata=metadata or {},
             evidence=evidence,
             attributes=attributes or {},
+            upstream_origin=str((metadata or {}).get("upstream_origin") or ""),
         ))
 
     def add_relation(s_type: EntityType, s_value: str, predicate: EdgeType,
@@ -170,6 +171,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             confidence=confidence,
             metadata=metadata or {},
             evidence=evidence,
+            upstream_origin=str((metadata or {}).get("upstream_origin") or ""),
         ))
 
     section = ""

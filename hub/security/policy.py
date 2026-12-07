@@ -24,6 +24,7 @@ Rules (evaluated in this order):
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -48,11 +49,15 @@ __all__ = [
     "is_public_ip",
     "host_in_scope",
     "url_in_scope",
+    "url_denied",
+    "asn_in_scope",
+    "resolve_safe_ips",
     "assert_safe_host",
 ]
 
 # Parameter formats / names that carry a network location target.
 _HOST_FORMATS = {"hostname", "domain", "ip", "ipv4", "ipv6", "url"}
+_URL_PARAM_NAMES = {"url", "urls", "target_url", "endpoint"}
 _HOST_PARAM_NAMES = {
     "target", "targets", "host", "hosts", "hostname", "domain", "domains",
     "url", "urls", "ip", "address",
@@ -134,31 +139,51 @@ def is_public_ip(value: Any) -> bool:
     return address.is_global
 
 
+def resolve_safe_ips(host: str) -> tuple[bool, list[str], str]:
+    """Resolve every A/AAAA record for ``host`` and return verified public IPs.
+
+    DNS failures and mixed public/non-public record sets fail closed.
+    """
+    normalised = _normalise_host(host)
+    if not normalised:
+        return False, [], f"invalid or empty host: {host!r}"
+    address = _as_ip(normalised)
+    if address is not None:
+        if is_public_ip(normalised):
+            return True, [normalised], f"public IP address {normalised}"
+        return False, [], f"blocked non-public IP address {normalised}"
+    try:
+        infos = socket.getaddrinfo(normalised, None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        return False, [], f"DNS resolution failed for {normalised}: {exc}"
+    addresses = sorted({
+        str(info[4][0]).split("%", 1)[0]
+        for info in infos
+        if info and info[4]
+    })
+    if not addresses:
+        return False, [], f"no addresses resolved for {normalised}"
+    blocked = [value for value in addresses if not is_public_ip(value)]
+    if blocked:
+        return (
+            False,
+            [],
+            f"host {normalised} resolves to non-public address(es): {', '.join(blocked[:5])}",
+        )
+    return (
+        True,
+        addresses,
+        f"host {normalised} resolves to public address(es): {', '.join(addresses[:5])}",
+    )
+
+
 def assert_safe_host(host: str) -> tuple[bool, str]:
     """Resolve every A/AAAA record for ``host``; safe only if all are public.
 
     This is the SSRF guard used by network collectors. DNS failures fail closed.
     """
-    normalised = _normalise_host(host)
-    if not normalised:
-        return False, f"invalid or empty host: {host!r}"
-    address = _as_ip(normalised)
-    if address is not None:
-        if is_public_ip(normalised):
-            return True, f"public IP address {normalised}"
-        return False, f"blocked non-public IP address {normalised}"
-    try:
-        infos = socket.getaddrinfo(normalised, None, type=socket.SOCK_STREAM)
-    except (socket.gaierror, UnicodeError, OSError) as exc:
-        return False, f"DNS resolution failed for {normalised}: {exc}"
-    addresses = sorted({str(info[4][0]) for info in infos if info and info[4]})
-    if not addresses:
-        return False, f"no addresses resolved for {normalised}"
-    blocked = [value for value in addresses if not is_public_ip(value)]
-    if blocked:
-        return False, (f"host {normalised} resolves to non-public address(es): "
-                       f"{', '.join(blocked[:5])}")
-    return True, f"host {normalised} resolves to public address(es): {', '.join(addresses[:5])}"
+    safe, _, reason = resolve_safe_ips(host)
+    return safe, reason
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -262,10 +287,115 @@ def _entity_hosts(values: list[tuple[str, set[EntityType]]]) -> list[str]:
 # Scope matching
 # ════════════════════════════════════════════════════════════════════════
 
+def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
+    addr = _as_ip(ip_str)
+    if addr is None or not cidrs:
+        return False
+    for raw in cidrs:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            network = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            continue
+        if addr in network:
+            return True
+    return False
+
+
+def _normalise_asn(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    if not text:
+        return ""
+    match = re.fullmatch(r"(?:AS)?(\d+)", text)
+    return f"AS{match.group(1)}" if match else ""
+
+
+def asn_in_scope(asn: str, scope: Optional[ScopeConfig]) -> bool:
+    """True when ``scope`` allows ``asn`` (or sets no ``allow_asns`` allowlist)."""
+    if scope is None or not scope.allow_asns:
+        return True
+    normalised = _normalise_asn(asn)
+    if not normalised:
+        return False
+    allowed = {_normalise_asn(entry) for entry in scope.allow_asns}
+    return normalised in allowed
+
+
+def url_denied(url_or_path: str, scope: Optional[ScopeConfig]) -> bool:
+    """True when ``url_or_path`` matches any ``scope.deny_urls`` rule."""
+    if scope is None or not scope.deny_urls:
+        return False
+    raw = str(url_or_path or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw if ("://" in raw or raw.startswith("/")) else f"http://{raw}")
+    except ValueError:
+        parsed = urlsplit("")
+    path_and_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    for raw_rule in scope.deny_urls:
+        rule = str(raw_rule or "").strip()
+        if not rule:
+            continue
+        if rule.startswith("re:"):
+            pattern = rule[3:]
+            try:
+                if re.search(pattern, raw) or re.search(pattern, path_and_q):
+                    return True
+            except re.error:
+                continue
+        elif rule.startswith("^") or rule.endswith("$"):
+            try:
+                if re.search(rule, raw) or re.search(rule, path_and_q):
+                    return True
+            except re.error:
+                continue
+        elif "://" in rule:
+            if raw.lower().startswith(rule.lower()):
+                return True
+        else:
+            norm_rule = rule if rule.startswith("/") else f"/{rule}"
+            if path_and_q.startswith(norm_rule) or raw.startswith(rule):
+                return True
+            if any(ch in rule for ch in ("*", "+", "?", "[", "(", "|", "\\")):
+                try:
+                    if re.search(rule, raw) or re.search(rule, path_and_q):
+                        return True
+                except re.error:
+                    continue
+    return False
+
+
+def _extract_urls(capability: ToolCapability, params: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    values: dict[str, Any] = params if isinstance(params, dict) else {}
+    for name, spec in capability.parameters.items():
+        if name not in values or values[name] is None:
+            continue
+        is_url_param = (
+            (spec.format or "").strip().lower() == "url"
+            or name.strip().lower() in _URL_PARAM_NAMES
+        )
+        raw_values = values[name] if isinstance(values[name], (list, tuple)) else [values[name]]
+        for raw_value in raw_values:
+            if isinstance(raw_value, bool) or raw_value is None:
+                continue
+            text = str(raw_value).strip()
+            if not text:
+                continue
+            if (is_url_param or "://" in text) and text not in urls:
+                urls.append(text)
+    return urls
+
+
 def _host_denied(host: str, scope: ScopeConfig) -> bool:
     normalised = _normalise_host(host)
     if not normalised:
         return False
+    if _as_ip(normalised) is not None and _ip_in_cidrs(normalised, scope.deny_cidrs):
+        return True
     for entry in scope.deny_domains:
         denied = _normalise_domain_entry(entry)
         if not denied:
@@ -279,13 +409,13 @@ def _host_denied(host: str, scope: ScopeConfig) -> bool:
 
 
 def _host_allowed(host: str, scope: ScopeConfig) -> bool:
-    """Allow-list check (allow_domains / allow_ips) for one host."""
+    """Allow-list check (allow_domains / allow_ips / allow_cidrs) for one host."""
     normalised = _normalise_host(host)
     if not normalised:
         return False
     if _as_ip(normalised) is not None:
         allow_ips = {str(entry).strip().lower() for entry in scope.allow_ips if str(entry).strip()}
-        return normalised in allow_ips
+        return normalised in allow_ips or _ip_in_cidrs(normalised, scope.allow_cidrs)
     allow_domains = [entry for entry in
                      (_normalise_domain_entry(item) for item in scope.allow_domains) if entry]
     return any(_host_matches_domain(normalised, domain) for domain in allow_domains)
@@ -298,14 +428,12 @@ def host_in_scope(host: str, scope: ScopeConfig) -> bool:
         return False
     if _host_denied(normalised, scope):
         return False
-    has_host_allowlist = bool(scope.allow_domains or scope.allow_ips)
+    has_host_allowlist = bool(scope.allow_domains or scope.allow_ips or scope.allow_cidrs)
     if _as_ip(normalised) is not None:
         if scope.block_private_addresses and not is_public_ip(normalised):
             return False
         if has_host_allowlist:
-            return normalised in {
-                str(entry).strip().lower() for entry in scope.allow_ips if str(entry).strip()
-            }
+            return _host_allowed(normalised, scope)
         return True
     if has_host_allowlist:
         return _host_allowed(normalised, scope)
@@ -321,6 +449,8 @@ def url_in_scope(
     """Check one URL or host against ``scope`` (deny always wins; optional allowlist)."""
     if scope is None:
         return True, "no scope restrictions"
+    if url_denied(url_or_host, scope):
+        return False, f"URL {url_or_host!r} is deny-listed by scope"
     host = _normalise_host(url_or_host)
     if not host:
         return False, f"invalid host in {url_or_host!r}"
@@ -328,9 +458,9 @@ def url_in_scope(
         return False, f"host {host!r} is deny-listed by scope"
     if scope.block_private_addresses and _as_ip(host) is not None and not is_public_ip(host):
         return False, f"non-public IP {host!r} blocked by scope"
-    if enforce_allowlist and (scope.allow_domains or scope.allow_ips):
+    if enforce_allowlist and (scope.allow_domains or scope.allow_ips or scope.allow_cidrs):
         if not _host_allowed(host, scope):
-            return False, f"host {host!r} is outside scope allow_domains/allow_ips"
+            return False, f"host {host!r} is outside scope allow_domains/allow_ips/allow_cidrs"
     return True, "in scope"
 
 
@@ -451,8 +581,15 @@ def check_capability(
 
     targets = extract_targets(capability, params)
     entity_values = _entity_values(capability, params)
+    url_values = _extract_urls(capability, params)
 
     # 4. Deny lists always win, in every execution mode and profile.
+    for url_value in url_values:
+        if url_denied(url_value, scope):
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: URL {url_value!r} is deny-listed",
+            )
     for host in [*targets, *_entity_hosts(entity_values)]:
         if _host_denied(host, scope):
             return _deny(
@@ -465,6 +602,22 @@ def check_capability(
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: entity {value!r} is deny-listed",
+                )
+
+    # 4b. Explicit ASN allowlist applies across passive + active lookups on ASNs.
+    asn_candidates: list[str] = []
+    if isinstance(params, dict) and params.get("asn") not in (None, ""):
+        asn_candidates.append(str(params["asn"]).strip())
+    for value, types in entity_values:
+        if EntityType.ASN in types:
+            asn_candidates.append(value)
+    if scope.allow_asns and asn_candidates:
+        for candidate_asn in asn_candidates:
+            norm_asn = _normalise_asn(candidate_asn)
+            if not norm_asn or not asn_in_scope(norm_asn, scope):
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: ASN {candidate_asn!r} is outside allow_asns",
                 )
 
     # 5. Literal private / loopback / link-local / metadata IP targets.
@@ -486,30 +639,37 @@ def check_capability(
             and capability.impact_level != ImpactLevel.CREDENTIAL_AUDIT
         )
     )
-    if requires_target_allowlist and (scope.allow_domains or scope.allow_ips):
-        if not targets:
+    has_network_allowlist = bool(scope.allow_domains or scope.allow_ips or scope.allow_cidrs)
+    if requires_target_allowlist and (has_network_allowlist or scope.allow_asns):
+        if has_network_allowlist:
+            if not targets:
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target-touching capability requires an in-scope host target",
+                )
+            for host in targets:
+                is_ip = _as_ip(host) is not None
+                if is_ip and not (scope.allow_ips or scope.allow_cidrs):
+                    return _deny(
+                        ErrorCode.SCOPE_BLOCKED,
+                        f"{capability.tool_id}: target IP {host!r} is outside allow_ips/allow_cidrs (domain-only scope)",
+                    )
+                if not is_ip and not scope.allow_domains:
+                    return _deny(
+                        ErrorCode.SCOPE_BLOCKED,
+                        f"{capability.tool_id}: target host {host!r} is outside allow_domains (IP/CIDR-only scope)",
+                    )
+                if not _host_allowed(host, scope):
+                    return _deny(
+                        ErrorCode.SCOPE_BLOCKED,
+                        f"{capability.tool_id}: target host {host!r} is outside "
+                        f"allow_domains/allow_ips/allow_cidrs",
+                    )
+        elif scope.allow_asns and not asn_candidates:
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
-                f"{capability.tool_id}: target-touching capability requires an in-scope host target",
+                f"{capability.tool_id}: target-touching capability requires an allowlisted host/IP/CIDR or matching ASN",
             )
-        for host in targets:
-            is_ip = _as_ip(host) is not None
-            if is_ip and not scope.allow_ips:
-                return _deny(
-                    ErrorCode.SCOPE_BLOCKED,
-                    f"{capability.tool_id}: target IP {host!r} is outside allow_ips (domain-only scope)",
-                )
-            if not is_ip and not scope.allow_domains:
-                return _deny(
-                    ErrorCode.SCOPE_BLOCKED,
-                    f"{capability.tool_id}: target host {host!r} is outside allow_domains (IP-only scope)",
-                )
-            if not _host_allowed(host, scope):
-                return _deny(
-                    ErrorCode.SCOPE_BLOCKED,
-                    f"{capability.tool_id}: target host {host!r} is outside "
-                    f"allow_domains/allow_ips",
-                )
 
     # 7. Entity allow-list for active recon and target-touching capabilities.
     if requires_target_allowlist and scope.allow_entities:

@@ -123,6 +123,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 confidence=0.85,
                 metadata={"family": family, "resolved_from": resolved_target},
                 evidence=evidence,
+                upstream_origin="active_dns",
             )
         )
         if resolved_target:
@@ -135,6 +136,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                     object_value=ip_value,
                     confidence=0.85,
                     evidence=evidence,
+                    upstream_origin="active_dns",
                 )
             )
 
@@ -169,6 +171,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                             if extra
                             else {"record_type": rrtype},
                             evidence=ev,
+                            upstream_origin="active_dns",
                         )
                     )
                     if resolved_target and host != resolved_target.lower():
@@ -186,6 +189,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                                 object_value=host,
                                 confidence=0.85,
                                 evidence=ev,
+                                upstream_origin="active_dns",
                             )
                         )
 
@@ -245,6 +249,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                                 confidence=0.80,
                                 metadata={"record_type": "TXT", "verification": cleaned[:160]},
                                 evidence=f"DNS TXT verification token for {svc_name}",
+                                upstream_origin="active_dns",
                             )
                         )
                         if resolved_target:
@@ -257,6 +262,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                                     object_value=svc_name,
                                     confidence=0.80,
                                     evidence=f"DNS TXT verifies {svc_name}",
+                                    upstream_origin="active_dns",
                                 )
                             )
         if spf_includes:
@@ -274,6 +280,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 confidence=0.85,
                 attributes=domain_attrs,
                 evidence=f"DNS extended attributes for {resolved_target}",
+                upstream_origin="active_dns",
             )
         )
 

@@ -75,6 +75,14 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
                 profile: Optional[str] = None,
                 default_region: Optional[str] = None,
                 allow_domains: Optional[list[str]] = None,
+                deny_domains: Optional[list[str]] = None,
+                allow_ips: Optional[list[str]] = None,
+                allow_cidrs: Optional[list[str]] = None,
+                deny_cidrs: Optional[list[str]] = None,
+                allow_asns: Optional[list[str]] = None,
+                deny_urls: Optional[list[str]] = None,
+                allow_entities: Optional[list[str]] = None,
+                deny_entities: Optional[list[str]] = None,
                 include_report: bool = True,
                 name: Optional[str] = None,
                 usernames: Optional[list[str]] = None,
@@ -103,7 +111,15 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         allow_authorized_tools: Enable authorization-gated capabilities such as offline credential auditing (default False).
         profile: Operational profile ('passive', 'standard', or 'deep').
         default_region: Optional ISO-3166 region code for local phone normalization.
-        allow_domains: Optional explicit scope allowlist; seeds outside it are rejected.
+        allow_domains: Optional explicit scope domain allowlist; seeds outside it are rejected.
+        deny_domains: Optional domain/IP denylist enforced in all modes.
+        allow_ips: Optional IP allowlist for active/direct targets.
+        allow_cidrs: Optional CIDR allowlist (e.g. '198.51.100.0/24').
+        deny_cidrs: Optional CIDR denylist (always wins over allowlists).
+        allow_asns: Optional ASN allowlist (e.g. 'AS64500').
+        deny_urls: Optional URL prefix or path-regex denylist (e.g. '/checkout').
+        allow_entities: Optional entity allowlist ('value' or 'type:value').
+        deny_entities: Optional entity denylist ('value' or 'type:value').
         include_report: Also return the evidence-cited Markdown dossier.
         seed_images: Optional list of {filename, data_base64} or local image path entries.
         name/usernames/emails/domains/phones/organizations/locations/urls/ips:
@@ -119,8 +135,19 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
     import binascii
 
     scope: dict[str, Any] = {}
-    if allow_domains:
-        scope["allow_domains"] = list(allow_domains)
+    for scope_key, scope_val in (
+        ("allow_domains", allow_domains),
+        ("deny_domains", deny_domains),
+        ("allow_ips", allow_ips),
+        ("allow_cidrs", allow_cidrs),
+        ("deny_cidrs", deny_cidrs),
+        ("allow_asns", allow_asns),
+        ("deny_urls", deny_urls),
+        ("allow_entities", allow_entities),
+        ("deny_entities", deny_entities),
+    ):
+        if scope_val:
+            scope[scope_key] = list(scope_val)
     if allow_active_recon:
         scope["allow_active_recon"] = True
     if allow_authorized_tools:
@@ -234,7 +261,7 @@ def tools(refresh: bool = False) -> dict[str, Any]:
 
 @mcp.tool(meta=_APP_CALLABLE_META)
 def doctor(provision: bool = False) -> dict[str, Any]:
-    """Verify that all 36 OSINT/red-team tools are installed and executable.
+    """Verify that all 33 OSINT/red-team tools are installed and executable.
 
     Resolution uses managed bin dirs (``~/.ai_osint_hub/bin`` and the repo
     ``.venv``/``.venv314`` script dirs), host PATH, and a WSL2 bridge. Each tool
@@ -243,8 +270,7 @@ def doctor(provision: bool = False) -> dict[str, Any]:
 
     Args:
         provision: When True, first install missing tools into the managed dirs
-            (python CLIs via uv/pip, release downloads, WSL apt packages, and
-            shell-free managed wrappers).
+            (python CLIs via uv/pip, release downloads, and WSL apt packages).
 
     Returns:
         Per-tool availability, resolver, location, smoke result and summary counts.

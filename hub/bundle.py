@@ -61,6 +61,8 @@ _GPS_COORDS_RE = re.compile(
 _TEXT_RAW_EXTENSIONS = frozenset({
     ".txt", ".json", ".log", ".md", ".csv", ".tsv", ".xml", ".html", ".yaml", ".yml",
 })
+_SECRET_KEY_EXTENSIONS = frozenset({".key", ".pem"})
+_SECRET_KEY_NAMES = frozenset({"vault.key"})
 _SAFE_MEDIA_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
 })
@@ -434,6 +436,8 @@ def export_case_bundle(
             for child in sorted(raw_dir.iterdir(), key=lambda p: p.name):
                 if child.is_symlink() or not child.is_file():
                     continue
+                if child.name.lower() in _SECRET_KEY_NAMES or child.suffix.lower() in _SECRET_KEY_EXTENSIONS:
+                    continue
                 if not _SAFE_RAW_NAME_RE.match(child.name) or child.name in {".", ".."}:
                     continue
                 raw_bytes = child.read_bytes()
@@ -532,6 +536,9 @@ def _validate_archive_member(info: zipfile.ZipInfo) -> str:
     parts = name.split("/")
     if any(part in {"", ".", ".."} or ".." in part for part in parts):
         raise ValueError(f"Path traversal rejected in bundle member: {name!r}")
+    leaf = Path(parts[-1])
+    if leaf.name.lower() in _SECRET_KEY_NAMES or leaf.suffix.lower() in _SECRET_KEY_EXTENSIONS:
+        raise ValueError(f"Secret key material rejected in bundle: {name!r}")
 
     if name in {"manifest.json", "erkg.sqlite3"}:
         return name

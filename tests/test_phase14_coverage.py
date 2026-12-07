@@ -43,11 +43,9 @@ def coverage_registry(isolated_mock_registry):
     isolated_mock_registry(
         make_capability("github_osint", [EntityType.USERNAME],
                         [EntityType.SOCIAL_PROFILE], prior_yield=0.9),
-        make_capability("sherlock", [EntityType.USERNAME],
-                        [EntityType.SOCIAL_PROFILE], prior_yield=0.7),
         make_capability("maigret", [EntityType.USERNAME],
                         [EntityType.SOCIAL_PROFILE], prior_yield=0.75),
-        make_capability("snscrape", [EntityType.USERNAME],
+        make_capability("mock_social", [EntityType.USERNAME],
                         [EntityType.SOCIAL_PROFILE], prior_yield=0.6),
         make_capability("theharvester", [EntityType.DOMAIN],
                         [EntityType.URL], prior_yield=0.8),
@@ -102,7 +100,7 @@ class TestSeedCoverage:
         graph = support.graph(store, [entity.entity_id for entity in seeds.values()])
         scoring = PivotScorer(min_threshold=0.0).rank(
             graph, [], allowed_tool_ids={
-                "github_osint", "sherlock", "maigret", "snscrape",
+                "github_osint", "maigret", "mock_social",
                 "theharvester", "dns_lookup", "tls_cert", "rdap_lookup",
                 "virustotal_lookup", "photon_crawler"},
             executed_keys=executed,
@@ -117,7 +115,7 @@ class TestSeedCoverage:
         for key in ("user1", "user2"):
             tools = {candidate.tool_id for candidate in rescue_candidates
                      if candidate.entity_id == seeds[key].entity_id}
-            assert tools & {"sherlock", "maigret"}
+            assert "maigret" in tools
         domain_tools = {candidate.tool_id for candidate in rescue_candidates
                         if candidate.entity_id == seeds["domain"].entity_id}
         assert domain_tools & {"dns_lookup", "tls_cert", "rdap_lookup",
@@ -134,18 +132,17 @@ class TestSeedCoverage:
         assert fast_positions
         assert min(fast_positions) <= 5
 
-    def test_sherlock_maigret_precede_snscrape(self, store_factory,
-                                               coverage_registry):
+    def test_maigret_precedes_generic_social(self, store_factory,
+                                             coverage_registry):
         store = store_factory()
         seeds = _coverage_graph(store)
         graph = support.graph(store, [entity.entity_id for entity in seeds.values()])
         scoring = PivotScorer(min_threshold=0.0).rank(
-            graph, [], allowed_tool_ids={"sherlock", "maigret", "snscrape"})
+            graph, [], allowed_tool_ids={"maigret", "mock_social"})
         positions = {candidate.tool_id: index
                      for index, candidate in enumerate(scoring.all_candidates)
                      if candidate.entity_id == seeds["user1"].entity_id}
-        assert positions["sherlock"] < positions["snscrape"]
-        assert positions["maigret"] < positions["snscrape"]
+        assert positions["maigret"] < positions["mock_social"]
 
     def test_multi_seed_engine_simulation_covers_all_seed_types(
             self, tmp_path, isolated_mock_registry):
@@ -153,11 +150,9 @@ class TestSeedCoverage:
         isolated_mock_registry(
             make_capability("github_osint", [EntityType.USERNAME],
                             [EntityType.SOCIAL_PROFILE], prior_yield=0.75),
-            make_capability("sherlock", [EntityType.USERNAME],
-                            [EntityType.SOCIAL_PROFILE], prior_yield=0.70),
             make_capability("maigret", [EntityType.USERNAME],
                             [EntityType.SOCIAL_PROFILE], prior_yield=0.75),
-            make_capability("snscrape", [EntityType.USERNAME],
+            make_capability("mock_social", [EntityType.USERNAME],
                             [EntityType.SOCIAL_PROFILE], prior_yield=0.60),
             make_capability("holehe", [EntityType.EMAIL],
                             [EntityType.SERVICE], prior_yield=0.55),
@@ -205,7 +200,7 @@ class TestSeedCoverage:
                           for username in ("elv1ntsk", "108.elv1n")}
         for username, tools in username_calls.items():
             assert tools, f"no pivot executed for {username}"
-            assert set(tools) & {"sherlock", "maigret"}, (username, tools)
+            assert "maigret" in tools, (username, tools)
         domain_tools = {tool for tool, value in calls if value == "example.edu.az"}
         assert domain_tools & {"dns_lookup", "virustotal_lookup", "tls_cert"}
         assert any(value == "user@example.edu.az" for _, value in calls)
@@ -220,7 +215,7 @@ class TestSeedCoverage:
                                 {"username": "elv1ntsk"}))}
         graph = support.graph(store, [entity.entity_id for entity in seeds.values()])
         ranking = PivotScorer(min_threshold=0.0).rank(
-            graph, [], allowed_tool_ids={"github_osint", "sherlock"},
+            graph, [], allowed_tool_ids={"github_osint", "maigret"},
             executed_keys=executed,
             successful_entity_ids={seeds["user1"].entity_id})
         user1_rescues = [candidate for candidate in ranking.all_candidates
@@ -232,7 +227,7 @@ class TestSeedCoverage:
                                                        isolated_mock_registry,
                                                        store_factory):
         isolated_mock_registry(
-            make_capability("sherlock", [EntityType.USERNAME],
+            make_capability("maigret", [EntityType.USERNAME],
                             [EntityType.SOCIAL_PROFILE], prior_yield=0.8),
             make_capability("github_osint", [EntityType.USERNAME],
                             [EntityType.SOCIAL_PROFILE], prior_yield=0.9),
@@ -264,14 +259,14 @@ class TestSeedCoverage:
         )
         ranking = engine._rank_pivots(
             store, investigation, graph,
-            available_tool_ids={"sherlock", "github_osint"})
+            available_tool_ids={"maigret", "github_osint"})
         assert ranking.all_candidates
         rescued = [candidate for candidate in ranking.all_candidates
                    if candidate.entity_id == user1.entity_id
                    and "uncovered-seed rescue" in candidate.rationale]
         assert rescued
-        # user1's github pivot was already executed, so rescue is sherlock.
-        assert {candidate.tool_id for candidate in rescued} == {"sherlock"}
+        # user1's github pivot was already executed, so rescue is maigret.
+        assert {candidate.tool_id for candidate in rescued} == {"maigret"}
 
 
 # ════════════════════════════════════════════════════════════════════════

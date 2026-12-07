@@ -14,11 +14,13 @@ Design rules:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import re
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SCHEMA_VERSION = "2.0.0"
 
@@ -33,7 +35,7 @@ PROVENANCE_MEDIA_FORENSICS = "MEDIA_FORENSICS"
 # ════════════════════════════════════════════════════════════════════════
 
 class EntityType(str, Enum):
-    """Canonical entity types (13 from the spec + 6 operational extensions)."""
+    """Canonical entity types (13 from the spec + 7 operational extensions)."""
 
     # ── Spec 1 canonical types ──
     PERSON = "person"
@@ -456,10 +458,12 @@ class ClaimSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_tool: str
+    upstream_origin: str = ""
     reliability: float = Field(default=0.6, ge=0.0, le=1.0)
     artifact_id: str
     direct: bool = True
     snippet: str = ""
+    observed_at: Optional[str] = None
 
 
 class Contradiction(BaseModel):
@@ -552,6 +556,10 @@ class ScopeConfig(BaseModel):
     allow_domains: list[str] = Field(default_factory=list)
     deny_domains: list[str] = Field(default_factory=list)
     allow_ips: list[str] = Field(default_factory=list)        # IPs resolved from allowed domains
+    allow_cidrs: list[str] = Field(default_factory=list)
+    deny_cidrs: list[str] = Field(default_factory=list)
+    allow_asns: list[str] = Field(default_factory=list)
+    deny_urls: list[str] = Field(default_factory=list)
     allow_entities: list[str] = Field(default_factory=list)   # "email:x@y.z" or just values
     deny_entities: list[str] = Field(default_factory=list)
     # Operational profile defaults: STANDARD permits scoped direct probes;
@@ -560,6 +568,56 @@ class ScopeConfig(BaseModel):
     allow_authorized_tools: bool = False   # hashcat etc. off unless explicitly enabled
     allow_intrusive: bool = False          # hydra etc. ALWAYS blocked unless true
     block_private_addresses: bool = True
+
+    @field_validator("allow_cidrs", "deny_cidrs", mode="before")
+    @classmethod
+    def _validate_cidrs(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        result: list[str] = []
+        for raw in value:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            net = ipaddress.ip_network(text, strict=False)
+            result.append(str(net))
+        return result
+
+    @field_validator("allow_asns", mode="before")
+    @classmethod
+    def _validate_asns(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        result: list[str] = []
+        for raw in value:
+            text = str(raw or "").strip().upper()
+            if not text:
+                continue
+            match = re.fullmatch(r"(?:AS)?(\d+)", text)
+            if not match:
+                raise ValueError(f"invalid ASN in scope allow_asns: {raw!r}")
+            result.append(f"AS{match.group(1)}")
+        return result
+
+    @field_validator("deny_urls", mode="before")
+    @classmethod
+    def _validate_deny_urls(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        result: list[str] = []
+        for raw in value:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            try:
+                if text.startswith("re:"):
+                    re.compile(text[3:])
+                elif text.startswith("^") or text.endswith("$"):
+                    re.compile(text)
+            except re.error as exc:
+                raise ValueError(f"invalid deny_urls regex {text!r}: {exc}") from exc
+            result.append(text)
+        return result
 
     @model_validator(mode="after")
     def _apply_profile_defaults(self) -> "ScopeConfig":
@@ -570,8 +628,17 @@ class ScopeConfig(BaseModel):
         return self
 
     def is_empty(self) -> bool:
-        return not (self.allow_domains or self.allow_entities or self.deny_domains
-                    or self.deny_entities)
+        return not (
+            self.allow_domains
+            or self.allow_ips
+            or self.allow_cidrs
+            or self.deny_cidrs
+            or self.allow_asns
+            or self.deny_urls
+            or self.allow_entities
+            or self.deny_domains
+            or self.deny_entities
+        )
 
 
 class BudgetConfig(BaseModel):

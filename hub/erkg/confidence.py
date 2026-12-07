@@ -25,6 +25,63 @@ CONTRADICTED_CONFIDENCE = 0.30
 HYPOTHESIS_CONFIDENCE = 0.30
 CONFIRMED_MIN_CONFIDENCE = 0.90
 
+_UPSTREAM_ALIASES: dict[str, str] = {
+    "crtsh": "upstream:crt.sh",
+    "crt.sh": "upstream:crt.sh",
+    "certspotter": "upstream:certspotter",
+    "hackertarget": "upstream:hackertarget",
+    "rapiddns": "upstream:rapiddns",
+    "subdomaincenter": "upstream:subdomaincenter",
+    "threatcrowd": "upstream:threatcrowd",
+    "urlscan": "upstream:urlscan.io",
+    "urlscan.io": "upstream:urlscan.io",
+    "wayback": "upstream:web.archive.org",
+    "web.archive.org": "upstream:web.archive.org",
+    "otx": "upstream:otx.alienvault.com",
+    "alienvault": "upstream:otx.alienvault.com",
+    "shodan": "upstream:shodan",
+    "virustotal": "upstream:virustotal",
+    "censys": "upstream:censys",
+    "securitytrails": "upstream:securitytrails",
+    "dnsdumpster": "upstream:dnsdumpster",
+    "anubis": "upstream:anubis",
+    "active_dns": "upstream:active_dns",
+    "dns_resolve": "upstream:active_dns",
+    "active_tls": "upstream:active_tls",
+    "tls_handshake": "upstream:active_tls",
+    "rdap": "upstream:rdap",
+    "whois": "upstream:whois",
+}
+
+_TOOL_DEFAULT_UPSTREAMS: dict[str, str] = {
+    "crtsh_lookup": "upstream:crt.sh",
+    "dns_lookup": "upstream:active_dns",
+    "tls_cert": "upstream:active_tls",
+    "rdap_lookup": "upstream:rdap",
+    "whois_lookup": "upstream:whois",
+}
+
+
+def canonical_upstream(source: ClaimSource) -> str:
+    """Return the canonical upstream origin key for corroboration counting.
+
+    Tools mirroring the same upstream dataset (e.g., ``crtsh_lookup`` and
+    ``subfinder(source="crtsh")``) collapse to one upstream key so mirror
+    amplification cannot fabricate corroboration.
+    """
+    tool = (source.source_tool or "unknown").strip().lower() or "unknown"
+    if tool == SEED_SOURCE:
+        return SEED_SOURCE
+    origin = (source.upstream_origin or "").strip().lower()
+    if origin.startswith("upstream:"):
+        origin = origin[len("upstream:"):].strip()
+    if not origin:
+        default = _TOOL_DEFAULT_UPSTREAMS.get(tool)
+        return default if default is not None else f"tool:{tool}"
+    if origin.startswith("tool:"):
+        return origin
+    return _UPSTREAM_ALIASES.get(origin, f"upstream:{origin}")
+
 
 def reliability_for_tool(tool_id: str) -> float:
     """Look up declared reliability in the capability registry (falls back)."""
@@ -44,12 +101,14 @@ def reliability_for_tool(tool_id: str) -> float:
 
 
 def unique_sources(sources: list[ClaimSource]) -> dict[str, ClaimSource]:
-    """Collapse sources to one per independent source_tool (max reliability wins)."""
+    """Collapse sources to one per independent canonical upstream origin."""
     collapsed: dict[str, ClaimSource] = {}
     for source in sources:
-        key = (source.source_tool or "unknown").strip().lower()
+        key = canonical_upstream(source)
         current = collapsed.get(key)
-        if current is None or source.reliability > current.reliability:
+        if current is None or source.reliability > current.reliability or (
+            source.reliability == current.reliability and source.direct and not current.direct
+        ):
             collapsed[key] = source
     return collapsed
 
@@ -127,15 +186,22 @@ def status_rank(status: EpistemicStatus) -> int:
 def confidence_explanation(sources: list[ClaimSource]) -> dict:
     """Human-readable provenance math for reports."""
     unique = unique_sources(sources)
+    collectors = {
+        key: source for key, source in unique.items() if key != SEED_SOURCE
+    }
+    effective = collectors if collectors else unique
     status, confidence = assess(sources)
     return {
         "status": status.value,
         "confidence": confidence,
-        "independent_sources": sorted(unique),
-        "source_reliabilities": {k: round(v.reliability, 3) for k, v in unique.items()},
+        "independent_sources": sorted(effective),
+        "source_tools": sorted(
+            {(s.source_tool or "unknown").strip().lower() for s in effective.values()}
+        ),
+        "source_reliabilities": {k: round(v.reliability, 3) for k, v in effective.items()},
         "rule": (
-            "no_evidence" if not unique else
-            "single_source_cap_0.65" if len(unique) == 1 else
+            "no_evidence" if not effective else
+            "single_source_cap_0.65" if len(effective) == 1 else
             "corroboration_bonus_0.85_base"
         ),
         "contradicted": status == EpistemicStatus.CONTRADICTED,
@@ -150,6 +216,7 @@ __all__ = [
     "HYPOTHESIS_CONFIDENCE",
     "CONFIRMED_MIN_CONFIDENCE",
     "reliability_for_tool",
+    "canonical_upstream",
     "unique_sources",
     "single_source_confidence",
     "corroborated_confidence",

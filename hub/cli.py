@@ -767,10 +767,20 @@ def _parse_scope(args) -> Optional[dict[str, Any]]:
     scope: dict[str, Any] = {}
     if getattr(args, "profile", None):
         scope["profile"] = str(args.profile).strip().lower()
-    if getattr(args, "allow_domain", None):
-        scope["allow_domains"] = list(args.allow_domain)
-    if getattr(args, "deny_domain", None):
-        scope["deny_domains"] = list(args.deny_domain)
+    for arg_name, scope_key in (
+        ("allow_domain", "allow_domains"),
+        ("deny_domain", "deny_domains"),
+        ("allow_ip", "allow_ips"),
+        ("allow_cidr", "allow_cidrs"),
+        ("deny_cidr", "deny_cidrs"),
+        ("allow_asn", "allow_asns"),
+        ("deny_url", "deny_urls"),
+        ("allow_entity", "allow_entities"),
+        ("deny_entity", "deny_entities"),
+    ):
+        val = getattr(args, arg_name, None)
+        if val:
+            scope[scope_key] = list(val)
     if getattr(args, "allow_active_recon", None) is not None:
         scope["allow_active_recon"] = args.allow_active_recon
     if getattr(args, "allow_authorized_tools", False):
@@ -874,7 +884,22 @@ def build_parser() -> argparse.ArgumentParser:
                              help="optional ISO-3166 region code for local phone normalization")
     investigate.add_argument("--allow-domain", action="append", default=None,
                              help="scope allowlist domain (repeatable)")
-    investigate.add_argument("--deny-domain", action="append", default=None)
+    investigate.add_argument("--deny-domain", action="append", default=None,
+                             help="scope denylist domain/IP (repeatable)")
+    investigate.add_argument("--allow-ip", action="append", default=None,
+                             help="scope allowlist IP (repeatable)")
+    investigate.add_argument("--allow-cidr", action="append", default=None,
+                             help="scope allowlist CIDR block (repeatable)")
+    investigate.add_argument("--deny-cidr", action="append", default=None,
+                             help="scope denylist CIDR block (repeatable)")
+    investigate.add_argument("--allow-asn", action="append", default=None,
+                             help="scope allowlist ASN (repeatable)")
+    investigate.add_argument("--deny-url", action="append", default=None,
+                             help="scope denylist URL prefix or path regex (repeatable)")
+    investigate.add_argument("--allow-entity", action="append", default=None,
+                             help="scope allowlist entity (repeatable)")
+    investigate.add_argument("--deny-entity", action="append", default=None,
+                             help="scope denylist entity (repeatable)")
     investigate.add_argument("--allow-active-recon", action="store_true", default=None)
     investigate.add_argument("--allow-authorized-tools", action="store_true", default=False)
     investigate.add_argument("--no-reflection", action="store_true",

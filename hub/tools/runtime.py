@@ -47,7 +47,13 @@ from hub.security import policy
 from hub.tools import capabilities, locator
 from hub.tools.builtin import BuiltinOutput
 
-__all__ = ["RunContext", "ToolRuntime", "scrub_environment", "TokenBucket"]
+__all__ = [
+    "MAX_SUBPROCESS_OUTPUT_BYTES",
+    "RunContext",
+    "ToolRuntime",
+    "scrub_environment",
+    "TokenBucket",
+]
 
 #: Environment variables a child process may inherit (case-insensitive).
 _ENV_ALLOWLIST = frozenset({
@@ -62,6 +68,57 @@ _ENV_ALLOWLIST = frozenset({
 _BUILTIN_GRACE_S = 5.0
 #: How long to wait for a killed process tree to be reaped.
 _KILL_GRACE_S = 10.0
+#: Hard per-stream retention limit (10 MiB) to prevent OOM on noisy tools.
+MAX_SUBPROCESS_OUTPUT_BYTES = 10 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+async def _read_bounded_stream(
+    stream: Optional[asyncio.StreamReader],
+    max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+) -> tuple[bytes, bool]:
+    """Drain ``stream`` in 64 KiB chunks, retaining at most ``max_bytes``."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    kept = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        if kept < max_bytes:
+            remaining = max_bytes - kept
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                kept += remaining
+                truncated = True
+            else:
+                chunks.append(chunk)
+                kept += len(chunk)
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
+
+
+async def _communicate_bounded(
+    process: asyncio.subprocess.Process,
+    max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+) -> tuple[bytes, bytes, bool]:
+    stdout_stream = getattr(process, "stdout", None)
+    stderr_stream = getattr(process, "stderr", None)
+    if stdout_stream is None and stderr_stream is None and hasattr(process, "communicate"):
+        raw_out, raw_err = await process.communicate()
+        raw_out = raw_out or b""
+        raw_err = raw_err or b""
+        trunc = len(raw_out) > max_bytes or len(raw_err) > max_bytes
+        return raw_out[:max_bytes], raw_err[:max_bytes], trunc
+    (stdout_bytes, out_trunc), (stderr_bytes, err_trunc) = await asyncio.gather(
+        _read_bounded_stream(stdout_stream, max_bytes=max_bytes),
+        _read_bounded_stream(stderr_stream, max_bytes=max_bytes),
+    )
+    await process.wait()
+    return stdout_bytes, stderr_bytes, (out_trunc or err_trunc)
 
 
 def scrub_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -447,11 +504,11 @@ class ToolRuntime:
         self._temp_dirs.add(scratch_dir)
         try:
             resolved_params = dict(params)
-            if capability.tool_id in {"gobuster", "ffuf_fuzz"}:
+            if capability.tool_id == "ffuf_fuzz":
                 raw_url = str(resolved_params.get("url") or "").strip()
                 if raw_url and "://" not in raw_url:
                     raw_url = f"https://{raw_url}"
-                if capability.tool_id == "ffuf_fuzz" and raw_url and "FUZZ" not in raw_url:
+                if raw_url and "FUZZ" not in raw_url:
                     raw_url = raw_url.rstrip("/") + "/FUZZ"
                 if raw_url:
                     resolved_params["url"] = raw_url
@@ -486,7 +543,7 @@ class ToolRuntime:
                 capabilities.tool_home(capability.tool_id).mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
-            # Resolve via managed bins -> PATH -> WSL2 bridge -> managed wrapper.
+            # Resolve via managed bins -> PATH -> WSL2 bridge.
             resolved = locator.resolve_tool(capability.tool_id, logical_argv[0])
             if not resolved.available:
                 return _Outcome(ExecutionStatus.ERROR, ErrorCode.MISSING_BINARY,
@@ -507,13 +564,13 @@ class ToolRuntime:
                                 error_message=f"failed to spawn: {type(exc).__name__}: {exc}")
 
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    process.communicate(), timeout=timeout_s
+                stdout_bytes, stderr_bytes, _output_truncated = await asyncio.wait_for(
+                    _communicate_bounded(process), timeout=timeout_s
                 )
             except (asyncio.TimeoutError, TimeoutError):
                 await self._kill_process_tree(process)
                 try:
-                    await asyncio.wait_for(process.communicate(), timeout=_KILL_GRACE_S)
+                    await asyncio.wait_for(_communicate_bounded(process), timeout=_KILL_GRACE_S)
                 except Exception:  # noqa: BLE001 - best effort reaping
                     pass
                 exit_code = process.returncode if process.returncode is not None else -1

@@ -75,7 +75,9 @@ class TestCredentialVault:
         assert info["auth_status"] == credentials.CONFIGURED
         assert info["configured"] is True
         saved = credentials.vault_path().read_text(encoding="utf-8")
-        assert "vt-" + "a" * 32 in saved        # vault file (outside repo) holds raw
+        assert "vt-" + "a" * 32 not in saved    # vault file is encrypted at rest
+        assert json.loads(saved)["enc"] == "aes-256-gcm"
+        assert credentials.get_secret("virustotal", "api_key") == "vt-" + "a" * 32
         assert info["fields"]["api_key"]["masked"].endswith("aaaa")
         assert "vt-" + "a" * 32 != info["fields"]["api_key"]["masked"]
         assert "vt-" + "a" * 32 not in json.dumps(info)
@@ -188,9 +190,15 @@ class TestSecretRedaction:
 
 
 class TestHarvesterConfigSync:
-    def test_yaml_materialized_in_tool_home(self, vault_home):
+    def test_yaml_not_written_by_default(self, vault_home, monkeypatch):
+        monkeypatch.delenv("AI_OSINT_HUB_SYNC_HARVESTER_KEYS", raising=False)
+        credentials.save_provider("github", {"token": "gh-" + "a" * 20})
+        assert not credentials.theharvester_config_path().is_file()
+
+    def test_yaml_materialized_in_tool_home(self, vault_home, monkeypatch):
         import yaml
 
+        monkeypatch.setenv("AI_OSINT_HUB_SYNC_HARVESTER_KEYS", "1")
         credentials.save_provider("github", {"token": "gh-" + "a" * 20})
         credentials.save_provider("virustotal", {"api_key": "vt-" + "b" * 20})
         credentials.save_provider("shodan", {"api_key": "sh-" + "c" * 20})
@@ -211,9 +219,10 @@ class TestHarvesterConfigSync:
         assert REPO.resolve() not in path.parents or (vault_home["toolhome"]
                                                       in path.parents)
 
-    def test_preserves_unknown_provider_sections(self, vault_home):
+    def test_preserves_unknown_provider_sections(self, vault_home, monkeypatch):
         import yaml
 
+        monkeypatch.setenv("AI_OSINT_HUB_SYNC_HARVESTER_KEYS", "1")
         path = credentials.theharvester_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({"apikeys": {"brave": {"key": "keep-me"}}}),
@@ -269,7 +278,8 @@ class TestCredentialsWebApi:
         assert "ghp_" + "r" * 36 not in response.text
         assert payload["providers"]["github"]["fields"]["token"]["masked"].endswith("rrrr")
 
-    def test_post_credentials_saves_and_syncs(self, vault_home, client):
+    def test_post_credentials_saves_and_syncs(self, vault_home, client, monkeypatch):
+        monkeypatch.setenv("AI_OSINT_HUB_SYNC_HARVESTER_KEYS", "1")
         response = client.post("/api/credentials", json={
             "github_token": "ghp_" + "s" * 36,
             "virustotal_api_key": "vt-" + "t" * 30,
@@ -306,7 +316,7 @@ class TestCredentialsWebApi:
         rows = {row["tool_id"]: row for row in payload["tools"]}
         assert rows["virustotal_lookup"]["auth_status"] == "CONFIGURED"
         assert rows["virustotal_lookup"]["auth_ready"] is True
-        assert payload["total"] == 36
+        assert payload["total"] == 33
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -396,10 +406,12 @@ class TestApiCollectorsAndParsers:
 # ════════════════════════════════════════════════════════════════════════
 
 class TestAuthCli:
-    def _run(self, args, *, home, toolhome):
+    def _run(self, args, *, home, toolhome, extra_env=None):
         env = os.environ.copy()
         env["AI_OSINT_HUB_HOME"] = str(home)
         env["AI_OSINT_HUB_TOOL_HOME"] = str(toolhome)
+        if extra_env:
+            env.update(extra_env)
         for name in ("GITHUB_TOKEN", "GH_TOKEN", "VIRUSTOTAL_API_KEY",
                      "SHODAN_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET",
                      "CENSYS_TOKEN", "HUNTER_API_KEY"):
@@ -422,9 +434,12 @@ class TestAuthCli:
 
     def test_auth_set_saves_vault_and_yaml(self, vault_home):
         token = "ghp_" + "z" * 36
-        process = self._run(["auth", "set", "github", token],
-                            home=vault_home["home"],
-                            toolhome=vault_home["toolhome"])
+        process = self._run(
+            ["auth", "set", "github", token],
+            home=vault_home["home"],
+            toolhome=vault_home["toolhome"],
+            extra_env={"AI_OSINT_HUB_SYNC_HARVESTER_KEYS": "1"},
+        )
         assert process.returncode == 0, process.stderr
         assert token not in process.stdout and token not in process.stderr
         assert credentials.vault_path().is_file()

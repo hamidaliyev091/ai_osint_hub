@@ -17,14 +17,13 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from hub.cooking import parse_raw_input
 from hub.erkg.resolution import (
     PROVIDER_INFRASTRUCTURE_DOMAINS,
     is_noreply_email,
     is_provider_infrastructure_domain,
     normalize_phone,
 )
-from hub.extractors import extract_urls
+from hub.extractors import extract_domains, extract_emails, extract_phones, extract_urls
 from hub.models import EntityType
 from hub.tools.base import EntityCandidate
 
@@ -511,6 +510,22 @@ def _is_person_like(value: str) -> bool:
                for word in words)
 
 
+def _is_cue_person(value: str) -> bool:
+    if _is_person_like(value):
+        return True
+    words = [word for word in value.split() if word]
+    if len(words) != 1:
+        return False
+    word = words[0].strip(".,")
+    return (
+        len(word) >= 2
+        and word[0].isupper()
+        and word.lower() not in _STOPWORDS
+        and "." not in word
+        and bool(re.fullmatch(r"[^\W\d_][\w'’\-]+", word, re.UNICODE))
+    )
+
+
 def _is_org_like(value: str) -> bool:
     words = value.split()
     if not words or len(words) > 4:
@@ -620,12 +635,13 @@ class MultiClueIntake:
 
         # ── free-text extraction ──
         structured_person = bool(fields.name)
-        parsed = parse_raw_input(text)
-        person_first_names = {person["name"].lower() for person in parsed.get("persons", [])}
+        extracted_emails = extract_emails(text)
+        extracted_phones = extract_phones(text)
+        extracted_domains = extract_domains(text)
         email_domains = {email.split("@", 1)[1].lower()
-                         for email in parsed.get("emails", []) if "@" in email}
+                         for email in extracted_emails if "@" in email}
 
-        for email in parsed.get("emails", [])[: self.limits[EntityType.EMAIL]]:
+        for email in extracted_emails[: self.limits[EntityType.EMAIL]]:
             email_val = email.lower()
             email_meta = (
                 {"is_noreply": True, "provider_infrastructure": True}
@@ -633,7 +649,7 @@ class MultiClueIntake:
             )
             add(EntityType.EMAIL, email_val, source="free_text",
                 field_name="emails", confidence=0.85, metadata=email_meta)
-        for phone in parsed.get("phones", [])[: self.limits[EntityType.PHONE]]:
+        for phone in extracted_phones[: self.limits[EntityType.PHONE]]:
             cleaned_phone = _clean_phone(phone, default_region=default_region)
             if cleaned_phone:
                 add(EntityType.PHONE, cleaned_phone, source="free_text",
@@ -646,9 +662,9 @@ class MultiClueIntake:
         # only keep it when the host is also mentioned outside the email address
         # (which also prevents auto-locking scope to the seed email's domain).
         text_without_emails = text
-        for email in parsed.get("emails", []):
+        for email in extracted_emails:
             text_without_emails = text_without_emails.replace(email, " ")
-        for domain in parsed.get("domains", [])[: self.limits[EntityType.DOMAIN]]:
+        for domain in extracted_domains[: self.limits[EntityType.DOMAIN]]:
             cleaned = _clean_domain(domain)
             if not cleaned or cleaned in _COMMON_EMAIL_DOMAINS:
                 continue
@@ -702,22 +718,36 @@ class MultiClueIntake:
         if not structured_person:
             for match in _PERSON_CUE_RE.finditer(text):
                 candidate = _title_sequence(match.group(1))
-                if candidate and (not person_first_names
-                                  or candidate.lower().split()[0] in person_first_names
-                                  or _is_person_like(candidate)):
+                if candidate and _is_cue_person(candidate):
                     add(EntityType.PERSON, candidate, source="free_text",
                         field_name="name", confidence=0.85)
-            for person in parsed.get("persons", [])[: self.limits[EntityType.PERSON]]:
-                add(EntityType.PERSON, person["name"], source="free_text",
-                    field_name="name", confidence=0.80)
             if not any(clue.entity_type == EntityType.PERSON for clue in clues):
-                # A bare "Elvin Taşkin" (no cue words) is still a PERSON subject.
-                match = _TITLE_PERSON_RE.match(text.strip())
+                # A bare "Elvin Taşkin" (or "Jane Doe, username: ...") is a PERSON subject.
+                stripped = text.strip()
+                match = _TITLE_PERSON_RE.match(stripped)
                 if match:
                     candidate = _title_sequence(match.group(1))
                     if candidate and _is_person_like(candidate):
                         add(EntityType.PERSON, candidate, source="free_text",
                             field_name="name", confidence=0.75)
+                elif ("," in stripped or ";" in stripped) and not _CITY_COUNTRY_RE.match(stripped):
+                    head, _sep, tail = re.split(r"([,;\n])", stripped, maxsplit=1)
+                    if (
+                        "@" in tail
+                        or "://" in tail
+                        or re.search(
+                            r"\b(?:username|user|handle|nick|alias|email|mail|phone|tel|domain|ip|url)\b",
+                            tail,
+                            re.IGNORECASE,
+                        )
+                        or re.search(r"\+\d{6,}", tail)
+                    ):
+                        head_match = _TITLE_PERSON_RE.match(head.strip())
+                        if head_match:
+                            candidate = _title_sequence(head_match.group(1))
+                            if candidate and _is_person_like(candidate):
+                                add(EntityType.PERSON, candidate, source="free_text",
+                                    field_name="name", confidence=0.75)
 
         # Organizations and locations via cue phrases; comma/semicolon lists in
         # free text ("works at acme, techuni, laborg") split into distinct clues.
@@ -751,7 +781,7 @@ class MultiClueIntake:
         # profile URL paths. Bare prose tokens (2nd, 18, c2, sha256, …) are not
         # handles; Phase 14's dotted-handle fallback is intentionally gone.
         excluded_username_tokens = set(_RELATION_ORGS) | set(_STOPWORDS)
-        for address in parsed.get("emails", []):
+        for address in extracted_emails:
             excluded_username_tokens.update({
                 address.lower(), address.split("@", 1)[0].lower(),
                 address.split("@", 1)[-1].lower(),

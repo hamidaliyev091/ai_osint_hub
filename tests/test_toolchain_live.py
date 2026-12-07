@@ -45,9 +45,9 @@ def _run_tool(tool_id: str, params: dict, *, scope: ScopeConfig | None = None,
 def test_doctor_reports_all_tools_available():
     locator.reset_cache()
     result = run_doctor(provision=False, force=True)
-    assert result["total"] == 36, result
-    assert result["available"] == 36, result["missing"]
-    assert result["healthy"] == 36, result["smoke_failed"]
+    assert result["total"] == 33, result
+    assert result["available"] == 33, result["missing"]
+    assert result["healthy"] == 33, result["smoke_failed"]
 
 
 @pytest.mark.parametrize("tool_id,params,scope", [
@@ -63,10 +63,3 @@ def test_live_tool_execution(tool_id, params, scope):
     assert result.status.value == "SUCCESS", (result.status, result.error_code,
                                               result.error_message, result.stderr[-400:])
     assert result.stdout.strip()
-
-
-def test_live_sherlock_execution():
-    result = _run_tool("sherlock", {"username": "torvalds"}, timeout_override=420)
-    assert result.status.value == "SUCCESS", (result.status, result.error_message,
-                                              result.stderr[-400:])
-    assert "http" in result.stdout.lower()

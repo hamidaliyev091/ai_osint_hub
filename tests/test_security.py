@@ -190,18 +190,18 @@ def test_allow_entities_restricts_active_recon_targets():
 
 
 def test_allow_entities_accepts_raw_url_and_host_forms():
-    gobuster = capabilities.get_tool("gobuster")
-    assert gobuster is not None
+    ffuf = capabilities.get_tool("ffuf_fuzz")
+    assert ffuf is not None
     url_scope = ScopeConfig(allow_entities=["url:https://www.example.org/dir"],
                             allow_active_recon=True)
     assert check_capability(
-        gobuster, {"url": "https://www.example.org/dir"}, url_scope).allowed
+        ffuf, {"url": "https://www.example.org/dir"}, url_scope).allowed
     host_scope = ScopeConfig(allow_entities=["domain:www.example.org"],
                              allow_active_recon=True)
     assert check_capability(
-        gobuster, {"url": "https://www.example.org/dir"}, host_scope).allowed
+        ffuf, {"url": "https://www.example.org/dir"}, host_scope).allowed
     blocked = ScopeConfig(allow_entities=["domain:other.org"])
-    decision = check_capability(gobuster, {"url": "https://www.example.org/dir"}, blocked)
+    decision = check_capability(ffuf, {"url": "https://www.example.org/dir"}, blocked)
     assert decision.error_code == ErrorCode.SCOPE_BLOCKED
 
     hash_scope = ScopeConfig(allow_entities=["hash:" + "a" * 32],
@@ -214,10 +214,10 @@ def test_extract_targets_normalises_urls_and_lists():
     targets = extract_targets(_nmap(), {"target": "https://api.example.com:8443/path"})
     assert targets == ["api.example.com"]
 
-    gobuster = capabilities.get_tool("gobuster")
-    assert gobuster is not None
-    targets = extract_targets(gobuster, {"url": "http://www.example.org/dir",
-                                         "wordlist": "/tmp/words.txt"})
+    ffuf = capabilities.get_tool("ffuf_fuzz")
+    assert ffuf is not None
+    targets = extract_targets(ffuf, {"url": "http://www.example.org/dir",
+                                     "wordlist": "/tmp/words.txt"})
     assert targets == ["www.example.org"]
 
 

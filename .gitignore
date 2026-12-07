@@ -1,6 +1,9 @@
 # Secrets & config
 .env
 *.local.json
+vault.key
+*.key
+*.pem
 
 # State & reports (personal OSINT data)
 /tmp/

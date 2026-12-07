@@ -65,8 +65,21 @@ def _seed_dict(request: InvestigateRequest) -> Optional[dict[str, Any]]:
 
 def _scope_dict(request: InvestigateRequest) -> Optional[dict[str, Any]]:
     scope: dict[str, Any] = {}
-    if request.allow_domains:
-        scope["allow_domains"] = [d.strip() for d in request.allow_domains if d.strip()]
+    for field_name in (
+        "allow_domains",
+        "deny_domains",
+        "allow_ips",
+        "allow_cidrs",
+        "deny_cidrs",
+        "allow_asns",
+        "deny_urls",
+        "allow_entities",
+        "deny_entities",
+    ):
+        raw_values = getattr(request, field_name, None) or []
+        cleaned = [str(v).strip() for v in raw_values if str(v).strip()]
+        if cleaned:
+            scope[field_name] = cleaned
     if request.allow_active_recon:
         scope["allow_active_recon"] = True
     if request.allow_authorized_tools:

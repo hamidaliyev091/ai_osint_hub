@@ -14,9 +14,7 @@ Security invariants:
 
 from __future__ import annotations
 
-import json
 import os
-import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +28,7 @@ from hub.ai.models import (
     AIStatusReport,
 )
 from hub.security.redaction import masked_preview, register_secret, unregister_secret
+from hub.security.vault import VaultError, read_encrypted_json, write_encrypted_json
 
 _LOCK = threading.RLock()
 _REGISTERED_AI_SECRETS: dict[str, str] = {}
@@ -65,18 +64,7 @@ def _parse_bool(raw: Any) -> bool | None:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
+    write_encrypted_json(path, payload, purpose="ai_config", home_dir=path.parent)
 
 
 def _read_config_file() -> dict[str, Any]:
@@ -84,7 +72,9 @@ def _read_config_file() -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_encrypted_json(path, purpose="ai_config", home_dir=path.parent)
+    except VaultError:
+        raise
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):

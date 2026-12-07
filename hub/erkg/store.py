@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS claim_artifacts (
     claim_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
     source_tool TEXT NOT NULL,
+    upstream_origin TEXT NOT NULL DEFAULT '',
     snippet TEXT NOT NULL DEFAULT '',
     direct INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (claim_id, artifact_id, source_tool)
@@ -265,6 +266,7 @@ class ERKGStore:
                 ("resolved_at", "TEXT"),
             ),
             "execution_ledger": (("lease_expires_at", "TEXT"),),
+            "claim_artifacts": (("upstream_origin", "TEXT NOT NULL DEFAULT ''"),),
         }
         for table, columns in migrations.items():
             existing = {
@@ -688,8 +690,8 @@ class ERKGStore:
                         target_cid = existing_ident["claim_id"]
                         self._write(
                             """INSERT OR IGNORE INTO claim_artifacts
-                               (claim_id, artifact_id, source_tool, snippet, direct)
-                               SELECT ?, artifact_id, source_tool, snippet, direct
+                               (claim_id, artifact_id, source_tool, upstream_origin, snippet, direct)
+                               SELECT ?, artifact_id, source_tool, upstream_origin, snippet, direct
                                FROM claim_artifacts WHERE claim_id=?""",
                             (target_cid, cid),
                         )
@@ -706,8 +708,8 @@ class ERKGStore:
                     target_cid = existing["claim_id"]
                     self._write(
                         """INSERT OR IGNORE INTO claim_artifacts
-                           (claim_id, artifact_id, source_tool, snippet, direct)
-                           SELECT ?, artifact_id, source_tool, snippet, direct
+                           (claim_id, artifact_id, source_tool, upstream_origin, snippet, direct)
+                           SELECT ?, artifact_id, source_tool, upstream_origin, snippet, direct
                            FROM claim_artifacts WHERE claim_id=?""",
                         (target_cid, cid),
                     )
@@ -845,6 +847,7 @@ class ERKGStore:
                      object_literal: Any = _UNSET,
                      artifact_id: Optional[str] = None,
                      source_tool: str = "seed",
+                     upstream_origin: str = "",
                      timestamp: Optional[str] = None,
                      direct: bool = True,
                      snippet: str = "",
@@ -866,9 +869,9 @@ class ERKGStore:
             if artifact_id:
                 self._write(
                     """INSERT OR IGNORE INTO claim_artifacts
-                       (claim_id, artifact_id, source_tool, snippet, direct)
-                       VALUES (?,?,?,?,?)""",
-                    (claim_id, artifact_id, source_tool, snippet[:2000], int(direct)),
+                       (claim_id, artifact_id, source_tool, upstream_origin, snippet, direct)
+                       VALUES (?,?,?,?,?,?)""",
+                    (claim_id, artifact_id, source_tool, upstream_origin, snippet[:2000], int(direct)),
                 )
             self._recompute_claim(claim_id)
             return self.get_claim(claim_id)  # type: ignore[return-value]
@@ -889,6 +892,7 @@ class ERKGStore:
         if artifact_id is not None:
             sources = [ClaimSource(
                 source_tool=source_tool,
+                upstream_origin=upstream_origin,
                 reliability=(confidence_hint if confidence_hint is not None
                              else epistemic.reliability_for_tool(source_tool)),
                 artifact_id=artifact_id,
@@ -899,6 +903,7 @@ class ERKGStore:
             sources,
             hypothesis_confidence=confidence_hint or epistemic.HYPOTHESIS_CONFIDENCE,
         )
+        deduped = epistemic.unique_sources([s for s in sources if s.artifact_id])
         self._write(
             """INSERT OR IGNORE INTO claims
                (claim_id, investigation_id, subject_id, predicate, object_id, object_literal,
@@ -907,15 +912,16 @@ class ERKGStore:
             (
                 claim_id, investigation_id, subject_id, predicate, object_id, literal_json,
                 status.value, confidence,
-                canonical_json([s.source_tool for s in sources if s.artifact_id]),
+                canonical_json(sorted({s.source_tool for s in deduped.values()})),
                 timestamp, timestamp, int(direct),
             ),
         )
         if artifact_id:
             self._write(
                 """INSERT OR IGNORE INTO claim_artifacts
-                   (claim_id, artifact_id, source_tool, snippet, direct) VALUES (?,?,?,?,?)""",
-                (claim_id, artifact_id, source_tool, snippet[:2000], int(direct)),
+                   (claim_id, artifact_id, source_tool, upstream_origin, snippet, direct)
+                   VALUES (?,?,?,?,?,?)""",
+                (claim_id, artifact_id, source_tool, upstream_origin, snippet[:2000], int(direct)),
             )
         if conflict is not None:
             self._mark_contradiction(investigation_id, subject_id, predicate,
@@ -1009,12 +1015,13 @@ class ERKGStore:
             hypothesis_confidence=claim_row["confidence"] if hypothesis else 0.30,
         )
         direct_flag = int(any(s.direct for s in sources)) if sources else int(claim_row["direct"])
+        deduped = epistemic.unique_sources(sources)
         self._write(
             """UPDATE claims SET status=?, confidence=?, independent_sources_json=?,
                direct=?, updated_at=? WHERE claim_id=?""",
             (
                 status.value, confidence,
-                canonical_json(sorted({s.source_tool for s in sources})),
+                canonical_json(sorted({s.source_tool for s in deduped.values()})),
                 direct_flag, utc_now(), claim_id,
             ),
         )
@@ -1093,6 +1100,7 @@ class ERKGStore:
         for row in rows:
             sources.append(ClaimSource(
                 source_tool=row["source_tool"],
+                upstream_origin=row["upstream_origin"] if "upstream_origin" in row.keys() else "",
                 reliability=epistemic.reliability_for_tool(row["source_tool"]),
                 artifact_id=row["artifact_id"],
                 direct=bool(row["direct"]),

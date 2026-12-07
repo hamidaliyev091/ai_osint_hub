@@ -9,9 +9,6 @@ Provisioning strategy (all real installs, no mocked tools):
 3. Provision native binaries: download the official phoneinfoga release into the
    managed bin dir; install ``whatweb`` / ``hashcat`` / ``hydra`` inside the WSL2
    distro when the Windows host lacks them (the locator bridges to WSL).
-4. Only if a tool still cannot be resolved, install a managed shell-free wrapper
-   launcher from :mod:`hub.toolchain.wrappers` (real httpx implementations for
-   upstream packages that cannot run on a supported interpreter).
 
 Only tools that are *not already resolvable* are touched, so repeated runs are
 fast and safe.
@@ -40,9 +37,7 @@ PYTHON_TOOL_SPECS: dict[str, str] = {
     "holehe": "holehe",
     "maigret": "maigret",
     "h8mail": "h8mail",
-    "sherlock": "sherlock-project",
     "ghunt": "ghunt",
-    # snscrape is now a python-native builtin collector (no pip CLI needed).
 }
 HARVESTER_SPEC = "git+https://github.com/laramies/theHarvester.git@4.11.1"
 PHONEINFOGA_RELEASE = ("https://api.github.com/repos/sundowndev/phoneinfoga/"
@@ -286,8 +281,7 @@ def provision_toolchain() -> dict[str, Any]:
     def resolved(tool_id: str) -> locator.ResolvedTool:
         capability = capabilities.get_tool(tool_id)
         binary = capability.invocation.binary if capability else tool_id
-        return locator.resolve_tool(tool_id, binary, force=True,
-                                    allow_wrappers=False)
+        return locator.resolve_tool(tool_id, binary, force=True)
 
     # ── 1. python OSINT CLIs in the primary managed venv ─────────────
     primary_python: Optional[Path] = None
@@ -365,8 +359,7 @@ def provision_toolchain() -> dict[str, Any]:
         if capability.invocation.kind == "builtin":
             continue
         if resolved(tool_id).available or locator.resolve_tool(
-                tool_id, capability.invocation.binary, force=True,
-                allow_wrappers=False).available:
+                tool_id, capability.invocation.binary, force=True).available:
             continue
         _record_missing_tool(tool_id, report)
 

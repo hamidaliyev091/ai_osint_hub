@@ -47,6 +47,8 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
                 continue
             host = normalize_domain(str(obj.get("host") or obj.get("subdomain") or ""))
             source = str(obj.get("source") or "").strip()
+            if not source and isinstance(obj.get("sources"), list) and obj["sources"]:
+                source = str(obj["sources"][0] or "").strip()
             if obj.get("input"):
                 input_domain = normalize_domain(str(obj.get("input")))
         else:
@@ -72,6 +74,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
                 metadata=meta,
                 evidence=evidence,
                 attributes={"discovery_source": source} if source else {},
+                upstream_origin=source,
             )
         )
         if input_domain and host != input_domain and host.endswith(f".{input_domain}"):
@@ -84,6 +87,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
                     object_value=input_domain,
                     confidence=0.85,
                     evidence=evidence,
+                    upstream_origin=source,
                 )
             )
 

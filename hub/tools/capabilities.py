@@ -759,29 +759,17 @@ def _install_default_registry() -> None:
         invocation=InvocationSpec(
             kind="binary", binary="theHarvester",
             cli_map={"domain": "-d"},
-            # Multi-source passive engines supported out-of-the-box by theHarvester 4.11.1.
-            extra_flags=["-b", "crtsh,hackertarget,rapiddns,subdomaincenter,urlscan", "-q"],
+            # Multi-source passive engines supported out-of-the-box by theHarvester 4.11.1
+            # (crtsh excluded to prevent untagged crt.sh mirror amplification).
+            extra_flags=["-b", "hackertarget,rapiddns,subdomaincenter,urlscan", "-q"],
             api_key_envs=["GOOGLE_API_KEY", "GOOGLE_CX"],
             env={"USERPROFILE": "{tool_home}", "HOME": "{tool_home}"},
         ),
         parser_ref=_legacy("theharvester"),
         invocation_verified=True,
         notes=("argv verified on theHarvester 4.11.1 (Python 3.14 managed venv): "
-               "theHarvester -d <domain> -b crtsh,hackertarget,rapiddns,subdomaincenter,urlscan -q. "
+               "theHarvester -d <domain> -b hackertarget,rapiddns,subdomaincenter,urlscan -q. "
                "Config/state redirected via USERPROFILE={tool_home}."),
-    ))
-    register(_cap(
-        tool_id="sherlock", display_name="Sherlock Username Search",
-        description="Search a username across ~400 social platforms using the Sherlock CLI.",
-        accepted_entity_types=[EntityType.USERNAME],
-        produced_entity_types=[EntityType.SOCIAL_PROFILE, EntityType.SERVICE],
-        execution_mode=ExecutionMode.PASSIVE,
-        parameters={"username": _param("username", format_="username")},
-        timeout_sec=180, rate_limit_rps=0.5, reliability=0.80, prior_yield=0.70,
-        invocation=InvocationSpec(kind="binary", binary="sherlock", cli_map={"username": None},
-                                  extra_flags=["--no-color", "--print-found"]),
-        parser_ref=_legacy("sherlock"),
-        invocation_verified=False, notes="Binary absent on this host.",
     ))
     register(_cap(
         tool_id="ghunt", display_name="GHunt Google Account OSINT",
@@ -814,24 +802,6 @@ def _install_default_registry() -> None:
                                   prefix_args=["scan"]),
         parser_ref=_legacy("phoneinfoga"),
         invocation_verified=False, notes="Binary absent on this host.",
-    ))
-    register(_cap(
-        tool_id="snscrape", display_name="Native Social/Dev Profile Probe",
-        description=("Python-native public profile probe (GitLab, Reddit, Keybase, "
-                     "HackerNews, Lichess, Chess.com, Dev.to, Mastodon, Medium) — "
-                     "replaces the broken upstream snscrape Twitter/X CLI."),
-        accepted_entity_types=[EntityType.USERNAME],
-        produced_entity_types=[EntityType.SOCIAL_PROFILE, EntityType.URL],
-        execution_mode=ExecutionMode.PASSIVE,
-        parameters={"username": _param("username", format_="username")},
-        timeout_sec=45, rate_limit_rps=0.5, reliability=0.65, prior_yield=0.60,
-        invocation=InvocationSpec(
-            kind="builtin", builtin_ref="hub.tools.builtin.snscrape:collect"),
-        parser_ref=_legacy("snscrape"),
-        invocation_verified=True,
-        notes=("Zero-auth httpx probes of public platform APIs; always exits 0 "
-               "and emits JSONL matching the snscrape parser. Upstream snscrape "
-               "CLI is no longer invoked (Twitter/X guest tokens removed → exit 2)."),
     ))
     # ── Active reconnaissance ───────────────────────────────────────
     register(_cap(
@@ -866,27 +836,6 @@ def _install_default_registry() -> None:
         invocation_verified=True,
         notes=("argv verified on amass v4.2.0: amass enum -passive -d <domain> -timeout 2. "
                "Runs in passive mode without sending direct packets to the target."),
-    ))
-    register(_cap(
-        tool_id="gobuster", display_name="Gobuster Directory Buster",
-        description="Enumerate web directories/files against an in-scope URL.",
-        accepted_entity_types=[EntityType.URL, EntityType.DOMAIN],
-        produced_entity_types=[EntityType.URL],
-        execution_mode=ExecutionMode.ACTIVE_RECON,
-        touches_target=True,
-        impact_level=ImpactLevel.ACTIVE_SCAN,
-        parameters={
-            "url": _param("url", format_="url", cli_flag="-u"),
-            "wordlist": _param("wordlist", required=False, cli_flag="-w",
-                               description="Path to wordlist (defaults to built-in common_web.txt)"),
-        },
-        timeout_sec=300, rate_limit_rps=0.1, reliability=0.70, prior_yield=0.35,
-        invocation=InvocationSpec(kind="binary", binary="gobuster", cli_map={"url": "-u", "wordlist": "-w"},
-                                  prefix_args=["dir"],
-                                  extra_flags=["-q", "--no-error"]),
-        parser_ref=_legacy("gobuster"),
-        invocation_verified=True,
-        notes="Uses explicit wordlist or bundled static/wordlists/common_web.txt fallback.",
     ))
     register(_cap(
         tool_id="whatweb", display_name="WhatWeb Technology Fingerprinter",
@@ -1279,7 +1228,7 @@ def _install_default_registry() -> None:
     ))
 
     # ══════════════════════════════════════════════════════════════
-    # v2.2.0 Red Team & Visual Expansion — 4 real capabilities (36 total)
+    # v2.2.0 Red Team & Visual Expansion — 4 real capabilities (33 clean base total)
     # ══════════════════════════════════════════════════════════════
     register(_cap(
         tool_id="subfinder", display_name="Subfinder Passive Subdomain Enumerator",

@@ -23,8 +23,26 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from hub.models import EdgeType, Entity, EntityType, sha256_text
 
-# ── Public suffix subset used to decide Domain vs Subdomain ─────────────
-_MULTI_LABEL_SUFFIXES = {
+# ── Public suffix handling used to decide Domain vs Subdomain ────────────
+_EXTRA_CLOUD_PUBLIC_SUFFIXES = frozenset({
+    "pages.dev", "vercel.app", "netlify.app", "workers.dev", "fly.dev",
+    "onrender.com", "railway.app", "r2.dev", "web.app", "firebaseapp.com",
+    "run.app", "storage.googleapis.com", "blob.core.windows.net",
+    "gitlab.io", "cloudfront.net", "fastly.net", "myshopify.com",
+    "readthedocs.io", "bitbucket.io", "github.io", "azurewebsites.net",
+    "herokuapp.com", "s3.amazonaws.com",
+})
+_S3_REGION_SUFFIX_RE = re.compile(r"^s3[.-][a-z0-9-]+\.amazonaws\.com$", re.IGNORECASE)
+
+try:
+    import publicsuffix2 as _publicsuffix2
+
+    _PSL = _publicsuffix2.PublicSuffixList()
+except Exception:  # pragma: no cover - fallback active if package missing
+    _PSL = None
+
+# Offline fallback subset if publicsuffix2 is unavailable.
+_FALLBACK_MULTI_LABEL_SUFFIXES = {
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
     "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.in",
     "com.cn", "com.tr", "com.az", "co.az", "com.ua", "co.za", "com.sg",
@@ -47,7 +65,7 @@ def _is_multi_label_suffix(labels: list[str]) -> bool:
     if len(labels) < 2:
         return False
     suffix = ".".join(labels[-2:]).lower()
-    if suffix in _MULTI_LABEL_SUFFIXES:
+    if suffix in _FALLBACK_MULTI_LABEL_SUFFIXES:
         return True
     first, last = labels[-2].lower(), labels[-1].lower()
     return (first in _CC_SECOND_LEVEL_LABELS and len(last) == 2
@@ -469,6 +487,18 @@ def split_hostname(hostname: str) -> Optional[tuple[str, str, bool]]:
     labels = host.split(".")
     if len(labels) < 2 or any(not label for label in labels):
         return None
+    if host in _EXTRA_CLOUD_PUBLIC_SUFFIXES or _S3_REGION_SUFFIX_RE.match(host):
+        return host, host, False
+    for idx in range(1, len(labels) - 1):
+        tail = ".".join(labels[idx:])
+        if tail in _EXTRA_CLOUD_PUBLIC_SUFFIXES or _S3_REGION_SUFFIX_RE.match(tail):
+            suffix_labels = len(labels) - idx
+            registrable = ".".join(labels[-(suffix_labels + 1):])
+            return host, registrable, host != registrable
+    if _PSL is not None:
+        sld = _PSL.get_sld(host, strict=True)
+        if sld and "." in sld:
+            return host, sld, host != sld
     suffix_len = 2 if _is_multi_label_suffix(labels) else 1
     if len(labels) <= suffix_len + 1:
         return host, host, False

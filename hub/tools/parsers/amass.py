@@ -148,7 +148,8 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
     seen_relations: set[tuple[str, str, str]] = set()
 
     def add_entity(entity_type: EntityType, value: str, evidence: str,
-                   confidence: float, metadata: Optional[dict] = None) -> bool:
+                   confidence: float, metadata: Optional[dict] = None,
+                   upstream_origin: str = "") -> bool:
         key = (entity_type.value, value.lower())
         if key in seen_entities:
             return False
@@ -159,12 +160,14 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             confidence=confidence,
             metadata=metadata or {},
             evidence=evidence,
+            upstream_origin=upstream_origin,
         ))
         return True
 
     def add_relation(s_type: EntityType, s_value: str, predicate: EdgeType,
                      o_type: EntityType, o_value: str, evidence: str,
-                     confidence: float, metadata: Optional[dict] = None) -> None:
+                     confidence: float, metadata: Optional[dict] = None,
+                     upstream_origin: str = "") -> None:
         key = (predicate.value, s_value.lower(), o_value.lower())
         if key in seen_relations:
             return
@@ -178,10 +181,12 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             confidence=confidence,
             evidence=evidence,
             metadata=metadata or {},
+            upstream_origin=upstream_origin,
         ))
 
     def add_host(name: str, parent: str, evidence: str,
-                 metadata: Optional[dict] = None) -> tuple[str, bool, str]:
+                 metadata: Optional[dict] = None,
+                 upstream_origin: str = "") -> tuple[str, bool, str]:
         raw = name.strip().lower().rstrip(".")
         if not _HOST_RE.match(raw):
             return "", False, ""
@@ -207,10 +212,11 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
         host_metadata = dict(metadata or {})
         if parent:
             host_metadata["parent_domain"] = parent
-        add_entity(entity_type, name, evidence, 0.85, host_metadata)
+        add_entity(entity_type, name, evidence, 0.85, host_metadata, upstream_origin=upstream_origin)
         if is_subdomain:
             add_relation(EntityType.SUBDOMAIN, name, EdgeType.SUBDOMAIN_OF,
-                         EntityType.DOMAIN, parent, evidence, 0.85)
+                         EntityType.DOMAIN, parent, evidence, 0.85,
+                         upstream_origin=upstream_origin)
         return name, is_subdomain, parent
 
     for line in text.splitlines():
@@ -239,10 +245,12 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             continue
         metadata = {"source": "amass_json"}
         sources = [str(item) for item in (record.get("sources") or []) if item]
+        origin = sources[0].strip().lower() if len(sources) == 1 else ""
         if sources:
             metadata["sources"] = sources
         hostname, is_subdomain, parent = add_host(
-            name, str(record.get("domain") or "").strip(), stripped, metadata)
+            name, str(record.get("domain") or "").strip(), stripped, metadata,
+            upstream_origin=origin)
         if not hostname:
             continue
         addresses = record.get("addresses") or []

@@ -39,14 +39,14 @@ _FAST_DOMAIN_TOOLS = frozenset({
 })
 #: Fastest yields for initial domain resolution/certificate coverage.
 _PRIORITY_DOMAIN_TOOLS = frozenset({"dns_lookup", "virustotal_lookup", "tls_cert"})
-#: High-precision username search tools that should precede broad snscrape probes.
-_USERNAME_PRIORITY_TOOLS = frozenset({"sherlock", "maigret"})
+#: High-precision username search tools prioritized on seed handles.
+_USERNAME_PRIORITY_TOOLS = frozenset({"maigret"})
 #: Infrastructure-corroboration pivots once a seed domain resolves to an IP.
 _INFRA_IP_TOOLS = frozenset({"shodan_lookup", "censys_lookup", "asn_bgp_lookup", "nmap"})
 _INFRA_DOMAIN_TOOLS = frozenset({"rdap_lookup", "http_headers", "favicon_hash"})
 #: Authorized active reconnaissance / vulnerability tools elevated in DEEP profile.
 _DEEP_ACTIVE_TOOLS = frozenset({
-    "nmap", "whatweb", "gobuster", "nuclei_scan", "ffuf_fuzz",
+    "nmap", "whatweb", "nuclei_scan", "ffuf_fuzz",
 })
 
 
@@ -357,8 +357,8 @@ class PivotScorer:
             elif is_seed:
                 tier = 0          # user-provided seeds always rank first
                 attempt_rank = seed_attempt_counts.get(candidate.entity_id, 0)
-                # Every seed username must be scanned by sherlock/maigret before
-                # broad github/snscrape probes on that same seed.
+                # Every seed username must be scanned by priority username tools
+                # before broad GitHub probes on that same seed.
                 seed_entity = graph.entities.get(candidate.entity_id)
                 if (seed_entity is not None
                         and seed_entity.type == EntityType.USERNAME
@@ -453,7 +453,7 @@ class PivotScorer:
             score += 0.22
         if deep_recon:
             score += 0.18
-        # sherlock/maigret already outrank snscrape by prior yield; no extra
+        # maigret already leads username pivots by prior yield; no extra
         # score inflation here (keeps an explicit high min_pivot_threshold usable).
         rationale_parts = []
         if signal.is_user_seed:

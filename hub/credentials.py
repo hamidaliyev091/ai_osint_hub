@@ -18,7 +18,6 @@ Providers:
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 import threading
@@ -33,6 +32,7 @@ from hub.security.redaction import (
     redact,
     register_secret,
 )
+from hub.security.vault import VaultError, read_encrypted_json, write_encrypted_json
 
 # ── status constants ────────────────────────────────────────────────────
 CONFIGURED = "CONFIGURED"
@@ -152,12 +152,20 @@ def vault_path() -> Path:
     return (base / "credentials.json").resolve()
 
 
+def _harvester_sync_enabled() -> bool:
+    return os.environ.get("AI_OSINT_HUB_SYNC_HARVESTER_KEYS", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _read_vault() -> dict[str, dict[str, str]]:
     path = vault_path()
     if not path.is_file():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = read_encrypted_json(path, purpose="credentials", home_dir=path.parent)
+    except VaultError:
+        raise
     except (OSError, ValueError):
         return {}
     providers = raw.get("providers") if isinstance(raw, dict) else None
@@ -215,7 +223,7 @@ def load_credentials(*, force: bool = False, sync_config: bool = False
             values = _merge_values(_read_vault())
             _CACHE = values
         _register_redaction(values)
-    if sync_config:
+    if sync_config and _harvester_sync_enabled():
         try:
             sync_theharvester_config()
         except OSError:
@@ -343,14 +351,7 @@ def masked_secret(provider: str, field_name: str = "") -> str:
 
 # ── updates ────────────────────────────────────────────────────────────
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600 where supported
-    except OSError:
-        pass
-    os.replace(tmp, path)
+    write_encrypted_json(path, payload, purpose="credentials", home_dir=path.parent)
 
 
 def save_provider(provider: str, values: dict[str, str], *,
@@ -376,7 +377,7 @@ def save_provider(provider: str, values: dict[str, str], *,
     }
     _atomic_write_json(vault_path(), payload)
     reload_credentials(sync_config=False)
-    if sync_config:
+    if sync_config and _harvester_sync_enabled():
         try:
             sync_theharvester_config()
         except OSError:
@@ -421,7 +422,7 @@ def configure_from_mapping(data: dict[str, Any], *,
         if values:
             saved[provider] = save_provider(provider, values,
                                             sync_config=False)
-    if saved and sync_config:
+    if saved and sync_config and _harvester_sync_enabled():
         try:
             sync_theharvester_config()
         except OSError:
@@ -445,7 +446,7 @@ def delete_provider(provider: str, *, sync_config: bool = True) -> dict[str, Any
     _atomic_write_json(vault_path(), payload)
     clear_secrets(key)
     reload_credentials(sync_config=False)
-    if sync_config:
+    if sync_config and _harvester_sync_enabled():
         try:
             sync_theharvester_config()
         except OSError:

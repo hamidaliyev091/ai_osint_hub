@@ -20,7 +20,6 @@ from hub.tools import capabilities
 from hub.tools.builtin import darkweb_ahmia, github_osint
 from hub.tools.parsers import github_osint as github_parser
 from hub.tools.parsers.darkweb_ahmia import parse as parse_ahmia
-from hub.tools.parsers.sherlock import parse as parse_sherlock
 from tests import support
 from tests.mock_tools import MockRunner, empty_output, parse_mock
 from tests.test_api_collectors_phase10 import (
@@ -42,7 +41,7 @@ SELFTEST_RAW = "Kamran Mammadov studies in baku technical institute 18 years old
 
 
 # ════════════════════════════════════════════════════════════════════════
-# 1. Global USERNAME guard + Sherlock soft-404 additions
+# 1. Global USERNAME guard
 # ════════════════════════════════════════════════════════════════════════
 
 class TestUsernameGuard:
@@ -58,13 +57,13 @@ class TestUsernameGuard:
 
         store = store_factory()
         support.bootstrap(store)
-        artifact = support.artifact(store, "sherlock")
+        artifact = support.artifact(store, "maigret")
         EvidenceIngestor(store).ingest(
             support.DEFAULT_INV,
             ParseOutput(entities=[EntityCandidate(
                 type=EntityType.USERNAME,
                 value="kamranmammadov01@example.com", confidence=0.8)]),
-            artifact_id=artifact, tool_id="sherlock", accepted_types=[],
+            artifact_id=artifact, tool_id="maigret", accepted_types=[],
             timestamp=support.utc_now())
         usernames = [entity.canonical_value for entity in
                      store.list_entities(support.DEFAULT_INV,
@@ -73,25 +72,6 @@ class TestUsernameGuard:
         assert any("@" in entity.canonical_value for entity in
                    store.list_entities(support.DEFAULT_INV,
                                        types=[EntityType.EMAIL]))
-
-    def test_sherlock_soft404_expansion_and_root_urls(self):
-        raw = (
-            "[+] Hudson Rock: https://cavalier.hudsonrock.com/search-by-username\n"
-            "[+] AniWorld: https://aniworld.to/user/ali\n"
-            "[+] OMG.LOL: https://omg.lol/ali\n"
-            "[+] Giphy: https://giphy.com/ali\n"
-            "[+] Discord: https://discord.com\n"
-            "[+] GitHub: https://github.com/ali\n"
-        )
-        out = parse_sherlock(raw, "ali")
-        profiles = {entity.value for entity in out.entities
-                    if entity.type is EntityType.SOCIAL_PROFILE}
-        services = {entity.value for entity in out.entities
-                    if entity.type is EntityType.SERVICE}
-        assert profiles == {"https://github.com/ali"}
-        assert services == {"github"}
-        assert not any("search-by-username" in value.lower()
-                       for entity in out.entities for value in [entity.value])
 
     def test_maigret_no_recursion_flag(self):
         cap = capabilities.get_tool("maigret")

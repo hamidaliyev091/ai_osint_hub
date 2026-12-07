@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl
-from pathlib import Path
 
 from hub.models import (
     EntityType,
@@ -25,7 +24,6 @@ from hub.tools.parsers import (
     maigret as maigret_parser,
     nuclei_scan as nuclei_parser,
     reverse_image_search as rev_parser,
-    sherlock as sherlock_parser,
     subfinder as subfinder_parser,
     tls_cert as tls_parser,
 )
@@ -33,9 +31,9 @@ from hub.tools.runtime import RunContext, ToolRuntime
 
 
 class TestRedTeamParsersAndRegistry:
-    def test_36_capabilities_and_operational_classification(self):
+    def test_33_capabilities_and_operational_classification(self):
         caps = {c.tool_id: c for c in capabilities.all_capabilities()}
-        assert len(caps) == 36
+        assert len(caps) == 33
         assert caps["amass"].execution_mode == ExecutionMode.PASSIVE
         assert caps["amass"].touches_target is False
         assert caps["subfinder"].execution_mode == ExecutionMode.PASSIVE
@@ -134,11 +132,6 @@ class TestRedTeamParsersAndRegistry:
                     entity_id="domain:example.com",
                     scope=scope,
                 )
-                res_gob = await rt.run(
-                    capabilities.get_tool("gobuster"),
-                    {"url": "https://example.com"},
-                    ctx,
-                )
                 res_ffuf = await rt.run(
                     capabilities.get_tool("ffuf_fuzz"),
                     {"url": "https://example.com"},
@@ -154,19 +147,16 @@ class TestRedTeamParsersAndRegistry:
                     {"target": "https://example.com"},
                     ctx,
                 )
-                return res_gob, res_ffuf, res_hc, res_nuc
+                return res_ffuf, res_hc, res_nuc
             finally:
                 await rt.aclose()
 
-        r_gob, r_ffuf, r_hc, r_nuc = asyncio.run(_drive())
-        assert r_gob.status == ExecutionStatus.SUCCESS, (r_gob.error_code, r_gob.error_message)
+        r_ffuf, r_hc, r_nuc = asyncio.run(_drive())
         assert r_ffuf.status == ExecutionStatus.SUCCESS, (r_ffuf.error_code, r_ffuf.error_message)
         assert r_hc.status == ExecutionStatus.SUCCESS, (r_hc.error_code, r_hc.error_message)
         assert r_nuc.status == ExecutionStatus.SUCCESS, (r_nuc.error_code, r_nuc.error_message)
 
-        gob_argv, ffuf_argv, hc_argv, nuc_argv = spawned_calls
-        assert "-w" in gob_argv and gob_argv[gob_argv.index("-w") + 1].endswith("common_web.txt")
-        assert Path(gob_argv[gob_argv.index("-w") + 1]).is_file()
+        ffuf_argv, hc_argv, nuc_argv = spawned_calls
         assert "-u" in ffuf_argv and ffuf_argv[ffuf_argv.index("-u") + 1].endswith("/FUZZ")
         assert "-w" in ffuf_argv and ffuf_argv[ffuf_argv.index("-w") + 1].endswith("common_web.txt")
         # hashcat received a real file path argument, not raw non-existent path error.
@@ -299,25 +289,7 @@ class TestOsintDepthUpgrades:
         assert loaded["verified"] is False
         assert loaded["subjectAltName"] == [["DNS", "selfsigned.example.com"]]
 
-    def test_sherlock_and_maigret_query_and_subpath_matching(self):
-        sh_out = sherlock_parser.parse(
-            "\n".join(
-                [
-                    "[+] Forum: https://forum.example.org/profile.php?id=alice",
-                    "[+] Community: https://reddit.com/u/alice/overview",
-                    "[+] BadAbout: https://site.com/about",
-                    "[+] BadMembers: https://site.com/members",
-                    "[+] BadLogin: https://site.com/login",
-                ]
-            ),
-            "alice",
-        )
-        sh_urls = {e.value for e in sh_out.entities if e.type == EntityType.SOCIAL_PROFILE}
-        assert sh_urls == {
-            "https://forum.example.org/profile.php?id=alice",
-            "https://reddit.com/u/alice/overview",
-        }
-
+    def test_maigret_query_and_subpath_matching(self):
         mg_json = json.dumps(
             {
                 "ForumQ": {"status": {"is_claimed": True}, "url_user": "https://forum.example.org/users?user=alice"},

@@ -207,12 +207,12 @@ def seed_demo_case(
             "Email: e.vance@aurora-meridian.example | Domain: aurora-meridian.example\n"
             "Infrastructure: git.aurora-meridian.example -> 198.51.100.42 (AS64501 Aurora Transit)\n",
         ),
-        "sherlock": (
-            "001_sherlock.txt",
+        "gravatar_lookup": (
+            "001_gravatar_lookup.txt",
             "2026-11-20T09:00:18+00:00",
             "[+] GitHub: https://github.com/evance-sec\n"
             "[+] GitLab: https://gitlab.com/evance-sec\n"
-            "[*] Handle evance-sec verified on github (synthetic)\n",
+            "[*] Handle evance-sec verified on gravatar/github (synthetic)\n",
         ),
         "maigret": (
             "002_maigret.json",
@@ -485,7 +485,7 @@ def seed_demo_case(
                 DEMO_TARGET_ID,
                 EntityType.SOCIAL_PROFILE,
                 "https://github.com/evance-sec",
-                artifact_id=artifacts["sherlock"].artifact_id,
+                artifact_id=artifacts["gravatar_lookup"].artifact_id,
                 timestamp="2026-11-20T09:00:18+00:00",
                 metadata={"platform": "github", "synthetic": True},
             )
@@ -702,7 +702,7 @@ def seed_demo_case(
                 person.entity_id,
                 "HAS_USERNAME",
                 obj_id=handle_primary.entity_id,
-                tools=("github_osint", "pgp_keyserver", "sherlock"),
+                tools=("github_osint", "pgp_keyserver", "gravatar_lookup"),
                 snippet="Elena Vance attributed to handle evance-sec",
             )
             _add_corroborated(
@@ -716,14 +716,14 @@ def seed_demo_case(
                 handle_primary.entity_id,
                 "REGISTERED_ON",
                 obj_id=service_gh.entity_id,
-                tools=("sherlock", "maigret", "github_osint"),
+                tools=("gravatar_lookup", "maigret", "github_osint"),
                 snippet="Account evance-sec active on GitHub",
             )
             _add_corroborated(
                 profile.entity_id,
                 "HAS_USERNAME",
                 obj_id=handle_primary.entity_id,
-                tools=("sherlock", "maigret", "github_osint"),
+                tools=("gravatar_lookup", "maigret", "github_osint"),
                 snippet="https://github.com/evance-sec -> evance-sec",
             )
             _add_corroborated(
@@ -939,7 +939,7 @@ def seed_demo_case(
 
             # Execution ledger records (tool runs + 1 empty collection gap)
             ledger_specs = [
-                (handle_primary.entity_id, "sherlock", ExecutionStatus.SUCCESS, None, 410),
+                (handle_primary.entity_id, "gravatar_lookup", ExecutionStatus.SUCCESS, None, 410),
                 (handle_primary.entity_id, "maigret", ExecutionStatus.SUCCESS, None, 620),
                 (handle_primary.entity_id, "github_osint", ExecutionStatus.SUCCESS, None, 285),
                 (email.entity_id, "holehe", ExecutionStatus.SUCCESS, None, 340),
@@ -985,7 +985,7 @@ def seed_demo_case(
             # Iteration records for timeline / telemetry completeness
             for idx, (ts, summary_note) in enumerate(
                 (
-                    ("2026-11-20T09:00:54+00:00", "Identity pivot across sherlock/maigret/github_osint"),
+                    ("2026-11-20T09:00:54+00:00", "Identity pivot across gravatar_lookup/maigret/github_osint"),
                     ("2026-11-20T09:02:24+00:00", "Email & infrastructure corroboration via holehe/dns/crtsh"),
                     ("2026-11-20T09:03:30+00:00", "ASN attribution, avatar forensics & contradiction logged"),
                 ),

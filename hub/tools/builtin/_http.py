@@ -15,15 +15,18 @@ This module only centralises the repetitive bits:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import ipaddress
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from hub.models import ErrorCode, ScopeConfig
-from hub.security.policy import assert_safe_host, url_in_scope
+from hub.security.policy import assert_safe_host, is_public_ip, resolve_safe_ips, url_in_scope
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
@@ -32,6 +35,7 @@ __all__ = [
     "MAX_JSON_BYTES",
     "REDIRECT_STATUSES",
     "MAX_REDIRECT_HOPS",
+    "_PinnedIPBackend",
     "FetchResult",
     "timeout_of",
     "make_client",
@@ -53,6 +57,80 @@ MAX_JSON_BYTES = 4 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECT_HOPS = 3
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+_PINNED_HOST_IPS: contextvars.ContextVar[dict[str, tuple[str, ...]] | None] = (
+    contextvars.ContextVar("_pinned_host_ips", default=None)
+)
+
+
+class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
+    """Wrap an httpcore AsyncNetworkBackend to connect strictly to SSRF-pinned IPs."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend):
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pins = _PINNED_HOST_IPS.get()
+        key = str(host or "").strip().lower().rstrip(".").strip("[]")
+        if pins and key in pins:
+            pinned_ips = pins[key]
+            last_exc: Exception | None = None
+            for ip in pinned_ips:
+                if not is_public_ip(ip):
+                    raise httpcore.ConnectError(f"pinned IP blocked as non-public: {ip!r}")
+                try:
+                    return await self._inner.connect_tcp(
+                        host=ip,
+                        port=port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except (OSError, httpcore.ConnectError) as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            raise httpcore.ConnectError(f"no pinned public IPs available for {host!r}")
+        return await self._inner.connect_tcp(
+            host=host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._inner.connect_unix_socket(
+            path=path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _ensure_pinned_transport(client: httpx.AsyncClient) -> bool:
+    """Install ``_PinnedIPBackend`` on real ``httpx.AsyncHTTPTransport`` pools."""
+    transport = getattr(client, "_transport", None)
+    if not isinstance(transport, httpx.AsyncHTTPTransport):
+        return False
+    pool = getattr(transport, "_pool", None)
+    backend = getattr(pool, "_network_backend", None)
+    if backend is None:
+        return False
+    if not isinstance(backend, _PinnedIPBackend):
+        pool._network_backend = _PinnedIPBackend(backend)
+    return True
 
 
 def timeout_of(timeout_sec: int) -> httpx.Timeout:
@@ -67,11 +145,13 @@ def make_client(*, timeout_sec: int, follow_redirects: bool = False,
     merged = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         merged.update({str(key): str(value) for key, value in headers.items()})
-    return httpx.AsyncClient(
+    client = httpx.AsyncClient(
         timeout=timeout_of(timeout_sec),
         follow_redirects=follow_redirects,
         headers=merged,
     )
+    _ensure_pinned_transport(client)
+    return client
 
 
 def extract_host(value: str) -> str:
@@ -167,6 +247,7 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
     """
     current = str(url or "").strip()
     hops: list[str] = []
+    is_real_transport = _ensure_pinned_transport(client)
     for hop in range(max_hops + 1):
         try:
             scheme = urlsplit(current).scheme.lower()
@@ -189,38 +270,59 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                 return FetchResult(url=current, hops=hops,
                                    error=f"scope guard blocked {current!r}: {scope_reason}",
                                    error_code=ErrorCode.SCOPE_BLOCKED)
-        safe, reason = await asyncio.to_thread(validate, host)
+        pinned_ips: list[str] = []
+        if validate is assert_safe_host:
+            safe, pinned_ips, reason = await asyncio.to_thread(resolve_safe_ips, host)
+        else:
+            safe, reason = await asyncio.to_thread(validate, host)
+            try:
+                ipaddress.ip_address(host.strip("[]"))
+                pinned_ips = [host.strip("[]")]
+            except ValueError:
+                pinned_ips = []
         if not safe:
             return FetchResult(url=current, hops=hops,
                                error=f"SSRF guard blocked host {host!r}: {reason}",
                                error_code=ErrorCode.SCOPE_BLOCKED)
+        pin_key = host.strip().lower().rstrip(".").strip("[]")
+        token = None
+        stream_kwargs: dict[str, Any] = {}
+        if is_real_transport and pinned_ips:
+            token = _PINNED_HOST_IPS.set({pin_key: tuple(pinned_ips)})
+            stream_kwargs["headers"] = {"Connection": "close"}
+            if scheme == "https":
+                stream_kwargs["extensions"] = {"sni_hostname": host}
         try:
-            async with client.stream("GET", current) as response:
-                status = int(response.status_code)
-                headers = header_map(response)
-                final_url = str(response.url)
-                location = headers.get("location", "")
-                if status in REDIRECT_STATUSES and location:
-                    if hop >= max_hops:
-                        return FetchResult(
-                            url=final_url, status_code=status, headers=headers, hops=hops,
-                            error=f"too many redirects (more than {max_hops})",
-                            error_code=ErrorCode.SPAWN_ERROR,
-                        )
-                    target = urljoin(final_url, location)
-                    if urlsplit(target).scheme.lower() not in _ALLOWED_SCHEMES:
-                        return FetchResult(
-                            url=final_url, status_code=status, headers=headers, hops=hops,
-                            error=f"refusing non-http redirect to {target!r}",
-                            error_code=ErrorCode.SCOPE_BLOCKED,
-                        )
-                    hops.append(target)
-                    current = target
-                    continue
-                body = await read_limited(response, max_bytes)
-                return FetchResult(url=final_url, status_code=status, headers=headers,
-                                   body=body, hops=hops,
-                                   truncated=len(body) >= max_bytes)
+            try:
+                async with client.stream("GET", current, **stream_kwargs) as response:
+                    status = int(response.status_code)
+                    headers = header_map(response)
+                    final_url = str(response.url)
+                    location = headers.get("location", "")
+                    if status in REDIRECT_STATUSES and location:
+                        if hop >= max_hops:
+                            return FetchResult(
+                                url=final_url, status_code=status, headers=headers, hops=hops,
+                                error=f"too many redirects (more than {max_hops})",
+                                error_code=ErrorCode.SPAWN_ERROR,
+                            )
+                        target = urljoin(final_url, location)
+                        if urlsplit(target).scheme.lower() not in _ALLOWED_SCHEMES:
+                            return FetchResult(
+                                url=final_url, status_code=status, headers=headers, hops=hops,
+                                error=f"refusing non-http redirect to {target!r}",
+                                error_code=ErrorCode.SCOPE_BLOCKED,
+                            )
+                        hops.append(target)
+                        current = target
+                        continue
+                    body = await read_limited(response, max_bytes)
+                    return FetchResult(url=final_url, status_code=status, headers=headers,
+                                       body=body, hops=hops,
+                                       truncated=len(body) >= max_bytes)
+            finally:
+                if token is not None:
+                    _PINNED_HOST_IPS.reset(token)
         except httpx.TimeoutException as exc:
             return FetchResult(url=current, hops=hops,
                                error=f"request timed out: {type(exc).__name__}: {exc}",

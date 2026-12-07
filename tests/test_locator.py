@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 from pathlib import Path
@@ -73,7 +72,7 @@ class TestManagedDirs:
         batch = isolated_locator["home_bin"] / "batchtool.cmd"
         batch.write_text("@echo off\n", encoding="utf-8")
         resolved = locator.resolve_tool("batchtool", "batchtool", force=True,
-                                        allow_wrappers=False, allow_wsl=False)
+                                        allow_wsl=False)
         assert resolved.available is False
 
 
@@ -96,42 +95,6 @@ class TestHostPath:
         resolved = locator.resolve_tool("scripttool", "scripttool", force=True)
         assert resolved.available is False
         assert "batch" in resolved.detail
-
-
-class TestWrapperLauncher:
-    def test_write_and_resolve_launcher(self, isolated_locator, monkeypatch):
-        monkeypatch.setattr(locator, "_module_importable", lambda module: True)
-        result = locator.write_wrapper_launcher(
-            "wraptool", module="hub.toolchain.wrappers.wraptool",
-            smoke_args=["--version"], display_name="Wrap Tool")
-        assert Path(result["descriptor"]).exists()
-        assert Path(result["python"]).exists()
-        assert Path(result["windows_cmd"]).exists()
-        descriptor = json.loads(Path(result["descriptor"]).read_text(encoding="utf-8"))
-        assert descriptor["kind"] == "python-module"
-        assert descriptor["module"] == "hub.toolchain.wrappers.wraptool"
-        resolved = locator.resolve_tool("wraptool", "wraptool", force=True)
-        assert resolved.available
-        assert resolved.source == "python-wrapper"
-        assert resolved.argv_prefix[1:] == ("-m", "hub.toolchain.wrappers.wraptool")
-        assert resolved.env_extra.get("PYTHONPATH")
-
-    def test_unsafe_launcher_module_refused(self, isolated_locator, monkeypatch):
-        monkeypatch.setattr(locator, "_module_importable", lambda module: True)
-        locator.home_bin().mkdir(parents=True, exist_ok=True)
-        (locator.wrapper_descriptor_path("evil")).write_text(json.dumps({
-            "kind": "python-module", "module": "os.system",
-        }), encoding="utf-8")
-        resolved = locator.resolve_tool("evil", "evil", force=True)
-        assert resolved.available is False
-        assert "refused" in resolved.detail
-
-    def test_remove_launcher(self, isolated_locator, monkeypatch):
-        monkeypatch.setattr(locator, "_module_importable", lambda module: True)
-        locator.write_wrapper_launcher("gone", module="hub.toolchain.wrappers.gone")
-        assert locator.resolve_tool("gone", "gone", force=True).available
-        locator.remove_wrapper_launcher("gone")
-        assert not locator.wrapper_descriptor_path("gone").exists()
 
 
 class TestWslBridge:
