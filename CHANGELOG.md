@@ -2,6 +2,28 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.0a1] — 2026-12-08
+
+Consultancy pilot build transforming AI OSINT Hub into an Open-Core platform (`Apache-2.0` core + commercial `ee/` namespace) while keeping `SCHEMA_VERSION = "2.0.0"` and `BUNDLE_FORMAT_VERSION = "2.0.0"` backward-compatible.
+
+### Added
+
+- **Stage 1 — Trust, Lineage & Scope Hardening (`hub/erkg/confidence.py`, `hub/security/vault.py`, `hub/security/policy.py`, `hub/tools/builtin/_http.py`):**
+  - Upstream-origin lineage deduplication (`canonical_upstream`) so mirrors of the same dataset never fabricate corroboration.
+  - Pre-connect IP pinning (`_PinnedIPBackend`) closing DNS-rebinding TOCTOU in `fetch_safe`, `allow_cidrs`/`deny_cidrs`/`allow_asns`/`deny_urls` across REST/MCP/CLI, and encrypted secret vault at rest (`hub/security/vault.py`).
+  - Pruned dead wrappers (`orchestrate.py`, `cooking.py`, `gobuster`, `sherlock`, `snscrape`) leaving a clean 33-tool base.
+- **Stage 2 — Signed RoE Envelopes & ProofPack v3 (`hub/security/signing.py`, `hub/security/roe.py`, `hub/bundle.py`):**
+  - Ed25519 signed `RoEEnvelope` with maintenance UTC windows, `profile_cap`, and server-pinned `AI_OSINT_HUB_ROE_TRUSTED_PUBKEY` enforcement (never overridden by REST/MCP callers).
+  - PII-safe digest-only `policy_audit_log` hash chain and detached `manifest.sig` ProofPack verification (`verify-bundle` CLI, REST, MCP).
+- **Stage 3 — 9 High-Signal Collectors, OPSEC Runtime & YAML Correlation (`hub/tools/builtin/`, `hub/correlation/`):**
+  - Expanded registry to **42 tools**: added `subdomain_takeover`, `cloud_buckets`, `repo_secrets` (SHA-256 + masked preview only), `doc_metadata` (PDF/OOXML with 25 MiB decompression cap & XXE rejection), `cve_enrich` (NVD/EPSS/KEV), and 4 thin CTI feeds (`urlscan_lookup`, `greynoise_lookup`, `abuseipdb_lookup`, `otx_lookup`).
+  - Added `proxy_url` (`http`/`https`/`socks5`/`socks5h` with zero local DNS leaks under `socks5h://`, `trust_env=False`, and `user:pass@` scrubbing), `ua_profile`, AIMD adaptive rate recovery in `hub/tools/cooldown.py`, unified per-host `target_max_rps`, and 10 deterministic YAML correlation rules (`hub/correlation/`).
+- **Stage 4 — White-Label Deliverables, Open-Core Licensing & Split Packaging (`ee/`, `Dockerfile`, `Dockerfile.community-oss`):**
+  - Switched core license to Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`), added offline Ed25519 license validator (`ee/licensing.py`), white-label ReportLab PDF & native-styled editable `python-docx` DOCX renderers (`ee/reporting/`), `--redact-pii` dossier scrubbing (`redact_dossier_pii`), and pluggable CLI/REST dispatch (`POST /api/investigations/{target_id}/report/export`).
+  - Split containers into zero-copyleft commercial targets (`core`, `recon`, `ee`) + opt-in standalone `Dockerfile.community-oss`, enforced `AI_OSINT_HUB_API_TOKEN` in `docker-compose.yml`, and added AST import-boundary, CycloneDX SBOM, Bandit, and container binary audits in `.github/workflows/ci.yml`.
+
+---
+
 ## [2.2.0] — 2026-12-07
 
 Major architecture, Red Team capability depth, epistemic rigor, visual intelligence, and production security release while preserving the zero-LLM deterministic core and `2.0.0` DB/bundle schema compatibility.

@@ -13,9 +13,10 @@ from typing import Any, AsyncIterator, Optional
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from hub.api.deps import (
+    EXPORT_REPORT_FORMATS,
     MAX_VISUAL_UPLOAD_BYTES,
     REPORT_FORMATS,
     STREAM_DEADLINE_BUFFER_SEC,
@@ -26,6 +27,7 @@ from hub.api.deps import (
     _STATUS_ORDER,
     InvestigateRequest,
     RenameInvestigationRequest,
+    ReportExportRequest,
     ResolveContradictionRequest,
     StepBatchRequest,
     StepRequest,
@@ -716,12 +718,12 @@ def build_cases_router(svc: InvestigationService, tasks: set[asyncio.Task[Any]])
         return JSONResponse(jsonable_encoder(result))
 
     @router.get("/api/investigations/{target_id}/report")
-    def get_report(target_id: str, format: str = "md") -> Any:
+    def get_report(target_id: str, format: str = "md", redact_pii: bool = False) -> Any:
         report_format = (format or "md").strip().lower()
         if report_format not in REPORT_FORMATS:
             raise HTTPException(status_code=400, detail=f"unsupported report format: {format!r}")
         try:
-            result = svc.report(target_id, fmt=report_format)
+            result = svc.report(target_id, fmt=report_format, redact_pii=bool(redact_pii))
         except EngineError:
             raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
         except ValueError as exc:
@@ -749,6 +751,52 @@ def build_cases_router(svc: InvestigationService, tasks: set[asyncio.Task[Any]])
                 parsed = result.get("dossier") or {"target_id": target_id, "content": content}
             return JSONResponse(jsonable_encoder(parsed))
         return PlainTextResponse(content=content, media_type="text/markdown")
+
+    @router.post("/api/investigations/{target_id}/report/export")
+    def export_branded_report(target_id: str, body: ReportExportRequest) -> Any:
+        report_format = (body.format or "pdf").strip().lower()
+        if report_format not in EXPORT_REPORT_FORMATS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unsupported report format: {body.format!r} (expected one of {sorted(EXPORT_REPORT_FORMATS)})",
+            )
+        if not _investigation_exists(svc, target_id):
+            raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
+        try:
+            result = svc.report(
+                target_id,
+                fmt=report_format,
+                branding=body.branding,
+                redact_pii=bool(body.redact_pii),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(_error_payload(f"report export failed: {type(exc).__name__}: {exc}"), status_code=500)
+        if not isinstance(result, dict) or result.get("status") == "error":
+            message = "; ".join(
+                str(err) for err in (result.get("errors", []) if isinstance(result, dict) else ["report failed"])
+            )
+            http_status = int(result.get("http_status") or 500) if isinstance(result, dict) else 500
+            if "not found" in message.lower():
+                raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
+            if http_status in {400, 402, 501}:
+                raise HTTPException(status_code=http_status, detail=message)
+            return JSONResponse(_error_payload(message), status_code=http_status)
+
+        raw_bytes = result.get("content_bytes")
+        if raw_bytes is None:
+            raw_bytes = str(result.get("content") or "").encode("utf-8")
+        media_type = str(result.get("media_type") or "application/octet-stream")
+        safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in target_id) or "case"
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_id}-report.{report_format}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @router.get("/api/investigations/{target_id}/analytics")
     async def get_analytics(

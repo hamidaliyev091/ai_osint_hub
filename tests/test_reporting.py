@@ -226,7 +226,7 @@ class TestWriteReport:
         store = store_factory()
         seeded_store(store)
         with pytest.raises(ValueError):
-            write_report(store, support.DEFAULT_INV, fmt="pdf")
+            write_report(store, support.DEFAULT_INV, fmt="xlsx")
 
     def test_empty_investigation_report(self, store_factory):
         store = store_factory()

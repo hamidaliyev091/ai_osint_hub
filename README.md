@@ -6,11 +6,12 @@
 
 [![CI](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml/badge.svg)](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hamidaliyev091/ai_osint_hub?color=2563eb)](https://github.com/hamidaliyev091/ai_osint_hub/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20core%20%2B%20commercial%20ee-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
-[![Tools](https://img.shields.io/badge/collectors-36%20hardened%20tools-334155)](#36-tool-capability-matrix)
+[![Tools](https://img.shields.io/badge/collectors-42%20hardened%20tools-334155)](#42-tool-capability-matrix)
 [![AI Mode](https://img.shields.io/badge/AI%20default-zero--LLM%20deterministic-16a34a)](#optional-ai--visual-correlation)
 
-*Entity-Resolved Knowledge Graph (SQLite/WAL) · 3 Operator Profiles (`PASSIVE` / `STANDARD` / `DEEP`) · First-Class Photo Seeds & Consent-Gated Reverse-Image Search · 36 Hardened Collectors · CLI, Modular FastAPI Workbench & MCP App*
+*Entity-Resolved Knowledge Graph (SQLite/WAL) · Signed Rules of Engagement & ProofPack v3 · YAML Attack-Path Correlation · 42 Hardened Collectors · White-Label PDF/DOCX Deliverables (`ee/`)*
 
 </div>
 
@@ -18,7 +19,7 @@
 
 ## Why AI OSINT Hub?
 
-Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v2.2.0** unifies deterministic intelligence collection, authorized Red Team reconnaissance/vulnerability scanning, first-class visual forensics, and optional AI synthesis inside an auditable Knowledge Graph:
+Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a1** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
 
 - **Epistemic Rigor (`hub/models.py`, `hub/erkg/`)**: Every non-hypothesis claim cites at least one immutable `EvidenceArtifact` (SHA-256 raw hash) with closed 6-state status (`CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, `COLLECTION_FAILURE`). Seed intake never inflates independent collector corroboration.
 - **Explicit Operational Profiles (`PASSIVE` / `STANDARD` / `DEEP`)**:
@@ -64,20 +65,25 @@ Optional built-in offline embeddings (`fastembed` ONNX Runtime):
 python -m pip install -e ".[local-ai]"
 ```
 
-### 2. Docker (Non-Root Container, `UID 10001`)
+### 2. Docker (Non-Root Commercial-Safe Targets, `UID 10001`)
 
 ```bash
-docker compose --profile core up --build
-# Open http://127.0.0.1:8000 (set AI_OSINT_HUB_API_TOKEN in env before exposing non-loopback)
+# Require bearer auth token before starting container
+export AI_OSINT_HUB_API_TOKEN="replace-with-strong-random-token"
+docker compose --profile core up --build          # pure Apache-2.0 core
+docker compose --profile recon up --build         # permissive recon binaries only
+docker compose --profile community-oss up --build # opt-in OSS image with GPL/NPSL tools
 ```
 
 ### 3. CLI & MCP Parity
 
 ```bash
-python -m hub.cli doctor --no-smoke          # 36-tool inventory check
-python -m hub.cli investigate "example.com" --profile deep --allow-domain example.com --report html --out dossier.html
-python -m hub.cli investigate --image badge.png --default-region US --report md
-python -m hub.cli export case_demo_aurora --redact-pii --keep-stripped-media --out aurora.osintcase.zip
+python -m hub.cli doctor --no-smoke          # 42-tool inventory check
+python -m hub.cli roe keygen --out roe_priv.pem --pub roe_pub.b64
+python -m hub.cli investigate "example.com" --profile deep --roe roe.json --trusted-pubkey roe_pub.b64 --allow-domain example.com --report html --out dossier.html
+python -m hub.cli findings case_demo_aurora --json
+python -m hub.cli export case_demo_aurora --redact-pii --sign-key roe_priv.pem --out aurora.osintcase.zip
+python -m hub.cli verify-bundle aurora.osintcase.zip --pubkey roe_pub.b64 --require-signature
 python -m hub.cli mcp-config --client antigravity
 ```
 
@@ -127,18 +133,18 @@ Security controls live in code rather than prompt text ([SECURITY.md](SECURITY.m
 
 ---
 
-## 36-Tool Capability Matrix
+## 42-Tool Capability Matrix
 
-`python -m hub.cli doctor` verifies **36 capabilities** with transparent 7-state `AvailabilityReason` reporting:
+`python -m hub.cli doctor` verifies **42 capabilities** with transparent 7-state `AvailabilityReason` reporting:
 
-| Category | Capabilities (36 Total) |
+| Category | Capabilities (42 Total) |
 |---|---|
-| **Python-Native & BYOK Passive Collectors (17)** | `dns_lookup` (DoH+socket), `http_headers`, `tls_cert`, `crtsh_lookup`, `asn_bgp_lookup`, `favicon_hash`, `media_forensics`, `photon_crawler`, `github_osint`, `gravatar_lookup`, `pgp_keyserver`, `rdap_lookup`, `wayback_cdx`, `darkweb_ahmia`, `snscrape`, `reverse_image_search` (consent-gated BYOK) + 4 keyed API tools (`virustotal_lookup`, `shodan_lookup`, `censys_lookup`, `hunter_lookup`) -> **20 passive native/API** |
-| **Managed Passive OSINT & Subdomain CLIs (9)** | `theharvester`, `amass` (passive), `subfinder`, `sherlock`, `maigret`, `holehe`, `phoneinfoga`, `ghunt`, `h8mail` |
-| **Authorized Active Recon & Vuln Scanners (6)** | `nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`, `hashcat` *(offline hash-audit exempted from host allowlist; explicit auth required)* |
+| **Python-Native & BYOK Passive/Discovery Collectors (26)** | `dns_lookup` (DoH+socket), `http_headers`, `tls_cert`, `crtsh_lookup`, `asn_bgp_lookup`, `favicon_hash`, `media_forensics`, `photon_crawler`, `github_osint`, `gravatar_lookup`, `pgp_keyserver`, `rdap_lookup`, `wayback_cdx`, `darkweb_ahmia`, `doc_metadata` (PDF/OOXML <=25 MiB), `repo_secrets` (masked+hashed), `cve_enrich` (NVD+EPSS+KEV), `reverse_image_search` (consent-gated BYOK) + 8 keyed API tools (`virustotal_lookup`, `shodan_lookup`, `censys_lookup`, `hunter_lookup`, `urlscan_lookup`, `greynoise_lookup`, `abuseipdb_lookup`, `otx_lookup`) |
+| **Passive / Direct-Probe Discovery Wrappers (10)** | `theharvester`, `amass` (passive), `subfinder`, `subdomain_takeover`, `cloud_buckets` (direct probe), `maigret`, `holehe`, `phoneinfoga`, `ghunt`, `h8mail` |
+| **Authorized Active Recon & Vuln Scanners (5)** | `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`, `hashcat` *(offline hash-audit exempted from host allowlist; explicit auth required)* |
 | **Intrusive Policy Blocked (1)** | `hydra` *(`INTRUSIVE_BLOCKED` — never auto-spawns)* |
 
-> **29 PASSIVE + 6 ACTIVE_RECON + 1 INTRUSIVE_BLOCKED = 36 Total.**
+> **36 PASSIVE + 5 ACTIVE_RECON + 1 INTRUSIVE_BLOCKED = 42 Total.** (Consultancies running `core`/`recon`/`ee` containers exclude NPSL/GPL/AGPL tools and supply them BYO-host locally or use opt-in `Dockerfile.community-oss`.)
 
 ---
 

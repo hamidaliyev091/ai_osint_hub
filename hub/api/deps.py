@@ -21,7 +21,7 @@ from hub.security.quarantine import sanitize_untrusted
 from hub.service import InvestigationService
 
 APP_TITLE = "AI OSINT Hub Intelligence Workbench"
-APP_VERSION = "2.2.0"
+APP_VERSION = "3.0.0a1"
 
 MAX_VISUAL_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_BUNDLE_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -51,6 +51,7 @@ STREAM_MAX_SECONDS = 120.0
 STREAM_DEADLINE_BUFFER_SEC = 30.0
 TERMINAL_STATUSES = {"completed", "terminated", "failed"}
 REPORT_FORMATS = {"md", "json", "html"}
+EXPORT_REPORT_FORMATS = {"md", "json", "html", "pdf", "docx"}
 
 _STATUS_ORDER = {
     EpistemicStatus.CONFIRMED: 0,
@@ -182,6 +183,16 @@ class RenameInvestigationRequest(BaseModel):
 class ResolveContradictionRequest(BaseModel):
     winning_claim_id: Optional[str] = None
     note: str = ""
+
+
+class ReportExportRequest(BaseModel):
+    """Branded/redacted report export payload (OSS md/json/html or EE pdf/docx)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: str = "pdf"
+    redact_pii: bool = False
+    branding: Optional[dict[str, Any]] = None
 
 
 class ReverseImageRequest(BaseModel):

@@ -26,7 +26,7 @@ from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.investigation.engine import EngineError, InvestigationEngine
 from hub.models import EpistemicStatus, utc_now
-from hub.reporting import build_dossier, write_report
+from hub.reporting import EEUnavailableError, build_dossier, write_report
 from hub.tools import capabilities as cap_registry
 
 REFLECTION_NOTE = (
@@ -355,7 +355,11 @@ class InvestigationService:
     # ── 5. report ──────────────────────────────────────────────────
 
     def report(self, target_id: str, *, fmt: str = "md",
-               out: Optional[str] = None) -> dict[str, Any]:
+               out: Optional[str] = None,
+               branding: Any = None,
+               redact_pii: bool = False,
+               license_path: Optional[str] = None,
+               license_pubkey: Optional[str] = None) -> dict[str, Any]:
         try:
             store = self._open_store(target_id)
         except EngineError as exc:
@@ -363,7 +367,24 @@ class InvestigationService:
         try:
             if store.get_investigation(target_id) is None:
                 return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
-            result = write_report(store, target_id, fmt=fmt, out_path=out)
+            try:
+                result = write_report(
+                    store,
+                    target_id,
+                    fmt=fmt,
+                    out_path=out,
+                    branding=branding,
+                    redact_pii=redact_pii,
+                    license_path=license_path,
+                    license_pubkey=license_pubkey,
+                )
+            except EEUnavailableError as exc:
+                return {
+                    "status": "error",
+                    "http_status": exc.http_status,
+                    "code": "ee_required",
+                    "errors": [str(exc)],
+                }
         finally:
             store.close()
         dossier = result.pop("dossier", None)
@@ -373,12 +394,17 @@ class InvestigationService:
             "format": result["format"],
             "path": result["path"],
             "content": result["content"],
+            "bytes": result.get("bytes"),
+            "media_type": result.get("media_type"),
+            "redacted": bool(result.get("redacted", redact_pii)),
         }
+        if "content_bytes" in result:
+            payload["content_bytes"] = result["content_bytes"]
         if result["format"] == "md":
             payload["report_md"] = result["content"]
         elif result["format"] == "html":
             payload["report_html"] = result["content"]
-        else:
+        elif result["format"] == "json":
             payload["dossier"] = dossier
         if dossier is not None:
             payload["summary"] = dossier.get("summary")

@@ -11,8 +11,11 @@ enough to diff two runs of the same investigation.
 
 from __future__ import annotations
 
+import copy
+import importlib
 import json
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hub.erkg.confidence import unique_sources
@@ -34,6 +37,129 @@ from hub.security.quarantine import detect_injection, sanitize_untrusted
 from hub.security.redaction import scrub_proxy_credentials
 
 DOSSIER_VERSION = "2.0.0"
+EE_REPORT_MEDIA_TYPES: dict[str, str] = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+_PRESERVED_DOSSIER_KEYS = frozenset({
+    "entity_id",
+    "claim_id",
+    "artifact_id",
+    "cited_artifact_ids",
+    "artifact_ids",
+    "contradiction_id",
+    "hypothesis_id",
+    "rule_id",
+    "finding_id",
+    "target_id",
+    "roe_id",
+    "signer_key_id",
+    "raw_output_sha256",
+    "sha256",
+    "invocation_params_hash",
+    "sow_reference_sha256",
+    "phash",
+    "dhash",
+    "type",
+    "status",
+    "epistemic_status",
+    "severity",
+    "predicate",
+    "schema_version",
+    "dossier_version",
+})
+
+
+class EEUnavailableError(RuntimeError):
+    """Raised when white-label EE deliverables are absent/uninstalled (501) or unlicensed (402)."""
+
+    def __init__(self, message: str, *, http_status: int = 501) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
+    """Scrub PII, secrets, GPS coordinates, and proxy creds from a built dossier copy.
+
+    Preserves structural IDs (`[artifact_id]`, `entity_id`, `roe_id`) and SHA-256 digests.
+    """
+    from hub.bundle import redact_pii_text
+
+    copy_doc = copy.deepcopy(dossier)
+    names: list[str] = []
+    for ent in copy_doc.get("entities") or []:
+        if ent.get("type") == "person":
+            for cand in [ent.get("value"), ent.get("display_value"), *(ent.get("aliases") or [])]:
+                text = str(cand or "").strip()
+                if len(text) >= 3 and text not in names:
+                    names.append(text)
+    person_names = tuple(sorted(names, key=len, reverse=True))
+
+    def _scrub_value(val: Any, key_hint: str = "") -> Any:
+        low_key = key_hint.lower()
+        if low_key in _PRESERVED_DOSSIER_KEYS:
+            return val
+        if low_key in {"gps", "coords", "gps_coords"} and val:
+            return "[REDACTED:LOCATION]"
+        if isinstance(val, str):
+            return redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+        if isinstance(val, list):
+            return [_scrub_value(item, key_hint) for item in val]
+        if isinstance(val, dict):
+            return {
+                (
+                    k
+                    if str(k).lower() in _PRESERVED_DOSSIER_KEYS
+                    else redact_pii_text(scrub_proxy_credentials(str(k)), person_names=person_names)
+                ): _scrub_value(item, str(k))
+                for k, item in val.items()
+            }
+        return val
+
+    redacted = _scrub_value(copy_doc)
+    for ent in redacted.get("entities") or []:
+        if ent.get("type") == "person":
+            ent["value"] = "[REDACTED:PERSON]"
+            ent["display_value"] = "[REDACTED:PERSON]"
+            ent["aliases"] = ["[REDACTED:PERSON]"] if ent.get("aliases") else []
+    return redacted
+
+
+def _dispatch_ee_report(
+    dossier: dict[str, Any],
+    *,
+    fmt: str,
+    branding: Any = None,
+    redact_pii: bool = False,
+    license_path: Optional[str] = None,
+    license_pubkey: Optional[str] = None,
+) -> bytes:
+    """Lazy zero-hard-import bridge into ``ee.reporting`` (never top-level imported)."""
+    try:
+        ee_rep = importlib.import_module("ee.reporting")
+        ee_lic = importlib.import_module("ee.licensing")
+    except (ModuleNotFoundError, ImportError) as exc:
+        raise EEUnavailableError(
+            f"Enterprise Edition reporting module/dependency unavailable ({getattr(exc, 'name', exc)}). "
+            "Install `ai-osint-hub[ee]` alongside the `ee/` commercial package.",
+            http_status=501,
+        ) from exc
+    try:
+        return ee_rep.export_ee_report(
+            dossier,
+            fmt=fmt,
+            branding=branding,
+            redact_pii=redact_pii,
+            license_path=license_path,
+            public_key=license_pubkey,
+        )
+    except ee_lic.LicenseError as exc:
+        raise EEUnavailableError(str(exc), http_status=402) from exc
+    except (ModuleNotFoundError, ImportError) as exc:
+        raise EEUnavailableError(
+            f"Optional EE dependency {getattr(exc, 'name', exc)!r} is missing. Install with `pip install 'ai-osint-hub[ee]'`.",
+            http_status=501,
+        ) from exc
 _MAX_MD_VALUE = 200
 
 _STATUS_ORDER = {
@@ -1321,38 +1447,80 @@ footer {{
 
 def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
                  out_path: Optional[str] = None,
-                 generated_at: Optional[str] = None) -> dict[str, Any]:
-    """Build and optionally persist a dossier. Returns {format, content, path}."""
+                 generated_at: Optional[str] = None,
+                 branding: Any = None,
+                 redact_pii: bool = False,
+                 license_path: Optional[str] = None,
+                 license_pubkey: Optional[str] = None) -> dict[str, Any]:
+    """Build and optionally persist a dossier (OSS md/json/html or EE pdf/docx)."""
     dossier = build_dossier(store, target_id, generated_at=generated_at)
-    if fmt == "json":
+    if redact_pii:
+        dossier = redact_dossier_pii(dossier)
+
+    kind = str(fmt or "md").strip().lower()
+    if kind in EE_REPORT_MEDIA_TYPES:
+        raw_bytes = _dispatch_ee_report(
+            dossier,
+            fmt=kind,
+            branding=branding,
+            redact_pii=redact_pii,
+            license_path=license_path,
+            license_pubkey=license_pubkey,
+        )
+        path = None
+        if out_path:
+            destination = Path(out_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(raw_bytes)
+            path = str(destination.resolve())
+        return {
+            "target_id": target_id,
+            "format": kind,
+            "content": "",
+            "content_bytes": raw_bytes,
+            "bytes": len(raw_bytes),
+            "media_type": EE_REPORT_MEDIA_TYPES[kind],
+            "dossier": dossier,
+            "path": path,
+            "redacted": bool(redact_pii),
+        }
+
+    if kind == "json":
         content = render_json(dossier)
-    elif fmt == "md":
+        media_type = "application/json"
+    elif kind == "md":
         content = render_markdown(dossier)
-    elif fmt == "html":
+        media_type = "text/markdown"
+    elif kind == "html":
         content = render_html(dossier)
+        media_type = "text/html"
     else:
         raise ValueError(
-            f"unsupported report format: {fmt!r} (expected 'md', 'json' or 'html')")
+            f"unsupported report format: {fmt!r} (expected 'md', 'json', 'html', 'pdf', or 'docx')")
     path = None
     if out_path:
-        from pathlib import Path
-
         destination = Path(out_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(content, encoding="utf-8")
         path = str(destination.resolve())
     return {
         "target_id": target_id,
-        "format": fmt,
+        "format": kind,
         "content": content,
+        "bytes": len(content.encode("utf-8")),
+        "media_type": media_type,
         "dossier": dossier,
         "path": path,
+        "redacted": bool(redact_pii),
     }
 
 
 __all__ = [
     "DOSSIER_VERSION",
+    "EE_REPORT_MEDIA_TYPES",
+    "EEUnavailableError",
     "build_dossier",
+    "redact_dossier_pii",
     "render_markdown",
     "render_json",
     "render_html",

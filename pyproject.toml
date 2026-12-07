@@ -4,11 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-osint-hub"
-version = "2.2.0"
+version = "3.0.0a1"
 description = "Autonomous, evidence-cited OSINT investigation: ERKG memory, epistemic provenance, hypothesis-driven pivot engine, MCP + CLI."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "hamidaliyev091" }]
 keywords = ["osint", "threat-intelligence", "knowledge-graph", "mcp", "autonomous-agents"]
 dependencies = [
@@ -28,6 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "Pillow>=10.0"]
+ee = ["reportlab>=4.2", "python-docx>=1.1"]
 vision = ["Pillow>=10.0"]
 local-ai = ["fastembed>=0.4.0"]
 

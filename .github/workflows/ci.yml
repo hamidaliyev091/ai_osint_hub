@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, feat/v3.0-alpha]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -31,36 +31,67 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip build ruff
-          python -m pip install -e ".[dev]"
+          python -m pip install -e ".[dev,ee]"
       - name: Lint and check frontend syntax
         run: |
-          ruff check hub tests
+          ruff check hub ee tests
           node --check hub/static/workbench/app.js
-      - name: Run offline pytest suite
+      - name: Enforce hub/ -> ee/ import boundary (AST)
+        run: |
+          python -c "import ast, pathlib; bad = [str(p) for p in pathlib.Path('hub').rglob('*.py') for n in ast.walk(ast.parse(p.read_text(encoding='utf-8'))) if (isinstance(n, ast.Import) and any(a.name == 'ee' or a.name.startswith('ee.') for a in n.names)) or (isinstance(n, ast.ImportFrom) and n.module and (n.module == 'ee' or n.module.startswith('ee.')))]; assert not bad, f'Forbidden ee import in hub/: {bad}'; print('Import boundary OK')"
+      - name: Run full offline pytest suite
         run: python -m pytest -q
-      - name: Build and verify wheel package data
+      - name: Build and verify pure Apache-2.0 wheel
         run: |
           python -m build --wheel
-          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; names = zipfile.ZipFile(whl).namelist(); req = ['hub/static/vendor/cytoscape.min.js', 'hub/static/workbench/index.html', 'hub/static/workbench/styles.css', 'hub/static/workbench/app.js', 'hub/static/wordlists/common_web.txt']; missing = [r for r in req if not any(n.endswith(r) for n in names)]; assert not missing, f'Missing package-data {missing} in {whl}'; print('Verified wheel:', whl)"
+          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; zf = zipfile.ZipFile(whl); names = zf.namelist(); assert not any(n == 'ee' or n.startswith('ee/') or '.dist-info/' not in n and n.startswith('ee_') for n in names), 'EE leaked into OSS wheel!'; rules = [n for n in names if n.startswith('hub/correlation/rules/') and n.endswith('.yaml')]; assert len(rules) == 10, rules; req = ['hub/static/vendor/cytoscape.min.js', 'hub/static/workbench/index.html', 'hub/static/workbench/styles.css', 'hub/static/workbench/app.js', 'hub/static/wordlists/common_web.txt']; missing = [r for r in req if not any(n.endswith(r) for n in names)]; assert not missing, missing; lic_files = [n for n in names if '.dist-info/licenses/' in n]; assert any(n.endswith('/LICENSE') for n in lic_files) and any(n.endswith('/NOTICE') for n in lic_files), lic_files; meta = next(n for n in names if n.endswith('.dist-info/METADATA')); meta_txt = zf.read(meta).decode('utf-8'); assert 'Apache-2.0' in meta_txt; print('Verified pure OSS wheel:', whl)"
       - name: Verify installed CLI and doctor inventory
         run: |
           ai-osint-hub --help
           ai-osint-hub doctor --no-smoke
+
+  security-sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Static SAST (Bandit) & CycloneDX SBOM
+        run: |
+          python -m pip install --upgrade pip bandit cyclonedx-bom
+          python -m pip install -e ".[ee]"
+          bandit -r hub ee -ll
+          cyclonedx-py environment -o sbom.cdx.json
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom
+          path: sbom.cdx.json
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: "1"
 
   docker-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Build core image and verify non-root CLI
+      - name: Build and audit commercial images (core, recon, ee) for zero copyleft binaries
         run: |
-          docker build --target core -t ai-osint-hub:core .
-          docker run --rm ai-osint-hub:core ai-osint-hub --help
-          uid="$(docker run --rm ai-osint-hub:core id -u)"
-          test "$uid" = "10001"
-      - name: Build full image and verify non-root CLI
-        run: |
-          docker build --target full -t ai-osint-hub:full .
-          docker run --rm ai-osint-hub:full ai-osint-hub --help
-          uid="$(docker run --rm ai-osint-hub:full id -u)"
-          test "$uid" = "10001"
+          for target in core recon ee; do
+            docker build --target "$target" -t "ai-osint-hub:$target" .
+            docker run --rm "ai-osint-hub:$target" ai-osint-hub --help
+            uid="$(docker run --rm "ai-osint-hub:$target" id -u)"
+            test "$uid" = "10001"
+            for forbidden in nmap whatweb hydra theHarvester holehe ghunt; do
+              if docker run --rm "ai-osint-hub:$target" sh -c "command -v $forbidden >/dev/null 2>&1"; then
+                echo "ERROR: Forbidden copyleft/NPSL binary '$forbidden' found in commercial target '$target'"
+                exit 1
+              fi
+            done
+          done

@@ -26,7 +26,7 @@ from typing import Any, Optional
 from hub.bundle import BUNDLE_EXTENSION
 from hub.service import InvestigationService
 
-CLI_VERSION = "2.2.0"
+CLI_VERSION = "3.0.0a1"
 
 
 def _configure_stdio() -> None:
@@ -340,16 +340,40 @@ def cmd_graph(service: InvestigationService, args) -> int:
 
 
 def cmd_report(service: InvestigationService, args) -> int:
-    result = service.report(args.target_id, fmt=args.format, out=args.out)
+    out_path = args.out
+    fmt = str(getattr(args, "format", "md") or "md").lower()
+    if fmt in {"pdf", "docx"} and not out_path:
+        out_path = f"{args.target_id}.{fmt}"
+    try:
+        result = service.report(
+            args.target_id,
+            fmt=fmt,
+            out=out_path,
+            branding=getattr(args, "branding", None),
+            redact_pii=bool(getattr(args, "redact_pii", False)),
+            license_path=getattr(args, "license", None),
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        err = {"status": "error", "errors": [str(exc)]}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if _is_error(result):
         if args.json:
-            _print_json(result)
+            _print_json({k: v for k, v in result.items() if k != "content_bytes"})
         else:
             print("ERROR: " + "; ".join(result.get("errors", ["unknown error"])),
                   file=sys.stderr)
         return 1
     if args.json:
-        _print_json(result)
+        _print_json({k: v for k, v in result.items() if k != "content_bytes"})
+    elif fmt in {"pdf", "docx"}:
+        print(
+            f"✅ Report written to {result.get('path')} "
+            f"({result.get('bytes', 0)} bytes, format={fmt}, redacted={result.get('redacted')})"
+        )
     else:
         print(result["content"])
         if result.get("path"):
@@ -1113,8 +1137,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = subparsers.add_parser("report", help="evidence-cited dossier")
     report.add_argument("target_id")
-    report.add_argument("--format", choices=["md", "json", "html"], default="md")
+    report.add_argument("--format", choices=["md", "json", "html", "pdf", "docx"], default="md")
     report.add_argument("--out", default=None)
+    report.add_argument("--branding", default=None,
+                        help="path to YAML/JSON consultancy branding config (for EE pdf/docx)")
+    report.add_argument("--redact-pii", action="store_true",
+                        help="scrub emails, phones, person names, GPS & secret tokens from report")
+    report.add_argument("--license", default=None,
+                        help="path to signed EE license JSON for pdf/docx export")
     report.add_argument("--json", action="store_true")
     report.set_defaults(handler=cmd_report)
 

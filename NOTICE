@@ -1,0 +1,12 @@
+AI OSINT Hub
+Copyright 2026 hamidaliyev091
+
+The open-source core under `hub/`, `tests/`, `docs/`, and root packaging
+manifests is licensed under the Apache License, Version 2.0 (see `LICENSE`).
+
+All open-core safety controls (SSRF guards, scope policy, RoE signature
+verification, `verify-bundle`, PII redaction, and secret hygiene) and core
+collectors remain 100% open source under Apache-2.0.
+
+Files under `ee/` belong to AI OSINT Hub Enterprise Edition and are governed
+by `ee/LICENSE-COMMERCIAL.md`, NOT the Apache-2.0 License.
