@@ -23,9 +23,11 @@ Rules (evaluated in this order):
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 import socket
+from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -37,15 +39,20 @@ from hub.models import (
     ExecutionMode,
     ImpactLevel,
     OperationalProfile,
+    PolicyAuditEvent,
     ScopeConfig,
     ToolCapability,
+    short_id,
+    utc_now,
 )
+from hub.security.signing import GENESIS_HASH, canonical_json_bytes, chain_hash
 from hub.tools.base import infer_value_type
 
 __all__ = [
     "PolicyDecision",
     "extract_targets",
     "check_capability",
+    "build_policy_audit_event",
     "is_public_ip",
     "host_in_scope",
     "url_in_scope",
@@ -72,6 +79,17 @@ class PolicyDecision(BaseModel):
     allowed: bool
     error_code: Optional[ErrorCode] = None
     reason: str = ""
+    rule_reason_code: str = "ALLOWED"
+    roe_id: str = ""
+    roe_signer_key_id: str = ""
+    roe_trust_status: str = ""
+
+
+_PROFILE_RANK = {
+    OperationalProfile.PASSIVE: 0,
+    OperationalProfile.STANDARD: 1,
+    OperationalProfile.DEEP: 2,
+}
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -468,8 +486,24 @@ def url_in_scope(
 # Capability gate
 # ════════════════════════════════════════════════════════════════════════
 
-def _deny(error_code: ErrorCode, reason: str) -> PolicyDecision:
-    return PolicyDecision(allowed=False, error_code=error_code, reason=reason)
+def _deny(
+    error_code: ErrorCode,
+    reason: str,
+    *,
+    rule_reason_code: str = "POLICY_DENIED",
+    roe_id: str = "",
+    roe_signer_key_id: str = "",
+    roe_trust_status: str = "",
+) -> PolicyDecision:
+    return PolicyDecision(
+        allowed=False,
+        error_code=error_code,
+        reason=reason,
+        rule_reason_code=rule_reason_code,
+        roe_id=roe_id,
+        roe_signer_key_id=roe_signer_key_id,
+        roe_trust_status=roe_trust_status,
+    )
 
 
 def _target_entity_groups(
@@ -526,20 +560,17 @@ def _is_local_media_forensics(capability: ToolCapability, params: dict[str, Any]
     return has_local and not has_remote
 
 
-def check_capability(
+def _check_scope_core(
     capability: ToolCapability,
     params: dict[str, Any],
     scope: ScopeConfig,
     *,
     allow_authorized_tools: bool | None = None,
     allow_intrusive: bool | None = None,
+    roe_id: str = "",
+    roe_signer_key_id: str = "",
+    roe_trust_status: str = "",
 ) -> PolicyDecision:
-    """Deterministic pre-spawn gate for one capability invocation.
-
-    ``allow_authorized_tools`` / ``allow_intrusive`` override the corresponding
-    ``ScopeConfig`` flags when not ``None``. Intrusive execution requires an
-    explicit ``True`` — a ``False`` override always wins.
-    """
     mode = capability.execution_mode
 
     # 1. Intrusive capabilities: explicit opt-in only, checked before anything else.
@@ -548,16 +579,27 @@ def check_capability(
         return _deny(
             ErrorCode.INTRUSIVE_BLOCKED,
             f"{capability.tool_id}: intrusive capabilities are blocked by policy",
+            rule_reason_code="INTRUSIVE_BLOCKED",
+            roe_id=roe_id,
+            roe_signer_key_id=roe_signer_key_id,
+            roe_trust_status=roe_trust_status,
         )
 
     # 2. Authorized tooling (offline cracking etc.): explicit opt-in.
-    authorized = (scope.allow_authorized_tools if allow_authorized_tools is None
-                  else bool(allow_authorized_tools))
+    authorized = (
+        scope.allow_authorized_tools
+        if allow_authorized_tools is None
+        else bool(allow_authorized_tools)
+    )
     if capability.authorization_required and not authorized:
         return _deny(
             ErrorCode.AUTHORIZATION_REQUIRED,
             f"{capability.tool_id}: explicit authorization is required "
             f"(allow_authorized_tools is disabled)",
+            rule_reason_code="AUTHORIZATION_REQUIRED",
+            roe_id=roe_id,
+            roe_signer_key_id=roe_signer_key_id,
+            roe_trust_status=roe_trust_status,
         )
 
     # 3. Operational profile & active reconnaissance gate.
@@ -572,11 +614,19 @@ def check_capability(
         return _deny(
             ErrorCode.SCOPE_BLOCKED,
             f"{capability.tool_id}: active reconnaissance is disabled by scope/profile",
+            rule_reason_code="ACTIVE_RECON_DISABLED",
+            roe_id=roe_id,
+            roe_signer_key_id=roe_signer_key_id,
+            roe_trust_status=roe_trust_status,
         )
     if scope.profile == OperationalProfile.PASSIVE and effective_touches_target:
         return _deny(
             ErrorCode.SCOPE_BLOCKED,
             f"{capability.tool_id}: direct target-touching traffic is disabled in PASSIVE profile",
+            rule_reason_code="PASSIVE_PROFILE_BLOCKS_TARGET",
+            roe_id=roe_id,
+            roe_signer_key_id=roe_signer_key_id,
+            roe_trust_status=roe_trust_status,
         )
 
     targets = extract_targets(capability, params)
@@ -589,12 +639,20 @@ def check_capability(
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
                 f"{capability.tool_id}: URL {url_value!r} is deny-listed",
+                rule_reason_code="DENY_URL_MATCHED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
             )
     for host in [*targets, *_entity_hosts(entity_values)]:
         if _host_denied(host, scope):
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
                 f"{capability.tool_id}: target host {host!r} is deny-listed",
+                rule_reason_code="DENY_HOST_MATCHED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
             )
     for value, types in entity_values:
         for entry in scope.deny_entities:
@@ -602,6 +660,10 @@ def check_capability(
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: entity {value!r} is deny-listed",
+                    rule_reason_code="DENY_ENTITY_MATCHED",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
                 )
 
     # 4b. Explicit ASN allowlist applies across passive + active lookups on ASNs.
@@ -618,6 +680,10 @@ def check_capability(
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: ASN {candidate_asn!r} is outside allow_asns",
+                    rule_reason_code="ASN_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
                 )
 
     # 5. Literal private / loopback / link-local / metadata IP targets.
@@ -627,11 +693,13 @@ def check_capability(
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: target {host!r} is a non-public IP address",
+                    rule_reason_code="NON_PUBLIC_IP_BLOCKED",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
                 )
 
     # 6. Host allow-list for active recon and direct target-touching probes.
-    # Offline credential-audit capabilities (e.g. hashcat) run on local hashes
-    # rather than network hosts, so omit host allow-list checks unless touches_target.
     requires_target_allowlist = (
         effective_touches_target
         or (
@@ -646,6 +714,10 @@ def check_capability(
                 return _deny(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: target-touching capability requires an in-scope host target",
+                    rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
                 )
             for host in targets:
                 is_ip = _as_ip(host) is not None
@@ -653,22 +725,38 @@ def check_capability(
                     return _deny(
                         ErrorCode.SCOPE_BLOCKED,
                         f"{capability.tool_id}: target IP {host!r} is outside allow_ips/allow_cidrs (domain-only scope)",
+                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                        roe_id=roe_id,
+                        roe_signer_key_id=roe_signer_key_id,
+                        roe_trust_status=roe_trust_status,
                     )
                 if not is_ip and not scope.allow_domains:
                     return _deny(
                         ErrorCode.SCOPE_BLOCKED,
                         f"{capability.tool_id}: target host {host!r} is outside allow_domains (IP/CIDR-only scope)",
+                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                        roe_id=roe_id,
+                        roe_signer_key_id=roe_signer_key_id,
+                        roe_trust_status=roe_trust_status,
                     )
                 if not _host_allowed(host, scope):
                     return _deny(
                         ErrorCode.SCOPE_BLOCKED,
                         f"{capability.tool_id}: target host {host!r} is outside "
                         f"allow_domains/allow_ips/allow_cidrs",
+                        rule_reason_code="TARGET_OUTSIDE_ALLOWLIST",
+                        roe_id=roe_id,
+                        roe_signer_key_id=roe_signer_key_id,
+                        roe_trust_status=roe_trust_status,
                     )
         elif scope.allow_asns and not asn_candidates:
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
                 f"{capability.tool_id}: target-touching capability requires an allowlisted host/IP/CIDR or matching ASN",
+                rule_reason_code="ASN_OUTSIDE_ALLOWLIST",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
             )
 
     # 7. Entity allow-list for active recon and target-touching capabilities.
@@ -678,6 +766,10 @@ def check_capability(
             return _deny(
                 ErrorCode.SCOPE_BLOCKED,
                 f"{capability.tool_id}: active reconnaissance requires an in-scope entity target",
+                rule_reason_code="ENTITY_OUTSIDE_ALLOWLIST",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
             )
         for alternatives in groups:
             matched = any(
@@ -690,6 +782,243 @@ def check_capability(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: entity target {alternatives[0][0]!r} is "
                     f"outside allow_entities",
+                    rule_reason_code="ENTITY_OUTSIDE_ALLOWLIST",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
                 )
 
-    return PolicyDecision(allowed=True, reason=f"{capability.tool_id}: allowed by scope policy")
+    return PolicyDecision(
+        allowed=True,
+        reason=f"{capability.tool_id}: allowed by scope policy",
+        rule_reason_code="ALLOWED",
+        roe_id=roe_id,
+        roe_signer_key_id=roe_signer_key_id,
+        roe_trust_status=roe_trust_status,
+    )
+
+
+def check_capability(
+    capability: ToolCapability,
+    params: dict[str, Any],
+    scope: ScopeConfig,
+    *,
+    allow_authorized_tools: bool | None = None,
+    allow_intrusive: bool | None = None,
+    now_utc: Optional[datetime] = None,
+    trusted_pubkeys: Optional[Any] = None,
+) -> PolicyDecision:
+    """Deterministic pre-spawn gate for one capability invocation."""
+    roe_id = ""
+    roe_signer_key_id = ""
+    roe_trust_status = ""
+    roe_scope: Optional[ScopeConfig] = None
+
+    if scope.require_signed_roe and scope.roe is None:
+        return _deny(
+            ErrorCode.SCOPE_BLOCKED,
+            f"{capability.tool_id}: signed RoE envelope required but none provided",
+            rule_reason_code="ROE_REQUIRED_MISSING",
+        )
+
+    if scope.roe is not None:
+        from hub.security.roe import is_within_roe_window, verify_roe
+
+        roe = scope.roe
+        roe_id = roe.roe_id
+        combined_pins: list[Any] = []
+        if trusted_pubkeys is not None:
+            if isinstance(trusted_pubkeys, (list, tuple, set)):
+                combined_pins.extend(list(trusted_pubkeys))
+            else:
+                combined_pins.append(trusted_pubkeys)
+        combined_pins.extend(scope.trusted_roe_pubkeys)
+
+        ver = verify_roe(roe, trusted_pubkeys=combined_pins or None, allow_widen_env=False)
+        roe_signer_key_id = ver.signer_key_id or roe.signer_key_id
+        roe_trust_status = ver.trust_status
+        if ver.trust_status == "invalid":
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: invalid RoE signature ({ver.reason})",
+                rule_reason_code="ROE_INVALID_SIGNATURE",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        if ver.trust_status != "verified_trusted":
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: untrusted RoE signer ({ver.reason})",
+                rule_reason_code="ROE_UNTRUSTED_SIGNER",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+
+        in_window, window_reason = is_within_roe_window(roe, now_utc=now_utc)
+        if not in_window:
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: {window_reason}",
+                rule_reason_code="ROE_OUTSIDE_WINDOW",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+
+        effective_touches_target = (
+            bool(capability.touches_target) and not _is_local_media_forensics(capability, params)
+        )
+        if _PROFILE_RANK[scope.profile] > _PROFILE_RANK[roe.profile_cap]:
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: requested profile {scope.profile.value!r} exceeds RoE cap {roe.profile_cap.value!r}",
+                rule_reason_code="ROE_PROFILE_CAP_EXCEEDED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        if roe.profile_cap == OperationalProfile.PASSIVE and effective_touches_target:
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: RoE profile_cap=passive forbids target contact",
+                rule_reason_code="ROE_PROFILE_CAP_EXCEEDED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        if roe.profile_cap == OperationalProfile.STANDARD and capability.execution_mode == ExecutionMode.ACTIVE_RECON:
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: RoE profile_cap=standard forbids ACTIVE_RECON",
+                rule_reason_code="ROE_PROFILE_CAP_EXCEEDED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        if capability.execution_mode == ExecutionMode.INTRUSIVE_BLOCKED and not roe.allow_intrusive:
+            return _deny(
+                ErrorCode.INTRUSIVE_BLOCKED,
+                f"{capability.tool_id}: RoE forbids INTRUSIVE_BLOCKED capabilities",
+                rule_reason_code="ROE_INTRUSIVE_BLOCKED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        if capability.authorization_required and not roe.allow_authorized_tools:
+            return _deny(
+                ErrorCode.AUTHORIZATION_REQUIRED,
+                f"{capability.tool_id}: RoE forbids authorization_required capabilities",
+                rule_reason_code="ROE_AUTHORIZATION_REQUIRED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+
+        roe_scope = ScopeConfig(
+            profile=roe.profile_cap,
+            allow_domains=list(roe.allow_domains),
+            deny_domains=list(roe.deny_domains),
+            allow_ips=list(roe.allow_ips),
+            allow_cidrs=list(roe.allow_cidrs),
+            deny_cidrs=list(roe.deny_cidrs),
+            allow_asns=list(roe.allow_asns),
+            deny_urls=list(roe.deny_urls),
+            allow_entities=list(roe.allow_entities),
+            deny_entities=list(roe.deny_entities),
+            allow_active_recon=(roe.profile_cap == OperationalProfile.DEEP),
+            allow_authorized_tools=roe.allow_authorized_tools,
+            allow_intrusive=roe.allow_intrusive,
+            block_private_addresses=scope.block_private_addresses,
+        )
+
+    outer_decision = _check_scope_core(
+        capability,
+        params,
+        scope,
+        allow_authorized_tools=allow_authorized_tools,
+        allow_intrusive=allow_intrusive,
+        roe_id=roe_id,
+        roe_signer_key_id=roe_signer_key_id,
+        roe_trust_status=roe_trust_status,
+    )
+    if not outer_decision.allowed or roe_scope is None:
+        return outer_decision
+
+    inner_decision = _check_scope_core(
+        capability,
+        params,
+        roe_scope,
+        allow_authorized_tools=roe_scope.allow_authorized_tools,
+        allow_intrusive=roe_scope.allow_intrusive,
+        roe_id=roe_id,
+        roe_signer_key_id=roe_signer_key_id,
+        roe_trust_status=roe_trust_status,
+    )
+    if not inner_decision.allowed:
+        return _deny(
+            inner_decision.error_code or ErrorCode.SCOPE_BLOCKED,
+            inner_decision.reason,
+            rule_reason_code="ROE_SCOPE_BLOCKED",
+            roe_id=roe_id,
+            roe_signer_key_id=roe_signer_key_id,
+            roe_trust_status=roe_trust_status,
+        )
+    return inner_decision
+
+
+def build_policy_audit_event(
+    investigation_id: str,
+    capability: ToolCapability,
+    params: dict[str, Any],
+    scope: ScopeConfig,
+    decision: PolicyDecision,
+    *,
+    entity_id: str = "",
+    seq: int = 1,
+    prev_hash: str = GENESIS_HASH,
+    timestamp_utc: Optional[str] = None,
+) -> PolicyAuditEvent:
+    """Construct a PII-free hash-chained :class:`PolicyAuditEvent` pre-spawn."""
+    stamp = timestamp_utc or utc_now()
+    safe_params = params if isinstance(params, dict) else {}
+    params_sha = hashlib.sha256(canonical_json_bytes(safe_params)).hexdigest()
+    target_payload = {
+        "targets": extract_targets(capability, safe_params),
+        "urls": _extract_urls(capability, safe_params),
+        "entity_values": sorted(val for val, _types in _entity_values(capability, safe_params)),
+    }
+    targets_sha = hashlib.sha256(canonical_json_bytes(target_payload)).hexdigest()
+    event_id = short_id(
+        "pae",
+        investigation_id,
+        capability.tool_id,
+        entity_id,
+        str(seq),
+        stamp,
+        params_sha[:12],
+    )
+    event = PolicyAuditEvent(
+        seq=seq,
+        event_id=event_id,
+        investigation_id=investigation_id,
+        timestamp_utc=stamp,
+        tool_id=capability.tool_id,
+        entity_id=entity_id,
+        execution_mode=capability.execution_mode.value,
+        impact_level=capability.impact_level.value,
+        profile=scope.profile.value,
+        allowed=bool(decision.allowed),
+        error_code=decision.error_code.value if decision.error_code else None,
+        rule_reason_code=decision.rule_reason_code or ("ALLOWED" if decision.allowed else "POLICY_DENIED"),
+        params_sha256=params_sha,
+        targets_sha256=targets_sha,
+        roe_id=decision.roe_id or (scope.roe.roe_id if scope.roe else ""),
+        roe_signer_key_id=decision.roe_signer_key_id,
+        roe_trust_status=decision.roe_trust_status,
+        prev_hash=prev_hash,
+        entry_hash="",
+    )
+    computed_hash = chain_hash(prev_hash, event.hashable_payload())
+    return event.model_copy(update={"entry_hash": computed_hash})

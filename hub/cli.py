@@ -477,6 +477,8 @@ def cmd_export(service: InvestigationService, args) -> int:
             out_path=out_path,
             redact_pii=bool(args.redact_pii),
             keep_stripped_media=bool(getattr(args, "keep_stripped_media", False)),
+            sign_key=getattr(args, "sign_key", None),
+            signer_key_id=getattr(args, "signer_key_id", None),
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         err = {"status": "error", "errors": [str(exc)]}
@@ -491,6 +493,8 @@ def cmd_export(service: InvestigationService, args) -> int:
         "path": str(out_path.resolve()),
         "bytes": len(zip_bytes),
         "redacted": bool(manifest.get("redacted", False)),
+        "signed": bool(manifest.get("signed", False)),
+        "version": manifest.get("version"),
         "manifest": manifest,
     }
     if args.json:
@@ -498,7 +502,8 @@ def cmd_export(service: InvestigationService, args) -> int:
     else:
         print(
             f"✅ Exported {args.target_id} -> {payload['path']} "
-            f"({payload['bytes']} bytes, redacted={payload['redacted']}, "
+            f"({payload['bytes']} bytes, version={payload['version']}, "
+            f"signed={payload['signed']}, redacted={payload['redacted']}, "
             f"files={len(manifest.get('files', {}))})"
         )
     return 0
@@ -510,6 +515,8 @@ def cmd_import(service: InvestigationService, args) -> int:
             args.bundle_path,
             overwrite=bool(args.overwrite),
             new_target_id=args.target_id,
+            require_signature=bool(getattr(args, "require_signature", False)),
+            trusted_pubkey=getattr(args, "trusted_pubkey", None),
         )
     except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
         err = {"status": "error", "errors": [str(exc)]}
@@ -526,6 +533,140 @@ def cmd_import(service: InvestigationService, args) -> int:
             f"(files={result.get('file_count')}, redacted={result.get('redacted')})"
         )
     return 0
+
+
+def cmd_verify_bundle(service: InvestigationService, args) -> int:
+    try:
+        report = service.verify_bundle(
+            args.bundle_path,
+            public_key_pem=getattr(args, "pubkey", None),
+            trusted_pubkey=getattr(args, "trusted_pubkey", None),
+            roe_trusted_pubkeys=getattr(args, "roe_pubkey", None),
+            require_signature=bool(getattr(args, "require_signature", False)),
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        err = {"valid": False, "trust_status": "invalid", "errors": [str(exc)]}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json(report)
+    else:
+        badge = "✅ VALID" if report.get("valid") else "❌ INVALID"
+        print(
+            f"{badge} ProofPack target={report.get('target_id') or '-'} "
+            f"version={report.get('version') or '-'} trust={report.get('trust_status')} "
+            f"(trusted_key_verified={report.get('trusted_key_verified')}, "
+            f"self_signed_consistent={report.get('self_signed_consistent')})"
+        )
+        print(
+            f"  audit_chain: valid={report.get('chain_valid')} "
+            f"events={report.get('chain_event_count')} "
+            f"redacted={report.get('audit_chain_redacted')}"
+        )
+        if report.get("roe_present"):
+            print(
+                f"  roe: {report.get('roe_id')} (trust={report.get('roe_trust_status')})"
+            )
+        for warn in report.get("warnings") or []:
+            print(f"  WARN: {warn}", file=sys.stderr)
+        for err in report.get("errors") or []:
+            print(f"  ERR:  {err}", file=sys.stderr)
+    return 0 if report.get("valid") else 1
+
+
+def cmd_roe(_service: InvestigationService, args) -> int:
+    from hub.security.roe import (
+        is_within_roe_window,
+        load_roe_file,
+        save_roe_file,
+        sign_roe,
+        verify_roe,
+    )
+    from hub.security.signing import generate_keypair, write_private_key_file
+
+    action = getattr(args, "roe_action", "")
+    try:
+        if action == "keygen":
+            priv_pem, pub_b64, key_id = generate_keypair()
+            priv_path = write_private_key_file(args.out, priv_pem)
+            pub_path_str: Optional[str] = None
+            if getattr(args, "pub_out", None):
+                pub_dst = Path(args.pub_out).expanduser()
+                pub_dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = pub_dst.with_name(f".{pub_dst.name}.tmp.{os.getpid()}")
+                tmp.write_text(pub_b64 + "\n", encoding="utf-8")
+                os.replace(tmp, pub_dst)
+                pub_path_str = str(pub_dst.resolve())
+            payload = {
+                "status": "ok",
+                "private_key_path": str(priv_path.resolve()),
+                "public_key_path": pub_path_str,
+                "key_id": key_id,
+                "public_key_b64": pub_b64,
+            }
+            if args.json:
+                _print_json(payload)
+            else:
+                print(f"✅ Generated Ed25519 keypair {key_id}")
+                print(f"  private key: {payload['private_key_path']}")
+                if pub_path_str:
+                    print(f"  public key:  {pub_path_str}")
+                print(f"  public_key_b64: {pub_b64}")
+            return 0
+
+        if action == "sign":
+            roe = load_roe_file(args.roe_file)
+            signed_roe = sign_roe(roe, args.key)
+            target_out = args.out or args.roe_file
+            saved_path = save_roe_file(signed_roe, target_out)
+            payload = {
+                "status": "ok",
+                "path": str(saved_path.resolve()),
+                "roe_id": signed_roe.roe_id,
+                "signer_key_id": signed_roe.signer_key_id,
+                "public_key_b64": signed_roe.public_key_b64,
+            }
+            if args.json:
+                _print_json(payload)
+            else:
+                print(
+                    f"✅ Signed RoE {signed_roe.roe_id} with {signed_roe.signer_key_id} -> {payload['path']}"
+                )
+            return 0
+
+        if action == "verify":
+            roe = load_roe_file(args.roe_file)
+            ver = verify_roe(roe, trusted_pubkeys=getattr(args, "trusted_pubkey", None) or None)
+            in_win, win_reason = is_within_roe_window(roe)
+            payload = ver.model_dump(mode="json")
+            payload["roe_id"] = roe.roe_id
+            payload["within_window"] = in_win
+            payload["window_reason"] = win_reason
+            if args.json:
+                _print_json(payload)
+            else:
+                badge = "✅ TRUSTED" if ver.trust_status == "verified_trusted" else "❌ UNTRUSTED"
+                print(
+                    f"{badge} RoE {roe.roe_id}: trust_status={ver.trust_status} "
+                    f"(trusted_key_verified={ver.trusted_key_verified}, "
+                    f"self_signed_consistent={ver.self_signed_consistent})"
+                )
+                print(f"  reason: {ver.reason}")
+                print(f"  window: {win_reason} (within_window={in_win})")
+            return 0 if ver.trust_status == "verified_trusted" else 1
+
+        raise ValueError(f"Unknown roe action: {action!r}")
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        err = {"status": "error", "errors": [str(exc)]}
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_mcp_config(service: InvestigationService, args) -> int:
@@ -785,6 +926,16 @@ def _parse_scope(args) -> Optional[dict[str, Any]]:
         scope["allow_active_recon"] = args.allow_active_recon
     if getattr(args, "allow_authorized_tools", False):
         scope["allow_authorized_tools"] = True
+    if getattr(args, "roe", None):
+        from hub.security.roe import load_roe_file
+
+        scope["roe"] = load_roe_file(args.roe).model_dump(mode="json")
+    if getattr(args, "trusted_pubkey", None):
+        from hub.security.roe import resolve_trusted_pubkeys
+
+        scope["trusted_roe_pubkeys"] = resolve_trusted_pubkeys(args.trusted_pubkey)
+    if getattr(args, "require_signed_roe", False):
+        scope["require_signed_roe"] = True
     return scope or None
 
 
@@ -902,6 +1053,12 @@ def build_parser() -> argparse.ArgumentParser:
                              help="scope denylist entity (repeatable)")
     investigate.add_argument("--allow-active-recon", action="store_true", default=None)
     investigate.add_argument("--allow-authorized-tools", action="store_true", default=False)
+    investigate.add_argument("--roe", default=None,
+                             help="path to signed Rules of Engagement JSON/YAML envelope")
+    investigate.add_argument("--trusted-pubkey", action="append", default=None,
+                             help="pinned Ed25519 public key (base64, PEM, or path) for RoE verification")
+    investigate.add_argument("--require-signed-roe", action="store_true", default=False,
+                             help="fail closed unless a verified signed RoE envelope is active")
     investigate.add_argument("--no-reflection", action="store_true",
                              help="skip the quarantine-safe LLM reflection packet")
     investigate.add_argument("--report", choices=["md", "json", "html"], default=None,
@@ -967,6 +1124,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="scrub PII/tokens in exported DB and omit media unless --keep-stripped-media is set")
     export_cmd.add_argument("--keep-stripped-media", action="store_true",
                             help="re-encode images without EXIF/GPS when exporting with --redact-pii")
+    export_cmd.add_argument("--sign-key", default=None,
+                            help="Ed25519 private key PEM/file to sign ProofPack v3 manifest.sig")
+    export_cmd.add_argument("--signer-key-id", default=None,
+                            help="optional human-readable signer key identifier")
     export_cmd.add_argument("--json", action="store_true")
     export_cmd.set_defaults(handler=cmd_export)
 
@@ -977,8 +1138,50 @@ def build_parser() -> argparse.ArgumentParser:
                             help="replace an existing case with the same target_id")
     import_cmd.add_argument("--target-id", default=None,
                             help="override target_id on import")
+    import_cmd.add_argument("--require-signature", action="store_true", default=False,
+                            help="reject unsigned legacy v2.0.0 bundles")
+    import_cmd.add_argument("--trusted-pubkey", action="append", default=None,
+                            help="pinned Ed25519 public key (base64, PEM, or path)")
     import_cmd.add_argument("--json", action="store_true")
     import_cmd.set_defaults(handler=cmd_import)
+
+    verify_cmd = subparsers.add_parser(
+        "verify-bundle", help="independently verify a .osintcase.zip ProofPack bundle")
+    verify_cmd.add_argument("bundle_path")
+    verify_cmd.add_argument("--pubkey", default=None,
+                            help="Ed25519 public key PEM/base64/file to verify bundle signature against")
+    verify_cmd.add_argument("--trusted-pubkey", action="append", default=None,
+                            help="pinned trusted Ed25519 public key (base64, PEM, or path)")
+    verify_cmd.add_argument("--roe-pubkey", action="append", default=None,
+                            help="pinned trusted Ed25519 public key for roe.json if distinct from bundle signer")
+    verify_cmd.add_argument("--require-signature", action="store_true", default=False,
+                            help="fail verification if the bundle is unsigned")
+    verify_cmd.add_argument("--json", action="store_true")
+    verify_cmd.set_defaults(handler=cmd_verify_bundle)
+
+    roe_cmd = subparsers.add_parser(
+        "roe", help="manage Ed25519 signing keys and signed Rules of Engagement envelopes")
+    roe_sub = roe_cmd.add_subparsers(dest="roe_action", required=True)
+
+    roe_keygen = roe_sub.add_parser("keygen", help="generate a new Ed25519 keypair")
+    roe_keygen.add_argument("--out", required=True, help="output path for PKCS8 private key PEM (0600)")
+    roe_keygen.add_argument("--pub-out", default=None, help="optional path to write base64 public key")
+    roe_keygen.add_argument("--json", action="store_true")
+    roe_keygen.set_defaults(handler=cmd_roe)
+
+    roe_sign = roe_sub.add_parser("sign", help="sign an RoE JSON/YAML file with an Ed25519 private key")
+    roe_sign.add_argument("roe_file")
+    roe_sign.add_argument("--key", required=True, help="Ed25519 private key PEM or file path")
+    roe_sign.add_argument("--out", default=None, help="optional output file path (defaults to overwriting roe_file)")
+    roe_sign.add_argument("--json", action="store_true")
+    roe_sign.set_defaults(handler=cmd_roe)
+
+    roe_verify = roe_sub.add_parser("verify", help="verify an RoE envelope signature against pinned trusted keys")
+    roe_verify.add_argument("roe_file")
+    roe_verify.add_argument("--trusted-pubkey", action="append", default=None,
+                            help="pinned Ed25519 public key (base64, PEM, or path)")
+    roe_verify.add_argument("--json", action="store_true")
+    roe_verify.set_defaults(handler=cmd_roe)
 
     mcp_cfg_cmd = subparsers.add_parser(
         "mcp-config", help="print ready-to-paste MCP server config for an AI client")

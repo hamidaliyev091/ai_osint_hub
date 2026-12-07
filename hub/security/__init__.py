@@ -20,6 +20,23 @@ from hub.security.quarantine import (
     sanitize_untrusted,
     wrap_untrusted,
 )
+from hub.security.roe import (
+    ROE_TRUSTED_PUBKEY_ENV,
+    RoEVerificationResult,
+    env_trusted_pubkeys,
+    is_within_roe_window,
+    load_roe_file,
+    save_roe_file,
+    sign_roe,
+    verify_roe,
+)
+from hub.security.signing import (
+    GENESIS_HASH,
+    chain_hash,
+    generate_keypair,
+    sign_bytes,
+    verify_bytes,
+)
 from hub.security.vault import (
     VaultError,
     read_encrypted_json,
@@ -38,6 +55,19 @@ __all__ = [
     "sanitize_struct",
     "sanitize_untrusted",
     "wrap_untrusted",
+    "ROE_TRUSTED_PUBKEY_ENV",
+    "RoEVerificationResult",
+    "env_trusted_pubkeys",
+    "is_within_roe_window",
+    "load_roe_file",
+    "save_roe_file",
+    "sign_roe",
+    "verify_roe",
+    "GENESIS_HASH",
+    "chain_hash",
+    "generate_keypair",
+    "sign_bytes",
+    "verify_bytes",
     "VaultError",
     "read_encrypted_json",
     "write_encrypted_json",

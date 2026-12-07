@@ -41,11 +41,15 @@ from hub.models import (
     InvestigationState,
     IterationRecord,
     Objective,
+    PolicyAuditEvent,
     RunStatus,
+    ScopeConfig,
+    ToolCapability,
     canonical_json,
     short_id,
     utc_now,
 )
+from hub.security.signing import GENESIS_HASH, chain_hash
 
 SCHEMA_VERSION = "2.0.0"
 BUSY_TIMEOUT_MS = 5000
@@ -230,6 +234,30 @@ CREATE TABLE IF NOT EXISTS ai_insights (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_insights_inv ON ai_insights(investigation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS policy_audit_log (
+    investigation_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL UNIQUE,
+    timestamp_utc TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    execution_mode TEXT NOT NULL DEFAULT '',
+    impact_level TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT '',
+    allowed INTEGER NOT NULL,
+    error_code TEXT,
+    rule_reason_code TEXT NOT NULL,
+    params_sha256 TEXT NOT NULL,
+    targets_sha256 TEXT NOT NULL,
+    roe_id TEXT NOT NULL DEFAULT '',
+    roe_signer_key_id TEXT NOT NULL DEFAULT '',
+    roe_trust_status TEXT NOT NULL DEFAULT '',
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    PRIMARY KEY (investigation_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_policy_audit_inv ON policy_audit_log(investigation_id, seq);
 """
 
 
@@ -1585,6 +1613,150 @@ class ERKGStore:
                 "created_at": row["created_at"],
             })
         return results
+
+    # ════════════════════════════════════════════════════════════════
+    # Policy audit chain
+    # ════════════════════════════════════════════════════════════════
+
+    def append_policy_event(
+        self,
+        investigation_id: str,
+        *,
+        event: Optional[PolicyAuditEvent] = None,
+        capability: Optional[ToolCapability] = None,
+        params: Optional[dict[str, Any]] = None,
+        scope: Optional[ScopeConfig] = None,
+        decision: Any = None,
+        entity_id: str = "",
+        timestamp_utc: Optional[str] = None,
+    ) -> PolicyAuditEvent:
+        """Append one PII-free hash-chained PolicyAuditEvent in a transaction."""
+        with self._lock:
+            with self.transaction():
+                row = self._conn.execute(
+                    "SELECT seq, entry_hash FROM policy_audit_log "
+                    "WHERE investigation_id=? ORDER BY seq DESC LIMIT 1",
+                    (investigation_id,),
+                ).fetchone()
+                next_seq = (int(row["seq"]) + 1) if row is not None else 1
+                prev_hash = str(row["entry_hash"]) if row is not None else GENESIS_HASH
+
+                if event is None:
+                    if capability is None or scope is None or decision is None:
+                        raise ValueError(
+                            "append_policy_event requires either event or capability/scope/decision"
+                        )
+                    from hub.security.policy import build_policy_audit_event
+
+                    built = build_policy_audit_event(
+                        investigation_id,
+                        capability,
+                        params or {},
+                        scope,
+                        decision,
+                        entity_id=entity_id,
+                        seq=next_seq,
+                        prev_hash=prev_hash,
+                        timestamp_utc=timestamp_utc,
+                    )
+                else:
+                    built = event.model_copy(
+                        update={
+                            "investigation_id": investigation_id,
+                            "seq": next_seq,
+                            "prev_hash": prev_hash,
+                            "entry_hash": "",
+                        }
+                    )
+                    built = built.model_copy(
+                        update={"entry_hash": chain_hash(prev_hash, built.hashable_payload())}
+                    )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO policy_audit_log (
+                        investigation_id, seq, event_id, timestamp_utc, tool_id,
+                        entity_id, execution_mode, impact_level, profile, allowed,
+                        error_code, rule_reason_code, params_sha256, targets_sha256,
+                        roe_id, roe_signer_key_id, roe_trust_status, prev_hash, entry_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        built.investigation_id,
+                        int(built.seq),
+                        built.event_id,
+                        built.timestamp_utc,
+                        built.tool_id,
+                        built.entity_id,
+                        built.execution_mode,
+                        built.impact_level,
+                        built.profile,
+                        1 if built.allowed else 0,
+                        built.error_code,
+                        built.rule_reason_code,
+                        built.params_sha256,
+                        built.targets_sha256,
+                        built.roe_id,
+                        built.roe_signer_key_id,
+                        built.roe_trust_status,
+                        built.prev_hash,
+                        built.entry_hash,
+                    ),
+                )
+                return built
+
+    def list_policy_events(self, investigation_id: str) -> list[PolicyAuditEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM policy_audit_log WHERE investigation_id=? ORDER BY seq ASC",
+                (investigation_id,),
+            ).fetchall()
+        events: list[PolicyAuditEvent] = []
+        for row in rows:
+            events.append(
+                PolicyAuditEvent(
+                    seq=int(row["seq"]),
+                    event_id=row["event_id"],
+                    investigation_id=row["investigation_id"],
+                    timestamp_utc=row["timestamp_utc"],
+                    tool_id=row["tool_id"],
+                    entity_id=row["entity_id"],
+                    execution_mode=row["execution_mode"],
+                    impact_level=row["impact_level"],
+                    profile=row["profile"],
+                    allowed=bool(row["allowed"]),
+                    error_code=row["error_code"],
+                    rule_reason_code=row["rule_reason_code"],
+                    params_sha256=row["params_sha256"],
+                    targets_sha256=row["targets_sha256"],
+                    roe_id=row["roe_id"],
+                    roe_signer_key_id=row["roe_signer_key_id"],
+                    roe_trust_status=row["roe_trust_status"],
+                    prev_hash=row["prev_hash"],
+                    entry_hash=row["entry_hash"],
+                )
+            )
+        return events
+
+    def verify_policy_chain(self, investigation_id: str) -> tuple[bool, list[str], str]:
+        """Verify prev_hash -> entry_hash continuity for all events in an investigation."""
+        events = self.list_policy_events(investigation_id)
+        errors: list[str] = []
+        expected_prev = GENESIS_HASH
+        for idx, event in enumerate(events, start=1):
+            if event.seq != idx:
+                errors.append(f"seq gap/mismatch at position {idx}: got {event.seq}")
+            if event.prev_hash != expected_prev:
+                errors.append(
+                    f"seq {event.seq} prev_hash mismatch: expected {expected_prev}, got {event.prev_hash}"
+                )
+            recomputed = chain_hash(event.prev_hash, event.hashable_payload())
+            if event.entry_hash != recomputed:
+                errors.append(
+                    f"seq {event.seq} entry_hash mismatch: expected {recomputed}, got {event.entry_hash}"
+                )
+            expected_prev = event.entry_hash
+        return (len(errors) == 0, errors, expected_prev)
 
     # ════════════════════════════════════════════════════════════════
     # Stats

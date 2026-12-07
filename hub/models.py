@@ -547,6 +547,190 @@ class Objective(BaseModel):
 # Investigation configuration / state
 # ════════════════════════════════════════════════════════════════════════
 
+def _normalize_cidr_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    result: list[str] = []
+    for raw in value:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        net = ipaddress.ip_network(text, strict=False)
+        result.append(str(net))
+    return result
+
+
+def _normalize_asn_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    result: list[str] = []
+    for raw in value:
+        text = str(raw or "").strip().upper()
+        if not text:
+            continue
+        match = re.fullmatch(r"(?:AS)?(\d+)", text)
+        if not match:
+            raise ValueError(f"invalid ASN in scope allow_asns: {raw!r}")
+        result.append(f"AS{match.group(1)}")
+    return result
+
+
+def _validate_deny_url_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    result: list[str] = []
+    for raw in value:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            if text.startswith("re:"):
+                re.compile(text[3:])
+            elif text.startswith("^") or text.endswith("$"):
+                re.compile(text)
+        except re.error as exc:
+            raise ValueError(f"invalid deny_urls regex {text!r}: {exc}") from exc
+        result.append(text)
+    return result
+
+
+_HHMM_START_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_HHMM_END_RE = re.compile(r"^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$")
+
+
+class TimeWindow(BaseModel):
+    """Recurring UTC maintenance window for signed Rules of Engagement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
+    start_hhmm: str
+    end_hhmm: str
+
+    @field_validator("days_of_week", mode="before")
+    @classmethod
+    def _validate_days(cls, value: Any) -> list[int]:
+        if value is None:
+            return [0, 1, 2, 3, 4, 5, 6]
+        days: list[int] = []
+        for raw in value:
+            day = int(raw)
+            if day < 0 or day > 6:
+                raise ValueError(f"days_of_week entries must be in 0..6, got {raw!r}")
+            if day not in days:
+                days.append(day)
+        if not days:
+            raise ValueError("days_of_week must not be empty")
+        return days
+
+    @field_validator("start_hhmm", mode="before")
+    @classmethod
+    def _validate_start(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        if not _HHMM_START_RE.fullmatch(text):
+            raise ValueError(f"invalid start_hhmm UTC time {value!r} (expected HH:MM 00:00..23:59)")
+        return text
+
+    @field_validator("end_hhmm", mode="before")
+    @classmethod
+    def _validate_end(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        if not _HHMM_END_RE.fullmatch(text):
+            raise ValueError(f"invalid end_hhmm UTC time {value!r} (expected HH:MM 00:00..24:00)")
+        return text
+
+
+class RoEEnvelope(BaseModel):
+    """Cryptographically signable Rules of Engagement authorization contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "1.0.0"
+    roe_id: str
+    client_name: str
+    engagement_id: str
+    sow_reference_sha256: str = ""
+    approved_by: str
+    issued_at: str
+    valid_from: str
+    valid_until: str
+    maintenance_windows_utc: list[TimeWindow] = Field(default_factory=list)
+    profile_cap: OperationalProfile = OperationalProfile.STANDARD
+    allow_domains: list[str] = Field(default_factory=list)
+    deny_domains: list[str] = Field(default_factory=list)
+    allow_ips: list[str] = Field(default_factory=list)
+    allow_cidrs: list[str] = Field(default_factory=list)
+    deny_cidrs: list[str] = Field(default_factory=list)
+    allow_asns: list[str] = Field(default_factory=list)
+    deny_urls: list[str] = Field(default_factory=list)
+    allow_entities: list[str] = Field(default_factory=list)
+    deny_entities: list[str] = Field(default_factory=list)
+    allow_authorized_tools: bool = False
+    allow_intrusive: bool = False
+    signer_key_id: str = ""
+    public_key_b64: str = ""
+    signature_b64: str = ""
+
+    @field_validator("allow_cidrs", "deny_cidrs", mode="before")
+    @classmethod
+    def _validate_roe_cidrs(cls, value: Any) -> list[str]:
+        return _normalize_cidr_list(value)
+
+    @field_validator("allow_asns", mode="before")
+    @classmethod
+    def _validate_roe_asns(cls, value: Any) -> list[str]:
+        return _normalize_asn_list(value)
+
+    @field_validator("deny_urls", mode="before")
+    @classmethod
+    def _validate_roe_deny_urls(cls, value: Any) -> list[str]:
+        return _validate_deny_url_list(value)
+
+    def canonical_signable_payload(self) -> dict[str, Any]:
+        payload = self.model_dump(mode="json")
+        payload.pop("signature_b64", None)
+        return payload
+
+    def canonical_signable_bytes(self) -> bytes:
+        return json.dumps(
+            self.canonical_signable_payload(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+
+class PolicyAuditEvent(BaseModel):
+    """PII-free tamper-evident policy decision record (prev_hash -> entry_hash)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int = Field(default=0, ge=0)
+    event_id: str
+    investigation_id: str
+    timestamp_utc: str
+    tool_id: str
+    entity_id: str = ""
+    execution_mode: str = ""
+    impact_level: str = ""
+    profile: str = ""
+    allowed: bool
+    error_code: Optional[str] = None
+    rule_reason_code: str
+    params_sha256: str
+    targets_sha256: str
+    roe_id: str = ""
+    roe_signer_key_id: str = ""
+    roe_trust_status: str = ""
+    prev_hash: str
+    entry_hash: str
+
+    def hashable_payload(self) -> dict[str, Any]:
+        payload = self.model_dump(mode="json")
+        payload.pop("entry_hash", None)
+        return payload
+
+
 class ScopeConfig(BaseModel):
     """Code-enforced collection scope (allowlist / denylist + operational profile)."""
 
@@ -568,56 +752,31 @@ class ScopeConfig(BaseModel):
     allow_authorized_tools: bool = False   # hashcat etc. off unless explicitly enabled
     allow_intrusive: bool = False          # hydra etc. ALWAYS blocked unless true
     block_private_addresses: bool = True
+    roe: Optional[RoEEnvelope] = None
+    require_signed_roe: bool = False
+    trusted_roe_pubkeys: list[str] = Field(default_factory=list)
 
     @field_validator("allow_cidrs", "deny_cidrs", mode="before")
     @classmethod
     def _validate_cidrs(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        result: list[str] = []
-        for raw in value:
-            text = str(raw or "").strip()
-            if not text:
-                continue
-            net = ipaddress.ip_network(text, strict=False)
-            result.append(str(net))
-        return result
+        return _normalize_cidr_list(value)
 
     @field_validator("allow_asns", mode="before")
     @classmethod
     def _validate_asns(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        result: list[str] = []
-        for raw in value:
-            text = str(raw or "").strip().upper()
-            if not text:
-                continue
-            match = re.fullmatch(r"(?:AS)?(\d+)", text)
-            if not match:
-                raise ValueError(f"invalid ASN in scope allow_asns: {raw!r}")
-            result.append(f"AS{match.group(1)}")
-        return result
+        return _normalize_asn_list(value)
 
     @field_validator("deny_urls", mode="before")
     @classmethod
     def _validate_deny_urls(cls, value: Any) -> list[str]:
+        return _validate_deny_url_list(value)
+
+    @field_validator("trusted_roe_pubkeys", mode="before")
+    @classmethod
+    def _validate_trusted_pubkeys(cls, value: Any) -> list[str]:
         if value is None:
             return []
-        result: list[str] = []
-        for raw in value:
-            text = str(raw or "").strip()
-            if not text:
-                continue
-            try:
-                if text.startswith("re:"):
-                    re.compile(text[3:])
-                elif text.startswith("^") or text.endswith("$"):
-                    re.compile(text)
-            except re.error as exc:
-                raise ValueError(f"invalid deny_urls regex {text!r}: {exc}") from exc
-            result.append(text)
-        return result
+        return [str(v).strip() for v in value if str(v or "").strip()]
 
     @model_validator(mode="after")
     def _apply_profile_defaults(self) -> "ScopeConfig":
@@ -638,6 +797,8 @@ class ScopeConfig(BaseModel):
             or self.allow_entities
             or self.deny_domains
             or self.deny_entities
+            or self.roe is not None
+            or self.require_signed_roe
         )
 
 
@@ -1010,6 +1171,9 @@ __all__ = [
     "ExecutionRecord",
     "Hypothesis",
     "Objective",
+    "TimeWindow",
+    "RoEEnvelope",
+    "PolicyAuditEvent",
     "ScopeConfig",
     "BudgetConfig",
     "PivotWeights",

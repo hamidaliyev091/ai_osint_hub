@@ -86,6 +86,10 @@ def _scope_dict(request: InvestigateRequest) -> Optional[dict[str, Any]]:
         scope["allow_authorized_tools"] = True
     if request.profile and str(request.profile).strip():
         scope["profile"] = str(request.profile).strip().lower()
+    if request.roe is not None:
+        scope["roe"] = request.roe
+    if request.require_signed_roe:
+        scope["require_signed_roe"] = True
     return scope or None
 
 

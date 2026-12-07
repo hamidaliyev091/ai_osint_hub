@@ -83,6 +83,9 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
                 deny_urls: Optional[list[str]] = None,
                 allow_entities: Optional[list[str]] = None,
                 deny_entities: Optional[list[str]] = None,
+                roe: Optional[dict[str, Any]] = None,
+                require_signed_roe: bool = False,
+                trusted_roe_pubkeys: Optional[list[str]] = None,
                 include_report: bool = True,
                 name: Optional[str] = None,
                 usernames: Optional[list[str]] = None,
@@ -120,6 +123,9 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         deny_urls: Optional URL prefix or path-regex denylist (e.g. '/checkout').
         allow_entities: Optional entity allowlist ('value' or 'type:value').
         deny_entities: Optional entity denylist ('value' or 'type:value').
+        roe: Optional signed Rules of Engagement (RoE) envelope object.
+        require_signed_roe: Require a cryptographically verified RoE envelope signed by a pinned key.
+        trusted_roe_pubkeys: Optional list of pinned Ed25519 public keys (b64 or PEM) for RoE verification.
         include_report: Also return the evidence-cited Markdown dossier.
         seed_images: Optional list of {filename, data_base64} or local image path entries.
         name/usernames/emails/domains/phones/organizations/locations/urls/ips:
@@ -154,6 +160,21 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         scope["allow_authorized_tools"] = True
     if profile:
         scope["profile"] = str(profile).strip().lower()
+    if roe is not None:
+        scope["roe"] = roe
+    if require_signed_roe:
+        scope["require_signed_roe"] = True
+    if trusted_roe_pubkeys:
+        from hub.security.roe import env_trusted_pubkeys
+
+        if env_trusted_pubkeys():
+            return {
+                "status": "error",
+                "errors": [
+                    "caller-supplied trusted_roe_pubkeys cannot override server-pinned AI_OSINT_HUB_ROE_TRUSTED_PUBKEY"
+                ],
+            }
+        scope["trusted_roe_pubkeys"] = list(trusted_roe_pubkeys)
     structured: dict[str, Any] = {}
     for key, value in (("name", name), ("usernames", usernames), ("emails", emails),
                        ("domains", domains), ("phones", phones),
@@ -426,6 +447,34 @@ def resolve_contradiction(target_id: str, contradiction_id: str,
         winning_claim_id=winning_claim_id,
         note=note,
     )
+
+
+@mcp.tool(meta=_APP_CALLABLE_META)
+def verify_bundle(
+    bundle_path: str,
+    public_key_pem: Optional[str] = None,
+    bundle_pubkey: Optional[str] = None,
+    trusted_pubkey: Optional[str] = None,
+    roe_trusted_pubkeys: Optional[list[str]] = None,
+    require_signature: bool = False,
+) -> dict[str, Any]:
+    """Verify ZIP integrity, file SHA-256 checksums, policy audit hash chain, RoE, and Ed25519 signature."""
+    try:
+        return _service.verify_bundle(
+            bundle_path,
+            public_key_pem=public_key_pem,
+            bundle_pubkey=bundle_pubkey,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            require_signature=require_signature,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return {
+            "valid": False,
+            "trust_status": "invalid",
+            "errors": [str(exc)],
+            "status": "error",
+        }
 
 
 WORKBENCH_UI_URI = "ui://ai-osint-hub/workbench.html"

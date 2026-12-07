@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import os
 import shutil
 import signal
@@ -30,8 +31,9 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hub.models import (
     ErrorCode,
@@ -181,6 +183,9 @@ class RunContext:
     max_concurrent_tools: int = 8
     timeout_override_s: int | None = None
     scratch_dir: str | os.PathLike | None = None
+    now_utc: datetime | None = None
+    trusted_pubkeys: list[str] | None = None
+    audit_sink: Callable[..., Any] | None = None
 
 
 @dataclass
@@ -316,7 +321,13 @@ class ToolRuntime:
             context.scope,
             allow_authorized_tools=True if context.allow_authorized_tools else None,
             allow_intrusive=True if context.allow_intrusive else None,
+            now_utc=context.now_utc,
+            trusted_pubkeys=context.trusted_pubkeys,
         )
+        if context.audit_sink is not None:
+            sink_res = context.audit_sink(capability, safe_params, context, decision)
+            if inspect.isawaitable(sink_res):
+                await sink_res
         if not decision.allowed:
             return finish(_Outcome(
                 ExecutionStatus.ERROR,

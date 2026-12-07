@@ -92,6 +92,8 @@ class InvestigateRequest(BaseModel):
     default_region: Optional[str] = None
     allow_active_recon: bool = False
     allow_authorized_tools: bool = False
+    roe: Optional[dict[str, Any]] = None
+    require_signed_roe: bool = False
     seed_images: list[dict[str, Any]] = Field(default_factory=list)
     max_iterations: int = Field(default=16, ge=1, le=500)
     max_tool_calls: int = Field(default=20, ge=1, le=1000)

@@ -275,6 +275,7 @@ class InvestigationEngine:
         if not effective_input.strip() and seed_images:
             effective_input = self._seed_image_label(seed_images)
         config = build_config(effective_input, overrides)
+        self._validate_scope_roe(config.scope)
         paths = self.paths(config.target_id)
         paths.ensure()
         store = ERKGStore(paths.db, investigation_id=config.target_id)
@@ -314,6 +315,7 @@ class InvestigationEngine:
         if not effective_input.strip() and seed_images:
             effective_input = self._seed_image_label(seed_images)
         config = build_config(effective_input, overrides)
+        self._validate_scope_roe(config.scope)
         paths = self.paths(config.target_id)
         paths.ensure()
         store = ERKGStore(paths.db, investigation_id=config.target_id)
@@ -434,6 +436,7 @@ class InvestigationEngine:
             status=RunStatus.ACTIVE,
             config=config,
         )
+        self._validate_scope_roe(config.scope)
         raw_seeds = self._seed_candidates(config.raw_input, config, structured_seeds)
         if raw_seeds or not seed_images:
             seeds = self._enforce_seed_scope(raw_seeds, config.scope)
@@ -798,56 +801,120 @@ class InvestigationEngine:
                 return True
         return False
 
+    @staticmethod
+    def _validate_scope_roe(scope: ScopeConfig) -> Optional[ScopeConfig]:
+        """Validate signed RoE requirements before creating a case or enforcing seeds."""
+        if scope.require_signed_roe and scope.roe is None:
+            raise EngineError("signed RoE envelope required by scope but none supplied")
+        if scope.roe is None:
+            return None
+        from hub.security.roe import verify_roe
+
+        ver = verify_roe(
+            scope.roe,
+            trusted_pubkeys=scope.trusted_roe_pubkeys or None,
+            allow_widen_env=False,
+        )
+        if ver.trust_status == "invalid":
+            raise EngineError(f"invalid RoE signature: {ver.reason}")
+        if ver.trust_status != "verified_trusted":
+            raise EngineError(f"untrusted RoE signer: {ver.reason}")
+        return ScopeConfig(
+            profile=scope.roe.profile_cap,
+            allow_domains=list(scope.roe.allow_domains),
+            deny_domains=list(scope.roe.deny_domains),
+            allow_ips=list(scope.roe.allow_ips),
+            allow_cidrs=list(scope.roe.allow_cidrs),
+            deny_cidrs=list(scope.roe.deny_cidrs),
+            allow_asns=list(scope.roe.allow_asns),
+            deny_urls=list(scope.roe.deny_urls),
+            allow_entities=list(scope.roe.allow_entities),
+            deny_entities=list(scope.roe.deny_entities),
+            block_private_addresses=scope.block_private_addresses,
+        )
+
     def _enforce_seed_scope(self, seeds: list[EntityCandidate],
                             scope: ScopeConfig) -> list[EntityCandidate]:
-        """Reject seeds that fall outside an explicitly supplied allowlist.
+        """Reject seeds that fall outside an explicitly supplied allowlist or signed RoE.
 
         An explicit ``allow_domains`` / ``allow_ips`` / ``allow_cidrs`` /
-        ``allow_asns`` / ``allow_entities`` is a hard authorization boundary:
-        the investigation must not even start on an out-of-scope seed.
+        ``allow_asns`` / ``allow_entities`` or signed RoE is a hard authorization
+        boundary. Tampered/untrusted RoE envelopes fail closed before execution.
         """
-        has_allowlist = bool(
-            scope.allow_domains
-            or scope.allow_entities
-            or scope.allow_ips
-            or scope.allow_cidrs
-            or scope.allow_asns
-        )
-        if not has_allowlist:
-            kept = list(seeds)
-        else:
-            kept = []
-            allow_entities = {value.strip().lower()
-                              for value in scope.allow_entities if value}
-            host_types = {EntityType.DOMAIN, EntityType.SUBDOMAIN,
-                          EntityType.EMAIL, EntityType.URL}
-            for candidate in seeds:
-                value = candidate.value.strip()
-                lowered = value.lower()
-                if (lowered in allow_entities
-                        or f"{candidate.type.value}:{lowered}" in allow_entities):
-                    kept.append(candidate)
-                    continue
-                if candidate.type == EntityType.IP:
-                    if scope.allow_ips or scope.allow_cidrs:
-                        if _host_allowed(value, scope):
-                            kept.append(candidate)
+        roe_rule_scope = self._validate_scope_roe(scope)
+
+        def _filter_one(candidates: list[EntityCandidate], rule_scope: ScopeConfig) -> tuple[list[EntityCandidate], bool]:
+            has_allowlist = bool(
+                rule_scope.allow_domains
+                or rule_scope.allow_entities
+                or rule_scope.allow_ips
+                or rule_scope.allow_cidrs
+                or rule_scope.allow_asns
+            )
+            if not has_allowlist:
+                kept_local = list(candidates)
+            else:
+                kept_local = []
+                allow_entities = {value.strip().lower()
+                                  for value in rule_scope.allow_entities if value}
+                host_types = {EntityType.DOMAIN, EntityType.SUBDOMAIN,
+                              EntityType.EMAIL, EntityType.URL}
+                for candidate in candidates:
+                    value = candidate.value.strip()
+                    lowered = value.lower()
+                    if (lowered in allow_entities
+                            or f"{candidate.type.value}:{lowered}" in allow_entities):
+                        kept_local.append(candidate)
                         continue
-                    kept.append(candidate)
-                    continue
-                if candidate.type == EntityType.ASN:
-                    if scope.allow_asns:
-                        if asn_in_scope(value, scope):
-                            kept.append(candidate)
+                    if candidate.type == EntityType.IP:
+                        if rule_scope.allow_ips or rule_scope.allow_cidrs:
+                            if _host_allowed(value, rule_scope):
+                                kept_local.append(candidate)
+                            continue
+                        kept_local.append(candidate)
                         continue
-                    kept.append(candidate)
-                    continue
-                if candidate.type not in host_types:
-                    # Person/username/org/location/phone clues are subjects,
-                    # not collection hosts; active tools remain scope-gated.
-                    kept.append(candidate)
-                    continue
-                if scope.allow_domains:
+                    if candidate.type == EntityType.ASN:
+                        if rule_scope.allow_asns:
+                            if asn_in_scope(value, rule_scope):
+                                kept_local.append(candidate)
+                            continue
+                        kept_local.append(candidate)
+                        continue
+                    if candidate.type not in host_types:
+                        kept_local.append(candidate)
+                        continue
+                    if rule_scope.allow_domains:
+                        host = ""
+                        if candidate.type in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
+                            host = value
+                        elif candidate.type == EntityType.EMAIL and "@" in value:
+                            host = value.split("@", 1)[1]
+                        elif candidate.type == EntityType.URL:
+                            host = _url_host(value)
+                        if host and self._host_within(host, rule_scope.allow_domains):
+                            kept_local.append(candidate)
+                            continue
+                    if rule_scope.allow_entities and not rule_scope.allow_domains:
+                        continue
+            was_denied = False
+            if (rule_scope.deny_domains or rule_scope.deny_entities
+                    or rule_scope.deny_cidrs or rule_scope.deny_urls):
+                deny_entities = {value.strip().lower()
+                                 for value in rule_scope.deny_entities if value}
+                filtered: list[EntityCandidate] = []
+                for candidate in kept_local:
+                    value = candidate.value.strip()
+                    lowered = value.lower()
+                    if (lowered in deny_entities
+                            or f"{candidate.type.value}:{lowered}" in deny_entities):
+                        was_denied = True
+                        continue
+                    if candidate.type == EntityType.IP and _host_denied(value, rule_scope):
+                        was_denied = True
+                        continue
+                    if candidate.type == EntityType.URL and url_denied(value, rule_scope):
+                        was_denied = True
+                        continue
                     host = ""
                     if candidate.type in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
                         host = value
@@ -855,42 +922,17 @@ class InvestigationEngine:
                         host = value.split("@", 1)[1]
                     elif candidate.type == EntityType.URL:
                         host = _url_host(value)
-                    if host and self._host_within(host, scope.allow_domains):
-                        kept.append(candidate)
+                    if host and self._host_within(host, rule_scope.deny_domains):
+                        was_denied = True
                         continue
-                # Explicit allow_entities (without allow_domains) or non-matching host: drop.
-                if scope.allow_entities and not scope.allow_domains:
-                    continue
-        denied = False
-        if scope.deny_domains or scope.deny_entities or scope.deny_cidrs or scope.deny_urls:
-            deny_entities = {value.strip().lower()
-                             for value in scope.deny_entities if value}
-            filtered: list[EntityCandidate] = []
-            for candidate in kept:
-                value = candidate.value.strip()
-                lowered = value.lower()
-                if (lowered in deny_entities
-                        or f"{candidate.type.value}:{lowered}" in deny_entities):
-                    denied = True
-                    continue
-                if candidate.type == EntityType.IP and _host_denied(value, scope):
-                    denied = True
-                    continue
-                if candidate.type == EntityType.URL and url_denied(value, scope):
-                    denied = True
-                    continue
-                host = ""
-                if candidate.type in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
-                    host = value
-                elif candidate.type == EntityType.EMAIL and "@" in value:
-                    host = value.split("@", 1)[1]
-                elif candidate.type == EntityType.URL:
-                    host = _url_host(value)
-                if host and self._host_within(host, scope.deny_domains):
-                    denied = True
-                    continue
-                filtered.append(candidate)
-            kept = filtered
+                    filtered.append(candidate)
+                kept_local = filtered
+            return kept_local, was_denied
+
+        kept, denied = _filter_one(seeds, scope)
+        if kept and roe_rule_scope is not None:
+            kept, roe_denied = _filter_one(kept, roe_rule_scope)
+            denied = denied or roe_denied
         if not kept:
             raise EngineError(
                 "seed target is outside the explicitly configured scope allowlist "
@@ -1023,10 +1065,24 @@ class InvestigationEngine:
             try:
                 decision = self._policy_check(capability, pivot, investigation)
             except Exception as exc:  # noqa: BLE001 - policy must fail closed
-                decision = None
-                error_code = ErrorCode.SCOPE_BLOCKED
-                error_message = f"policy gate error: {type(exc).__name__}: {exc}"
-            if decision is not None and not decision.allowed:
+                from hub.security.policy import PolicyDecision
+
+                decision = PolicyDecision(
+                    allowed=False,
+                    error_code=ErrorCode.SCOPE_BLOCKED,
+                    reason=f"policy gate error: {type(exc).__name__}: {exc}",
+                    rule_reason_code="POLICY_GATE_ERROR",
+                )
+            store.append_policy_event(
+                target_id,
+                capability=capability,
+                params=pivot.params,
+                scope=investigation.config.scope,
+                decision=decision,
+                entity_id=pivot.entity_id,
+                timestamp_utc=timestamp,
+            )
+            if not decision.allowed:
                 policy_denied = True
                 error_code = decision.error_code or ErrorCode.SCOPE_BLOCKED
                 error_message = decision.reason
@@ -1306,9 +1362,34 @@ class InvestigationEngine:
             try:
                 decision = self._policy_check(capability, pivot, investigation)
             except Exception as exc:  # noqa: BLE001 - fail closed
-                prepared.append((pivot, capability, True, ErrorCode.SCOPE_BLOCKED,
-                                 f"policy gate error: {type(exc).__name__}: {exc}"))
+                from hub.security.policy import PolicyDecision
+
+                err_dec = PolicyDecision(
+                    allowed=False,
+                    error_code=ErrorCode.SCOPE_BLOCKED,
+                    reason=f"policy gate error: {type(exc).__name__}: {exc}",
+                    rule_reason_code="POLICY_GATE_ERROR",
+                )
+                store.append_policy_event(
+                    target_id,
+                    capability=capability,
+                    params=pivot.params,
+                    scope=investigation.config.scope,
+                    decision=err_dec,
+                    entity_id=pivot.entity_id,
+                    timestamp_utc=timestamp,
+                )
+                prepared.append((pivot, capability, True, ErrorCode.SCOPE_BLOCKED, err_dec.reason))
                 continue
+            store.append_policy_event(
+                target_id,
+                capability=capability,
+                params=pivot.params,
+                scope=investigation.config.scope,
+                decision=decision,
+                entity_id=pivot.entity_id,
+                timestamp_utc=timestamp,
+            )
             if not decision.allowed:
                 prepared.append((pivot, capability, True,
                                  decision.error_code or ErrorCode.SCOPE_BLOCKED, decision.reason))
@@ -2200,7 +2281,8 @@ def build_config(raw_input: str,
         "allow_intrusive", "allow_domains", "deny_domains",
         "allow_ips", "allow_cidrs", "deny_cidrs", "allow_asns",
         "deny_urls", "allow_entities", "deny_entities",
-        "block_private_addresses",
+        "block_private_addresses", "roe", "require_signed_roe",
+        "trusted_roe_pubkeys",
     ):
         if scope_key in overrides:
             value = overrides.pop(scope_key)

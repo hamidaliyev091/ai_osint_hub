@@ -618,6 +618,8 @@ class InvestigationService:
         out_path: Optional[str | Path] = None,
         redact_pii: bool = False,
         keep_stripped_media: bool = False,
+        sign_key: bytes | str | Path | None = None,
+        signer_key_id: Optional[str] = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Export an investigation as a verified ``.osintcase.zip`` bundle."""
         from hub.bundle import export_case_bundle
@@ -630,7 +632,32 @@ class InvestigationService:
             redact_pii=redact_pii,
             keep_stripped_media=keep_stripped_media,
             investigations_dir=inv_dir,
+            sign_key=sign_key,
+            signer_key_id=signer_key_id,
         )
+
+    def verify_bundle(
+        self,
+        source: bytes | str | Path,
+        *,
+        public_key_pem: bytes | str | Path | None = None,
+        bundle_pubkey: bytes | str | Path | None = None,
+        trusted_pubkey: bytes | str | Path | None = None,
+        roe_trusted_pubkeys: Any = None,
+        require_signature: bool = False,
+    ) -> dict[str, Any]:
+        """Verify ZIP integrity, hashes, policy audit chain, RoE, and Ed25519 signature."""
+        from hub.bundle import verify_case_bundle
+
+        report = verify_case_bundle(
+            source,
+            public_key_pem=public_key_pem,
+            bundle_pubkey=bundle_pubkey,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            require_signature=require_signature,
+        )
+        return report.model_dump(mode="json")
 
     def import_bundle(
         self,
@@ -638,6 +665,8 @@ class InvestigationService:
         *,
         overwrite: bool = False,
         new_target_id: Optional[str] = None,
+        require_signature: bool = False,
+        trusted_pubkey: bytes | str | Path | None = None,
     ) -> dict[str, Any]:
         """Validate and atomically import a ``.osintcase.zip`` bundle."""
         from hub.bundle import import_case_bundle
@@ -649,6 +678,8 @@ class InvestigationService:
             overwrite=overwrite,
             new_target_id=new_target_id,
             investigations_dir=inv_dir,
+            require_signature=require_signature,
+            trusted_pubkey=trusted_pubkey,
         )
 
     def mcp_config(self, client: str = "antigravity") -> dict[str, Any]:
