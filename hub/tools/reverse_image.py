@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from hub import __version__ as HUB_VERSION
 from hub.credentials import get_provider_values, provider_status
 from hub.models import ScopeConfig
 from hub.security.policy import assert_safe_host, url_in_scope
@@ -94,7 +95,7 @@ class SerpApiLensProvider:
     ) -> list[dict[str, Any]]:
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
-            "headers": {"User-Agent": "AI-OSINT-Hub/2.2"},
+            "headers": {"User-Agent": f"AI-OSINT-Hub/{HUB_VERSION}"},
             "follow_redirects": False,
         }
         if transport is not None:
@@ -156,7 +157,7 @@ class TinEyeProvider:
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
             "headers": {
-                "User-Agent": "AI-OSINT-Hub/2.2",
+                "User-Agent": f"AI-OSINT-Hub/{HUB_VERSION}",
                 "X-API-Key": api_key,
             },
             "follow_redirects": False,

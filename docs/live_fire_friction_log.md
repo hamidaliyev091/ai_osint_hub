@@ -77,3 +77,41 @@ All 9 friction points observed during the first live-fire run have been logged b
 - **Symptom:** Generated Word tables hugged cell borders, lacked alternating row contrast, and broke 64-char SHA-256 digests awkwardly mid-word.
 - **Root Cause:** `_add_native_table` in `ee/reporting/docx.py` omitted `<w:tcMar>` padding, body row shading, and SHA-256 formatting.
 - **Fix:** Added `_set_cell_margins(..., top=80, bottom=80, left=120, right=120)` (in DXA), subtle `#F8FAFC` zebra shading on alternating data rows, and `Consolas` `8pt` two-line 32-char `<w:br/>` wrapping for 64-character SHA-256 digests in `ee/reporting/docx.py`.
+
+
+---
+
+## Pass 2 — Live Re-Test Findings (`live-scanme-03` & Live Web Workbench)
+
+- **Branch:** `fix/v3.0-live-fire-polish-2` (cut from `master`)
+- **Regression Suite:** `tests/test_v30_live_fire_polish2.py`
+
+### LF-10 — HTTP Fallback, IPv4 Resilience & Network Error Code (`http_headers`, `favicon_hash`)
+- **Symptom:** Against `scanme.nmap.org` (`45.33.32.156`, serving live `HTTP/1.1 200 OK` on port `80/tcp` while `443/tcp` refuses connections), both `http_headers` and `favicon_hash` failed with `ConnectError: All connection attempts failed`, and `favicon_hash` reported `Error code: SPAWN_ERROR`. Additionally, lexicographic sorting in `resolve_safe_ips` placed IPv6 addresses before IPv4, and `_PinnedIPBackend.connect_tcp` did not catch `httpcore.ConnectTimeout`/`TimeoutError` for multi-IP failover.
+- **Root Cause:**
+  1. `hub/tools/builtin/http_headers.py` hardcoded `https://{host}/` using a raw `httpx.AsyncClient` without fallback to `http://` or `_PinnedIPBackend` IP pinning.
+  2. `hub/tools/builtin/favicon_hash.py` normalised bare hosts to `https://` with no `http://` fallback on connection refusal/TLS errors.
+  3. `hub/tools/builtin/_http.py::fetch_safe` mapped `httpx.NetworkError`/`ProtocolError`/`OSError` to `ErrorCode.SPAWN_ERROR` instead of a dedicated network error code, and `_PinnedIPBackend.connect_tcp` only caught `(OSError, httpcore.ConnectError)` while `hub/security/policy.py::resolve_safe_ips` sorted IP strings lexicographically (`2600:...` before `45.33...`).
+- **Fix:**
+  - Added `ErrorCode.NETWORK_ERROR` (`hub/models.py`) and updated `fetch_safe` (`hub/tools/builtin/_http.py`) to classify `(httpx.NetworkError, httpx.ProtocolError, OSError)` as `ErrorCode.NETWORK_ERROR`, support `follow_redirects=False`, sort resolved public IPs IPv4-first (`policy.py` & `_PinnedIPBackend`), split per-IP connect timeouts, and fail over across `ConnectTimeout`/`TimeoutError`/`ConnectError`/`OSError`.
+  - Updated `http_headers.py` and `favicon_hash.py` so bare hosts try `https://` and cleanly fall back to `http://` on `ErrorCode.NETWORK_ERROR` while keeping explicit URL schemes, SSRF guards, `socks5h://` offline validation, and IP pinning intact.
+
+### LF-11 — Shodan `Service` vs `Port` Attribute Duplication (`shodan_lookup` parser)
+- **Symptom:** In `live-scanme-03`, every banner, product, and version from Shodan was duplicated identically on both `Service` (`apache httpd:80/tcp`) and `Port` (`80/tcp`), inflating claim counts (87 claims) and repeating banners verbatim in Section 2.
+- **Root Cause:** `hub/tools/parsers/shodan_lookup.py` assigned the exact same `port_attributes` dict (`service_name`, `module`, `product`, `version`, `banner`) to both `EntityType.PORT` and `EntityType.SERVICE`.
+- **Fix:** Kept `EntityType.PORT` lean (`port`, `protocol`, and `state` when present), attached `banner`, `product`, `service_name`, `version`, and `module` exclusively to `EntityType.SERVICE`, and linked `SERVICE` to `PORT` via `EdgeType.ASSOCIATED_WITH`.
+
+### LF-12 — Executive Summary `CONFIRMED` Claim Count Mismatch (`reporting.py`, `ee/reporting/branding.py`)
+- **Symptom:** The Executive Summary table in `live-scanme-03` reported `CONFIRMED: 1`, while zero rendered claims in Section 2 carried `CONFIRMED`.
+- **Root Cause:** `build_dossier()` (`hub/reporting.py`) counted internal `IDENTIFIED_AS` and seed-intake bookkeeping claims (`clue_field`, `clue_source`, `provenance`) in `summary["claim_statuses"]` and `summary["claim_count"]`, whereas Section 2 (Markdown, HTML, and EE PDF/DOCX) excluded `IDENTIFIED_AS` and internal intake claims.
+- **Fix:** Added `is_visible_finding_claim()` in `hub/reporting.py` and applied the identical filter across `build_dossier()` summary counts (`claim_statuses` + `claim_count`, retaining raw DB total in `total_claim_count`), Markdown, HTML, and EE `extract_deliverable_sections()`.
+
+### LF-13 — Residual `v2.2` / `2.2` Strings & Workbench Browser Caching
+- **Symptom:** Live `GET /` still rendered `v2.2` / `V2.2 WORKBENCH` in the browser across upgrades, and internal HTTP User-Agent constants in `_http.py`, `credentials.py`, and `reverse_image.py` still carried `2.2`.
+- **Root Cause:** `hub/web.py::get_index()` omitted `Cache-Control: no-cache`, allowing browsers to serve cached pre-upgrade HTML, and three backend HTTP headers hardcoded `AI-OSINT-Hub/2.2`.
+- **Fix:** Added `Cache-Control: no-cache` on `/` (`hub/web.py`) and `/` + `/static/workbench/*` in `install_security_middleware` (`hub/api/deps.py`), and switched remaining HTTP User-Agent strings to `hub.__version__`.
+
+### LF-14 — Tools & Policy Bucket Math Dropped 3 `OPTIONAL_UNCONFIGURED` Tools
+- **Symptom:** The Workbench sidebar showed `42/42` total tools, while `Ready (34) + Blocked (1) + Needs Key (4) + Missing (0) = 39`, silently omitting 3 tools (`ghunt`, `h8mail`, `reverse_image_search`).
+- **Root Cause:** `hub/tools/capabilities.py` mapped `OPTIONAL_UNCONFIGURED` to `ui_status = "config_missing"`, and `hub/api/tools.py::_enrich_tool_rows` counted `"config_missing"` into a separate dict key not returned in `{ready, blocked, needs_key, missing}`.
+- **Fix:** Mapped `OPTIONAL_UNCONFIGURED` / `config_missing` cleanly into the `needs_key` UI bucket across `hub/tools/capabilities.py`, `hub/toolchain/doctor.py`, `hub/api/tools.py`, and `hub/static/workbench/app.js` while preserving `availability_reason = "configuration_missing"` and `auth_status = "OPTIONAL_UNCONFIGURED"`, guaranteeing `ready + blocked + needs_key + missing == total`.

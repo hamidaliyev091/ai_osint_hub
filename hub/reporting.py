@@ -186,6 +186,12 @@ def is_internal_intake_claim(predicate: str) -> bool:
     return is_internal_intake_attribute(text.split(":", 1)[1])
 
 
+def is_visible_finding_claim(predicate: str) -> bool:
+    """True when a claim belongs in client-facing Findings and status summaries."""
+    pred = str(predicate or "")
+    return pred != "IDENTIFIED_AS" and not is_internal_intake_claim(pred)
+
+
 def _extract_roe_attestation(investigation: dict[str, Any]) -> Optional[dict[str, str]]:
     """Normalized RoE attestation fields when an investigation carries a signed RoE."""
     scope = investigation.get("scope") or {}
@@ -450,8 +456,9 @@ def build_dossier(store: ERKGStore, target_id: str, *,
              if entry.status == ExecutionStatus.SUCCESS}),
     }
 
+    visible_claims = [claim for claim in claims if is_visible_finding_claim(claim.predicate)]
     claim_status_counts: dict[str, int] = {}
-    for claim in claims:
+    for claim in visible_claims:
         claim_status_counts[claim.status.value] = \
             claim_status_counts.get(claim.status.value, 0) + 1
     entity_type_counts: dict[str, int] = {}
@@ -578,7 +585,8 @@ def build_dossier(store: ERKGStore, target_id: str, *,
         "summary": {
             "entity_count": len(entities),
             "entity_types": entity_type_counts,
-            "claim_count": len(claims),
+            "claim_count": len(visible_claims),
+            "total_claim_count": len(claims),
             "claim_statuses": claim_status_counts,
             "relationship_count": len(relationships),
             "artifact_count": len(artifacts),
@@ -746,8 +754,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             visible_claims = [
                 claim
                 for claim in entity.get("claims", [])
-                if claim.get("predicate") != "IDENTIFIED_AS"
-                and not is_internal_intake_claim(str(claim.get("predicate") or ""))
+                if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
             for claim in visible_claims[:25]:
                 if "entity" in claim["object"] and claim["object"].get("entity"):
@@ -1301,8 +1308,7 @@ footer {{
             visible_claims = [
                 claim
                 for claim in (entity.get("claims") or [])
-                if claim.get("predicate") != "IDENTIFIED_AS"
-                and not is_internal_intake_claim(str(claim.get("predicate") or ""))
+                if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
             for claim in visible_claims[:40]:
                 obj = claim.get("object") or {}
@@ -1630,6 +1636,7 @@ __all__ = [
     "INTERNAL_INTAKE_ATTRIBUTE_KEYS",
     "is_internal_intake_attribute",
     "is_internal_intake_claim",
+    "is_visible_finding_claim",
     "build_dossier",
     "redact_dossier_pii",
     "render_markdown",

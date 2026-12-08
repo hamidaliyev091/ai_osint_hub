@@ -22,11 +22,15 @@ from hub.security.policy import assert_safe_host
 from hub.tools.builtin import BuiltinOutput
 from hub.tools.builtin._http import (
     MAX_BODY_BYTES,
+    FetchResult,
+    _assert_safe_host_offline,
     extract_host,
     failure_output,
     fetch_safe,
+    is_connect_or_tls_error,
     make_client,
     origin_of,
+    resolve_proxy_url,
 )
 
 __all__ = ["collect", "mmh3_x86_32", "shodan_favicon_hash"]
@@ -131,41 +135,87 @@ def _looks_like_html(content_type: str, body: bytes) -> bool:
     return head.startswith((b"<!doctype html", b"<html"))
 
 
-async def _execute(target: str, root_url: str, base_host: str, timeout_sec: int) -> BuiltinOutput:
-    client = make_client(timeout_sec=timeout_sec, follow_redirects=False)
-    async with client:
-        origin = origin_of(root_url) or f"https://{base_host}"
-        ico_url = f"{origin}/favicon.ico"
-        ico_res = await fetch_safe(
-            client, ico_url, validate=assert_safe_host, max_bytes=MAX_ICON_BYTES
-        )
-        if ico_res.error_code == ErrorCode.SCOPE_BLOCKED:
-            return failure_output("favicon_hash blocked by SSRF guard", ico_res)
+async def _execute(
+    target: str,
+    root_url: str,
+    base_host: str,
+    timeout_sec: int,
+    *,
+    scope: ScopeConfig | None = None,
+    allow_http_fallback: bool = False,
+) -> BuiltinOutput:
+    candidate_roots = [root_url]
+    if allow_http_fallback and root_url.startswith("https://"):
+        candidate_roots.append("http://" + root_url[len("https://"):])
 
-        chosen = None
-        if (
-            ico_res.ok
-            and 200 <= ico_res.status_code < 300
-            and ico_res.body
-            and not _looks_like_html(ico_res.headers.get("content-type", ""), ico_res.body)
-        ):
-            chosen = ico_res
-        else:
+    chosen = None
+    last_err_res: FetchResult | None = None
+    final_ico_url = f"{origin_of(root_url) or f'https://{base_host}'}/favicon.ico"
+    client = make_client(timeout_sec=timeout_sec, follow_redirects=False, scope=scope)
+    async with client:
+        for idx, candidate_root in enumerate(candidate_roots):
+            has_fallback = idx + 1 < len(candidate_roots)
+            origin = origin_of(candidate_root) or f"https://{base_host}"
+            ico_url = f"{origin}/favicon.ico"
+            final_ico_url = ico_url
+            ico_res = await fetch_safe(
+                client,
+                ico_url,
+                validate=assert_safe_host,
+                scope=scope,
+                enforce_allowlist=False,
+                max_bytes=MAX_ICON_BYTES,
+            )
+            if ico_res.error_code == ErrorCode.SCOPE_BLOCKED:
+                return failure_output("favicon_hash blocked by SSRF guard", ico_res)
+            if ico_res.error_code == ErrorCode.TIMEOUT:
+                return failure_output("favicon_hash", ico_res)
+            if is_connect_or_tls_error(ico_res) and has_fallback:
+                last_err_res = ico_res
+                continue
+
+            if (
+                ico_res.ok
+                and 200 <= ico_res.status_code < 300
+                and ico_res.body
+                and not _looks_like_html(ico_res.headers.get("content-type", ""), ico_res.body)
+            ):
+                chosen = ico_res
+                break
+
             root_res = await fetch_safe(
-                client, root_url, validate=assert_safe_host, max_bytes=MAX_BODY_BYTES
+                client,
+                candidate_root,
+                validate=assert_safe_host,
+                scope=scope,
+                enforce_allowlist=False,
+                max_bytes=MAX_BODY_BYTES,
             )
             if root_res.error_code == ErrorCode.SCOPE_BLOCKED:
                 return failure_output("favicon_hash blocked by SSRF guard", root_res)
+            if root_res.error_code == ErrorCode.TIMEOUT:
+                return failure_output("favicon_hash", root_res)
+            if is_connect_or_tls_error(root_res) and has_fallback and not ico_res.ok:
+                last_err_res = root_res
+                continue
+
             if root_res.ok and root_res.body:
                 html_text = root_res.body.decode("utf-8", errors="replace")
                 href = _extract_icon_href(html_text)
                 if href:
-                    icon_url = urljoin(root_res.url or root_url, href)
+                    icon_url = urljoin(root_res.url or candidate_root, href)
                     link_res = await fetch_safe(
-                        client, icon_url, validate=assert_safe_host, max_bytes=MAX_ICON_BYTES
+                        client,
+                        icon_url,
+                        validate=assert_safe_host,
+                        scope=scope,
+                        enforce_allowlist=False,
+                        max_bytes=MAX_ICON_BYTES,
                     )
                     if link_res.error_code == ErrorCode.SCOPE_BLOCKED:
                         return failure_output("favicon_hash blocked by SSRF guard", link_res)
+                    if link_res.error_code == ErrorCode.TIMEOUT:
+                        return failure_output("favicon_hash", link_res)
                     if (
                         link_res.ok
                         and 200 <= link_res.status_code < 300
@@ -173,14 +223,21 @@ async def _execute(target: str, root_url: str, base_host: str, timeout_sec: int)
                         and not _looks_like_html(link_res.headers.get("content-type", ""), link_res.body)
                     ):
                         chosen = link_res
-            if chosen is None and ico_res.error:
-                return failure_output("favicon_hash", ico_res)
+                        break
+
+            if ico_res.ok or root_res.ok:
+                last_err_res = None
+                break
+            last_err_res = ico_res if ico_res.error else root_res
+
+        if chosen is None and last_err_res is not None:
+            return failure_output("favicon_hash", last_err_res)
 
     if chosen is None:
         empty = {
             "target": target,
             "base_host": base_host,
-            "url": ico_url,
+            "url": final_ico_url,
             "found": False,
             "mmh3": None,
             "sha256": "",
@@ -194,7 +251,7 @@ async def _execute(target: str, root_url: str, base_host: str, timeout_sec: int)
     payload = {
         "target": target,
         "base_host": base_host,
-        "url": chosen.url or ico_url,
+        "url": chosen.url or final_ico_url,
         "found": True,
         "mmh3": mmh3_val,
         "sha256": sha256_val,
@@ -206,7 +263,6 @@ async def _execute(target: str, root_url: str, base_host: str, timeout_sec: int)
 
 async def collect(params: dict, *, timeout_sec: int, scope: ScopeConfig) -> BuiltinOutput:
     """Fetch a site's favicon and compute Shodan-compatible MurmurHash3 + SHA-256."""
-    _ = scope  # SSRF guard + runtime policy enforce host scope
     target = str((params or {}).get("target") or (params or {}).get("url") or "").strip()
     if not target:
         return BuiltinOutput(
@@ -221,7 +277,12 @@ async def collect(params: dict, *, timeout_sec: int, scope: ScopeConfig) -> Buil
             stderr=f"invalid target: {target!r}",
             error_message=f"favicon_hash received an invalid target: {target!r}",
         )
-    safe, reason = await asyncio.to_thread(assert_safe_host, base_host)
+    proxy_url_val = resolve_proxy_url(scope=scope)
+    proxy_scheme = urlsplit(proxy_url_val).scheme.lower() if proxy_url_val else ""
+    if proxy_scheme == "socks5h":
+        safe, reason = _assert_safe_host_offline(base_host)
+    else:
+        safe, reason = await asyncio.to_thread(assert_safe_host, base_host)
     if not safe:
         return BuiltinOutput(
             exit_code=-1,
@@ -229,9 +290,18 @@ async def collect(params: dict, *, timeout_sec: int, scope: ScopeConfig) -> Buil
             error_code=ErrorCode.SCOPE_BLOCKED,
             error_message=reason,
         )
+    allow_http_fallback = ("://" not in target) and root_url.startswith("https://")
     try:
         return await asyncio.wait_for(
-            _execute(target, root_url, base_host, timeout_sec), timeout=timeout_sec
+            _execute(
+                target,
+                root_url,
+                base_host,
+                timeout_sec,
+                scope=scope,
+                allow_http_fallback=allow_http_fallback,
+            ),
+            timeout=timeout_sec,
         )
     except (asyncio.TimeoutError, TimeoutError):
         msg = f"favicon_hash timed out after {timeout_sec}s for {base_host}"

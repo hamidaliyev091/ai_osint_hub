@@ -158,6 +158,11 @@ def is_public_ip(value: Any) -> bool:
     return address.is_global
 
 
+def _ip_sort_key(addr: str) -> tuple[int, str]:
+    parsed = _as_ip(addr)
+    return (parsed.version if parsed is not None else 99, addr)
+
+
 def resolve_safe_ips(host: str) -> tuple[bool, list[str], str]:
     """Resolve every A/AAAA record for ``host`` and return verified public IPs.
 
@@ -175,11 +180,14 @@ def resolve_safe_ips(host: str) -> tuple[bool, list[str], str]:
         infos = socket.getaddrinfo(normalised, None, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError, OSError) as exc:
         return False, [], f"DNS resolution failed for {normalised}: {exc}"
-    addresses = sorted({
-        str(info[4][0]).split("%", 1)[0]
-        for info in infos
-        if info and info[4]
-    })
+    addresses = sorted(
+        {
+            str(info[4][0]).split("%", 1)[0]
+            for info in infos
+            if info and info[4]
+        },
+        key=_ip_sort_key,
+    )
     if not addresses:
         return False, [], f"no addresses resolved for {normalised}"
     blocked = [value for value in addresses if not is_public_ip(value)]

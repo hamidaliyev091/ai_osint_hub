@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from hub import __version__ as HUB_VERSION
 from hub.security.redaction import (
     clear_secrets,
     masked_preview,
@@ -519,7 +520,7 @@ def test_provider(
     values = _values(key)
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout_sec, connect=min(5.0, timeout_sec)),
-        "headers": {"User-Agent": "AI-OSINT-Hub/2.2"},
+        "headers": {"User-Agent": f"AI-OSINT-Hub/{HUB_VERSION}"},
     }
     if transport is not None:
         client_kwargs["transport"] = transport

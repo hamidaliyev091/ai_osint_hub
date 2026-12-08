@@ -2176,12 +2176,24 @@
       " · allow_domains: " + domains;
   }
 
+  function toolBucketStatus(tool) {
+    if (tool && tool.policy_blocked) { return "blocked"; }
+    var raw = String((tool && tool.ui_status) || (tool && tool.available ? "ready" : "missing")).toLowerCase();
+    if (raw === "blocked") { return "blocked"; }
+    if (raw === "missing" || !(tool && tool.available)) { return "missing"; }
+    if (raw === "needs_key" || raw === "config_missing") { return "needs_key"; }
+    return "ready";
+  }
+
   function renderToolsModal(filterStatus) {
     var list = byId("tools-health-list");
     if (!list) { return; }
     list.textContent = "";
     var tools = (state.toolsData && state.toolsData.tools) || [];
-    var filtered = filterStatus ? tools.filter(function (t) { return t.ui_status === filterStatus; }) : tools;
+    var targetBucket = filterStatus ? String(filterStatus).toLowerCase() : "";
+    var filtered = targetBucket
+      ? tools.filter(function (t) { return toolBucketStatus(t) === targetBucket; })
+      : tools;
     if (!filtered.length) {
       list.appendChild(make("p", "muted", "No tools match this filter."));
       return;
@@ -2198,16 +2210,16 @@
       if (tool.mode) {
         right.appendChild(make("span", "muted mono", String(tool.mode)));
       }
-      var uiSt = String(tool.ui_status || (tool.available ? "ready" : "missing")).toLowerCase();
+      var uiSt = toolBucketStatus(tool);
       var badgeCls = "badge CONFIRMED";
       var label = "READY";
-      if (uiSt === "blocked" || tool.policy_blocked) {
+      if (uiSt === "blocked") {
         badgeCls = "badge BLOCKED";
         label = "BLOCKED";
       } else if (uiSt === "needs_key") {
         badgeCls = "badge SINGLE_SOURCE_LEAD";
         label = "NEEDS KEY";
-      } else if (uiSt === "missing" || !tool.available) {
+      } else if (uiSt === "missing") {
         badgeCls = "badge COLLECTION_FAILURE";
         label = "MISSING";
       }

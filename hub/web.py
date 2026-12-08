@@ -88,7 +88,10 @@ def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def get_index() -> HTMLResponse:
-        return HTMLResponse(content=WORKBENCH_HTML)
+        return HTMLResponse(
+            content=WORKBENCH_HTML,
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/favicon.ico", include_in_schema=False)
     def get_favicon() -> Response:

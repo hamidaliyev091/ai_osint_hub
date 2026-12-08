@@ -158,10 +158,8 @@ def _ui_status(available: bool, auth_status: str, policy_blocked: bool) -> str:
         return "blocked"
     if not available:
         return "missing"
-    if auth_status in {"MISSING_KEY", "PARTIAL"}:
+    if auth_status in {"MISSING_KEY", "PARTIAL", "OPTIONAL_UNCONFIGURED"}:
         return "needs_key"
-    if auth_status == "OPTIONAL_UNCONFIGURED":
-        return "config_missing"
     return "ready"
 
 

@@ -14,7 +14,7 @@ from hub.service import InvestigationService
 
 
 def _enrich_tool_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Ensure every tool row exposes ``policy_blocked``, ``ui_status``, and ``availability_reason``."""
+    """Ensure every tool row classifies into one mutually exclusive UI bucket."""
     enriched: list[dict[str, Any]] = []
     counts = {"ready": 0, "blocked": 0, "needs_key": 0, "missing": 0}
     for row in rows or []:
@@ -22,19 +22,22 @@ def _enrich_tool_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
         mode_val = str(item.get("mode") or "").strip().lower()
         policy_blocked = bool(item.get("policy_blocked")) or mode_val == "intrusive_blocked"
         item["policy_blocked"] = policy_blocked
-        ui_status = str(item.get("ui_status") or "").strip().lower()
-        if not ui_status:
-            if policy_blocked:
-                ui_status = "blocked"
-            elif not item.get("available"):
-                ui_status = "missing"
-            elif str(item.get("auth_status") or "") in {"MISSING_KEY", "PARTIAL"}:
-                ui_status = "needs_key"
-            else:
-                ui_status = "ready"
+        raw_ui_status = str(item.get("ui_status") or "").strip().lower()
+        auth_status = str(item.get("auth_status") or "").strip().upper()
+        if policy_blocked or raw_ui_status == "blocked":
+            ui_status = "blocked"
+        elif not item.get("available") or raw_ui_status == "missing":
+            ui_status = "missing"
+        elif (
+            raw_ui_status in {"needs_key", "config_missing"}
+            or auth_status in {"MISSING_KEY", "PARTIAL", "OPTIONAL_UNCONFIGURED"}
+        ):
+            ui_status = "needs_key"
+        else:
+            ui_status = "ready"
         item["ui_status"] = ui_status
         item.setdefault("availability_reason", "available" if ui_status == "ready" else ui_status)
-        counts[ui_status] = counts.get(ui_status, 0) + 1
+        counts[ui_status] += 1
         enriched.append(item)
     return enriched, counts
 

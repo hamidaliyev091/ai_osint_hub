@@ -213,7 +213,7 @@ def extract_deliverable_sections(
     redact_pii: bool = False,
 ) -> dict[str, Any]:
     """Build normalized consultancy report data shared across PDF & DOCX renderers."""
-    from hub.reporting import is_internal_intake_claim, redact_dossier_pii
+    from hub.reporting import is_visible_finding_claim, redact_dossier_pii
 
     clean = redact_dossier_pii(dossier) if redact_pii else copy.deepcopy(dossier)
     inv = clean.get("investigation") or {}
@@ -300,7 +300,7 @@ def extract_deliverable_sections(
     for ent in entities:
         for cl in ent.get("claims") or []:
             pred = str(cl.get("predicate") or "")
-            if is_internal_intake_claim(pred):
+            if not is_visible_finding_claim(pred):
                 continue
             aids = list(cl.get("artifact_ids") or [])
             if not aids and cl.get("status") != "HYPOTHESIS":

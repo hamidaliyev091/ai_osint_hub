@@ -661,10 +661,8 @@ def export_cli_table_rows(*, force_health: bool = False) -> list[dict[str, Any]]
             ui_status = "blocked"
         elif not avail:
             ui_status = "missing"
-        elif auth_status in {"MISSING_KEY", "PARTIAL"}:
+        elif auth_status in {"MISSING_KEY", "PARTIAL", "OPTIONAL_UNCONFIGURED"}:
             ui_status = "needs_key"
-        elif auth_status == "OPTIONAL_UNCONFIGURED":
-            ui_status = "config_missing"
         else:
             ui_status = "ready"
         rows.append({

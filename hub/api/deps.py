@@ -301,6 +301,8 @@ def install_security_middleware(app: FastAPI) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        if path == "/" or path.startswith("/static/workbench/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
         if path == "/":
             response.headers.setdefault(
                 "Content-Security-Policy",

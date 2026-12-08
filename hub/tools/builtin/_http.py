@@ -28,6 +28,7 @@ from urllib.parse import urljoin, urlsplit
 import httpcore
 import httpx
 
+from hub import __version__ as HUB_VERSION
 from hub.models import ErrorCode, ScopeConfig
 from hub.security.policy import assert_safe_host, is_public_ip, resolve_safe_ips, url_in_scope
 from hub.security.redaction import register_secret, scrub_proxy_credentials
@@ -57,9 +58,10 @@ __all__ = [
     "fetch_safe",
     "decode_json",
     "failure_output",
+    "is_connect_or_tls_error",
 ]
 
-USER_AGENT = "AI-OSINT-Hub/2.2 (+https://github.com/hamidaliyev091/ai_osint_hub)"
+USER_AGENT = f"AI-OSINT-Hub/{HUB_VERSION} (+https://github.com/hamidaliyev091/ai_osint_hub)"
 UA_PROFILES: dict[str, str] = {
     "default": USER_AGENT,
     "browser": (
@@ -99,6 +101,14 @@ def _assert_safe_host_offline(host: str) -> tuple[bool, str]:
     return True, f"public IP address {norm}"
 
 
+def _ip_version_sort_key(ip: str) -> tuple[int, str]:
+    """Order IPv4 addresses ahead of IPv6 for deterministic dual-stack failover."""
+    try:
+        return (ipaddress.ip_address(str(ip).strip("[]")).version, str(ip))
+    except ValueError:
+        return (99, str(ip))
+
+
 class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
     """Wrap an httpcore AsyncNetworkBackend to connect strictly to SSRF-pinned IPs."""
 
@@ -116,20 +126,31 @@ class _PinnedIPBackend(httpcore.AsyncNetworkBackend):
         pins = _PINNED_HOST_IPS.get()
         key = str(host or "").strip().lower().rstrip(".").strip("[]")
         if pins and key in pins:
-            pinned_ips = pins[key]
+            ordered_ips = sorted(pins[key], key=_ip_version_sort_key)
             last_exc: Exception | None = None
-            for ip in pinned_ips:
+            per_ip_timeout = (
+                max(0.5, float(timeout) / len(ordered_ips))
+                if (timeout is not None and len(ordered_ips) > 1)
+                else timeout
+            )
+            for ip in ordered_ips:
                 if not is_public_ip(ip):
                     raise httpcore.ConnectError(f"pinned IP blocked as non-public: {ip!r}")
                 try:
                     return await self._inner.connect_tcp(
                         host=ip,
                         port=port,
-                        timeout=timeout,
+                        timeout=per_ip_timeout,
                         local_address=local_address,
                         socket_options=socket_options,
                     )
-                except (OSError, httpcore.ConnectError) as exc:
+                except (
+                    OSError,
+                    httpcore.ConnectError,
+                    httpcore.ConnectTimeout,
+                    TimeoutError,
+                    asyncio.TimeoutError,
+                ) as exc:
                     last_exc = exc
             if last_exc is not None:
                 raise last_exc
@@ -356,6 +377,7 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                      *, validate: Callable[[str], tuple[bool, str]] = assert_safe_host,
                      scope: ScopeConfig | None = None,
                      enforce_allowlist: bool = False,
+                     follow_redirects: bool = True,
                      max_hops: int = MAX_REDIRECT_HOPS,
                      max_bytes: int = MAX_BODY_BYTES,
                      method: str = "GET") -> FetchResult:
@@ -428,7 +450,7 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                     headers = header_map(response)
                     final_url = str(response.url)
                     location = headers.get("location", "")
-                    if status in REDIRECT_STATUSES and location:
+                    if follow_redirects and status in REDIRECT_STATUSES and location:
                         if hop >= max_hops:
                             return FetchResult(
                                 url=final_url, status_code=status, headers=headers, hops=hops,
@@ -456,6 +478,15 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
             return FetchResult(url=current, hops=hops,
                                error=scrub_proxy_credentials(f"request timed out: {type(exc).__name__}: {exc}"),
                                error_code=ErrorCode.TIMEOUT)
+        except (httpx.NetworkError, httpx.ProtocolError, OSError) as exc:
+            return FetchResult(
+                url=current,
+                hops=hops,
+                error=scrub_proxy_credentials(
+                    f"network connection failed: {type(exc).__name__}: {exc}"
+                ),
+                error_code=ErrorCode.NETWORK_ERROR,
+            )
         except httpx.HTTPError as exc:
             return FetchResult(url=current, hops=hops,
                                error=scrub_proxy_credentials(f"HTTP request failed: {type(exc).__name__}: {exc}"),
@@ -474,6 +505,11 @@ def decode_json(body: bytes) -> Any:
         return json.loads(text)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid JSON response: {exc}") from None
+
+
+def is_connect_or_tls_error(result: FetchResult) -> bool:
+    """Return True when ``result`` failed due to connection refusal, TLS, or network I/O."""
+    return result.error_code == ErrorCode.NETWORK_ERROR
 
 
 def failure_output(label: str, result: FetchResult, *, extra: str = "") -> BuiltinOutput:

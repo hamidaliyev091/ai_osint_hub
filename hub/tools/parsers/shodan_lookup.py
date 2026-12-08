@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from hub.models import EdgeType, EntityType
 from hub.tools.base import (
@@ -179,22 +180,34 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         service_name = product or module or "unknown"
         port_value = f"{port}/{transport}"
         service_value = f"{service_name.lower()}:{port_value}"
+        state = _as_text(item.get("state")).lower()
+        port_attributes: dict[str, Any] = {"port": port, "protocol": transport}
+        if state:
+            port_attributes["state"] = state
+        port_evidence = f"Shodan reported port {port_value} for {scan_ip or target_value or 'host'}"
+        service_attributes = {
+            "port": port,
+            "protocol": transport,
+            "service_name": service_name,
+            "module": module,
+            "product": product,
+            "version": version,
+            "banner": banner,
+        }
         evidence = (f"Shodan service banner {service_value}"
                     + (f" version={version}" if version else "")
                     + (f": {banner}" if banner else ""))
-        port_attributes = {"port": port, "protocol": transport,
-                           "service_name": service_name,
-                           "module": module, "product": product,
-                           "version": version, "banner": banner}
-        add_entity(EntityType.PORT, port_value, 0.85, evidence,
+        add_entity(EntityType.PORT, port_value, 0.85, port_evidence,
                    metadata={"source": "shodan", **port_attributes},
                    attributes=port_attributes)
         add_entity(EntityType.SERVICE, service_value, 0.82, evidence,
-                   metadata={"source": "shodan", **port_attributes},
-                   attributes=port_attributes)
+                   metadata={"source": "shodan", **service_attributes},
+                   attributes=service_attributes)
+        add_relation(EntityType.SERVICE, service_value, EdgeType.ASSOCIATED_WITH,
+                     EntityType.PORT, port_value, 0.82, evidence)
         if scan_ip:
             add_relation(EntityType.IP, scan_ip, EdgeType.ASSOCIATED_WITH,
-                         EntityType.PORT, port_value, 0.85, evidence)
+                         EntityType.PORT, port_value, 0.85, port_evidence)
             add_relation(EntityType.IP, scan_ip, EdgeType.ASSOCIATED_WITH,
                          EntityType.SERVICE, service_value, 0.82, evidence)
 
