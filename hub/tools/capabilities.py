@@ -12,7 +12,10 @@ Python before any subprocess is spawned.
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from hub.models import (
     AvailabilityReason,
@@ -25,8 +28,6 @@ from hub.models import (
     ToolCapability,
     utc_now,
 )
-from pathlib import Path
-
 from hub.erkg.store import default_home
 from hub.tools import cooldown, locator
 from hub.tools.base import load_parser
@@ -37,6 +38,7 @@ __all__ = [
     "capability_auth",
     "capability_auth_ready",
     "capability_availability_reason",
+    "prepare_ffuf_url",
     "register",
     "unregister",
     "get_tool",
@@ -274,6 +276,58 @@ def build_params_for_entity(capability: ToolCapability,
         if pspec.required:
             return None
     return params
+
+
+_FFUF_STATIC_MEDIA_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".svgz", ".ico", ".bmp",
+    ".avif", ".tif", ".tiff", ".mp4", ".mp3", ".webm", ".wav", ".avi", ".mov",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".css", ".map", ".pdf", ".zip",
+    ".gz", ".tar", ".rar", ".7z", ".exe", ".dmg", ".apk",
+})
+_FFUF_FILE_EXTENSIONS = frozenset({
+    ".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".txt", ".json", ".xml",
+    ".js", ".mjs", ".cgi", ".pl", ".rb", ".py", ".do", ".action",
+})
+_FFUF_AVATAR_PATH_RE = re.compile(r"(?:^|/)(?:avatars?(?:/|$)|u/\d+(?:/|$))", re.IGNORECASE)
+
+
+def prepare_ffuf_url(raw_url: str) -> tuple[Optional[str], str]:
+    """Normalize a target URL for ``ffuf_fuzz`` without appending ``/FUZZ`` after queries or static media."""
+    text = str(raw_url or "").strip()
+    if not text:
+        return None, "ffuf_fuzz: empty target URL"
+    if "://" not in text:
+        text = f"https://{text}"
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None, f"ffuf_fuzz: malformed target URL {raw_url!r}"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parts.netloc or not parts.hostname:
+        return None, f"ffuf_fuzz: unsupported or invalid URL {raw_url!r}"
+
+    path = parts.path or ""
+    query = parts.query or ""
+    if "FUZZ" in path and "FUZZ" not in query:
+        return urlunsplit((scheme, parts.netloc, path, "", "")), ""
+    if "FUZZ" in query:
+        return urlunsplit((scheme, parts.netloc, path or "/", query, "")), ""
+
+    low_path = path.lower()
+    last_seg = path.rstrip("/").rsplit("/", 1)[-1] if path.strip("/") else ""
+    last_dot = last_seg.rfind(".")
+    ext = last_seg[last_dot:].lower() if last_dot > 0 else ""
+    if ext in _FFUF_STATIC_MEDIA_EXTENSIONS:
+        return None, f"ffuf_fuzz skipped static media/file endpoint: {raw_url!r}"
+    if _FFUF_AVATAR_PATH_RE.search(low_path):
+        return None, f"ffuf_fuzz skipped avatar/media endpoint: {raw_url!r}"
+
+    clean_path = path.rstrip("/")
+    if ext in _FFUF_FILE_EXTENSIONS:
+        clean_path = clean_path.rsplit("/", 1)[0].rstrip("/")
+    if clean_path and not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    return f"{scheme}://{parts.netloc}{clean_path}/FUZZ", ""
 
 
 def validate_params(capability: ToolCapability, params: dict[str, Any]) -> list[str]:
@@ -1345,11 +1399,12 @@ def _install_default_registry() -> None:
         timeout_sec=300, rate_limit_rps=0.1, reliability=0.80, prior_yield=0.60,
         invocation=InvocationSpec(
             kind="binary", binary="ffuf", cli_map={"url": "-u", "wordlist": "-w"},
-            extra_flags=["-s", "-json", "-mc", "200,204,301,302,307,401,403"],
+            extra_flags=["-s", "-json", "-ac", "-mc", "200,204,301,302,307,401,403"],
         ),
         parser_ref="hub.tools.parsers.ffuf_fuzz:parse",
         invocation_verified=True,
-        notes="Uses explicit wordlist or bundled static/wordlists/common_web.txt; auto-appends /FUZZ.",
+        notes=("Uses explicit wordlist or bundled static/wordlists/common_web.txt; "
+               "enables -ac auto-calibration and normalizes clean directory/origin /FUZZ roots."),
     ))
     register(_cap(
         tool_id="reverse_image_search", display_name="Opt-In Reverse Image Search (BYOK)",
@@ -1409,21 +1464,21 @@ def _install_default_registry() -> None:
     register(_cap(
         tool_id="repo_secrets",
         display_name="Repository & JS Secret Scanner",
-        description="Scan public repos/URLs for regex & high-entropy leaked secrets (masked + SHA-256 only).",
-        accepted_entity_types=[EntityType.REPOSITORY, EntityType.URL],
+        description="Scan public Git repositories (and verified repo URLs) for regex & high-entropy leaked secrets (masked + SHA-256 only).",
+        accepted_entity_types=[EntityType.REPOSITORY],
         produced_entity_types=[EntityType.CREDENTIAL, EntityType.VULNERABILITY],
         execution_mode=ExecutionMode.PASSIVE,
         touches_target=True,
         impact_level=ImpactLevel.DIRECT_PROBE,
         upstream_origin="repo_secrets",
         parameters={
-            "target": _param("target", format_="repo_or_url", description="Repository slug or URL"),
+            "target": _param("target", format_="repo_or_url", description="Repository slug or verified Git repository URL"),
             "local_path": _param("local_path", required=False, description="Optional local file/dir path"),
         },
         timeout_sec=30, rate_limit_rps=2.0, reliability=0.88, prior_yield=0.80,
         invocation=InvocationSpec(kind="builtin", builtin_ref="hub.tools.builtin.repo_secrets:collect"),
         parser_ref="hub.tools.parsers.repo_secrets:parse",
-        notes="Unlocks REPOSITORY entities; never persists raw matched live secrets.",
+        notes="Unlocks REPOSITORY entities (rejects image/CDN URLs); never persists raw matched live secrets.",
     ))
     register(_cap(
         tool_id="doc_metadata",

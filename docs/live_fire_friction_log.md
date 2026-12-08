@@ -115,3 +115,41 @@ All 9 friction points observed during the first live-fire run have been logged b
 - **Symptom:** The Workbench sidebar showed `42/42` total tools, while `Ready (34) + Blocked (1) + Needs Key (4) + Missing (0) = 39`, silently omitting 3 tools (`ghunt`, `h8mail`, `reverse_image_search`).
 - **Root Cause:** `hub/tools/capabilities.py` mapped `OPTIONAL_UNCONFIGURED` to `ui_status = "config_missing"`, and `hub/api/tools.py::_enrich_tool_rows` counted `"config_missing"` into a separate dict key not returned in `{ready, blocked, needs_key, missing}`.
 - **Fix:** Mapped `OPTIONAL_UNCONFIGURED` / `config_missing` cleanly into the `needs_key` UI bucket across `hub/tools/capabilities.py`, `hub/toolchain/doctor.py`, `hub/api/tools.py`, and `hub/static/workbench/app.js` while preserving `availability_reason = "configuration_missing"` and `auth_status = "OPTIONAL_UNCONFIGURED"`, guaranteeing `ready + blocked + needs_key + missing == total`.
+
+
+---
+
+## Pass 3 — Live DEEP Person/Handle + Seed-Photo Findings
+
+- **Branch:** `fix/v3.0-live-fire-polish-3` (cut from `master` at `893a73a`)
+- **Regression Suite:** `tests/test_v30_live_fire_polish3.py`
+
+### LF-15 — Active Scanners Brute-Forcing Third-Party Avatars, Query-String `/FUZZ` & Wildcard `200 OK` Floods
+- **Symptom:** Running `DEEP` + `allow_active_recon=True` on a Person/Handle + seed-photo case with no `allow_domains` caused `ffuf_fuzz` to brute-force `https://avatars.githubusercontent.com/u/1645233?v=4` and `https://gravatar.com/avatar/...?d=404`, appending `/FUZZ` after the query string (`?v=4/.env`, `?d=404/wp-admin`). Both CDNs returned identical `200 OK` lengths (`20581` / `3715`) for every wordlist path, injecting 294 fake findings (`/.env`, `/.git/config`, `/wp-admin`) into the ERKG.
+- **Root Cause:**
+  1. `hub/security/policy.py` permitted `ACTIVE_RECON` and active web tools when `allow_domains`/`allow_ips`/`allow_cidrs`/`allow_entities`/RoE were all empty, and had no third-party social/CDN/avatar host guardrail.
+  2. `hub/tools/runtime.py` concatenated `raw_url.rstrip("/") + "/FUZZ"` directly onto URLs with query strings and avatar/image paths, `ffuf_fuzz` omitted `-ac` auto-calibration, and `hub/tools/parsers/ffuf_fuzz.py` ingested uniform wildcard `200 OK` lengths verbatim.
+- **Fix:**
+  - Enforced explicit scope boundaries (`ACTIVE_SCOPE_BOUNDARY_REQUIRED`) and a `THIRD_PARTY_PLATFORM_HOSTS` denylist (`THIRD_PARTY_PLATFORM_BLOCKED`, overrideable only by explicit allowlist/RoE) for active web/network scanners (`ffuf_fuzz`, `nuclei_scan`, `nmap`, `nmap_scan`, `whatweb`, `photon_crawler`) in `hub/security/policy.py`, `hub/investigation/pivot.py`, and `hub/investigation/hypotheses.py`.
+  - Added `prepare_ffuf_url` (`hub/tools/capabilities.py`, wired in `hub/tools/runtime.py`) to strip queries/fragments and file suffixes, reject static media/avatar paths, and enable `-ac` auto-calibration on `ffuf_fuzz`.
+  - Added `WILDCARD_REPEAT_THRESHOLD = 8` soft-200/wildcard collapse in `hub/tools/parsers/ffuf_fuzz.py`.
+
+### LF-16 — Self-Duplicate Visual Registration & Fake "100% Cross-Platform Match" Alerts
+- **Symptom:** Harvested avatars were registered twice (`media/github_avatar_<hash>.jpg` as `MEDIA` and `github_avatar_<hash>.jpg` as `GITHUB_AVATAR`, same for Gravatar), causing the visual correlator to match each file against its own duplicate copy and emit false `100% pHash Cross-platform visual match` alerts.
+- **Root Cause:** `hub/tools/visual_harvester.py` stamped `media_file` on both the `URL` entity and its companion `HASH` entity; `hub/service.py::_collect_visuals`, `hub/reporting.py::build_dossier`, and `hub/erkg/analytics.py` (`correlate_visual_assets` / `correlate_perceptual_hashes`) did not deduplicate `media/<file>` vs `<file>` or companion `HASH` copies of the same underlying visual asset.
+- **Fix:** Removed duplicate `media_file` metadata from companion `HASH` candidates in `hub/tools/visual_harvester.py`, deduplicated visual assets by canonical filename and non-`media_asset` `sha256` across `hub/service.py` and `hub/reporting.py`, and excluded self-duplicate companion entities/pairs in `hub/erkg/analytics.py` while keeping genuine cross-platform matches intact.
+
+### LF-17 — Generic First-Name Auto-Derivation & Uncorroborated GitHub Person Merge
+- **Symptom:** Supplying structured `FULL NAME = Hamid` alongside explicit `USERNAMES = hamiddaliyev` auto-created `username: hamid` via single-word hypothesis generation, causing `github_osint` to query `github.com/hamid` (a different person in Munich) and merge his org, location, emails, and 22 repos onto seed `person: hamid`.
+- **Root Cause:** `hub/intake.py::MultiClueIntake.hypothesis_drafts` synthesized bare single-word first names as `USERNAME` hypotheses even when explicit handles/emails existed or the name was short/generic, and `hub/erkg/ingestion.py` merged colliding `PERSON` names from `github_osint` onto seed `PERSON` entities without checking handle/email corroboration or location/org conflicts.
+- **Fix:** Stopped `MultiClueIntake` from synthesizing bare single-token first names when explicit handles/emails exist or when the token is a short pure-alpha name (`hub/intake.py`), propagated GitHub profile metadata in `hub/tools/parsers/github_osint.py`, and added `_disambiguate_github_persons` + disambiguated-person merge guards in `hub/erkg/ingestion.py`.
+
+### LF-18 — Broken Repository Overview URLs & `repo_secrets` Probing Avatar URLs
+- **Symptom:** Repository overview links rendered as `https://hamid/laravel` (missing `github.com/`), and `repo_secrets` ran 5 times against `avatars.githubusercontent.com` / generic `URL` entities instead of Git repositories.
+- **Root Cause:** `hub/service.py::overview` prepended `https://` onto `owner/repo` slugs when `metadata["url"]` was missing, `hub/tools/parsers/github_osint.py` omitted canonical `url` metadata on `REPOSITORY` entities, and `repo_secrets` accepted `EntityType.URL` in `hub/tools/capabilities.py` without validating Git repository targets in `hub/tools/builtin/repo_secrets.py`.
+- **Fix:** Stored and rendered full canonical `https://github.com/<owner>/<repo>` URLs in `hub/tools/parsers/github_osint.py` and `hub/service.py::_canonical_repo_url`, restricted `repo_secrets` `accepted_entity_types` to `[EntityType.REPOSITORY]` (`hub/tools/capabilities.py`), and rejected image/CDN/non-repo URLs in `hub/tools/builtin/repo_secrets.py`.
+
+### LF-19 — `darkweb_ahmia` HTTP 504 Misclassified as `SPAWN_ERROR` & Skipped Dossier Section Numbers
+- **Symptom:** `darkweb_ahmia` HTTP 504 logged `Error code: SPAWN_ERROR` instead of `NETWORK_ERROR`, and Markdown/HTML dossiers jumped from `7. Method & Epistemic Model` to `10. Visual Forensics & Image Correlation` when intermediate sections (8–9) were empty.
+- **Root Cause:** `hub/tools/builtin/darkweb_ahmia.py` mapped non-2xx upstream HTTP statuses and transport errors to `ErrorCode.SPAWN_ERROR` via `_unavailable` / `failure_output`, and `hub/reporting.py` hardcoded section numbers `8`, `9`, `10`, `11` on optional sections.
+- **Fix:** Mapped upstream HTTP non-2xx statuses and transport connection errors in `hub/tools/builtin/darkweb_ahmia.py` to `ErrorCode.NETWORK_ERROR` (preserving `TIMEOUT`, `RATE_LIMITED`, and missing-token `SPAWN_ERROR`), and dynamically numbered rendered sections sequentially (`1, 2, 3...`) in both `render_markdown` and `render_html` (`hub/reporting.py`).

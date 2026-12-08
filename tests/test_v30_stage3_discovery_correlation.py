@@ -824,8 +824,8 @@ class TestYamlCorrelationEngine:
             dossier = reporting.build_dossier(store, tid)
             assert dossier["summary"]["correlated_finding_count"] >= 1
             assert any(cf["rule_id"] == "subdomain_takeover" for cf in dossier["correlated_findings"])
-            assert "## 11. Correlated Attack-Path Findings" in reporting.render_markdown(dossier)
-            assert "11. Correlated Attack-Path Findings" in reporting.render_html(dossier)
+            assert "## 9. Correlated Attack-Path Findings" in reporting.render_markdown(dossier)
+            assert "9. Correlated Attack-Path Findings" in reporting.render_html(dossier)
         finally:
             store.close()
 

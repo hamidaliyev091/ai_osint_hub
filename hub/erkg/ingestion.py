@@ -22,6 +22,10 @@ from hub.erkg.resolution import (
     derive_entity_drafts,
     is_noreply_email,
     is_valid_username,
+    normalize_email,
+    normalize_location,
+    normalize_organization,
+    normalize_person,
 )
 from hub.erkg.store import ERKGStore
 from hub.models import EdgeType, Entity, EntityType, EpistemicStatus, param_hash
@@ -72,6 +76,9 @@ class EvidenceIngestor:
                artifact_id: str, tool_id: str, accepted_types: Iterable[EntityType],
                timestamp: str) -> IngestResult:
         result = IngestResult(warnings=list(parse_output.warnings))
+        parse_output = self._disambiguate_github_persons(
+            investigation_id, parse_output, tool_id, result
+        )
         before_claims = self.store.count_claims(investigation_id)
         before_contradictions = len(self.store.list_contradictions(investigation_id))
         _ = accepted_types
@@ -112,6 +119,233 @@ class EvidenceIngestor:
             0, len(self.store.list_contradictions(investigation_id)) - before_contradictions)
         self._unify_duplicate_persons(investigation_id, timestamp, result)
         return result
+
+    def _disambiguate_github_persons(
+        self,
+        investigation_id: str,
+        parse_output: ParseOutput,
+        tool_id: str,
+        result: IngestResult,
+    ) -> ParseOutput:
+        """Prevent uncorroborated GitHub profiles from merging onto colliding seed PERSON nodes."""
+        has_github_person = any(
+            cand.type == EntityType.PERSON
+            and (
+                tool_id == "github_osint"
+                or (cand.metadata or {}).get("source") == "github"
+            )
+            for cand in parse_output.entities
+        )
+        if not has_github_person:
+            return parse_output
+
+        inv = self.store.get_investigation(investigation_id)
+        seed_set = set(inv.seed_entity_ids) if inv is not None else set()
+        all_entities = {e.entity_id: e for e in self.store.list_entities(investigation_id)}
+        seed_persons = [
+            ent for ent in all_entities.values()
+            if ent.type == EntityType.PERSON
+            and (
+                ent.entity_id in seed_set
+                or (ent.metadata or {}).get("provenance") == "USER_PROVIDED_SEED"
+            )
+        ]
+        if not seed_persons:
+            return parse_output
+
+        ignored_statuses = {
+            EpistemicStatus.HYPOTHESIS,
+            EpistemicStatus.CONTRADICTED,
+            EpistemicStatus.COLLECTION_FAILURE,
+        }
+        all_claims = self.store.list_claims(investigation_id)
+        seed_info: dict[str, dict[str, set[str]]] = {}
+        for sp in seed_persons:
+            seed_info[sp.entity_id] = {
+                "usernames": set(),
+                "emails": set(),
+                "locations": set(),
+                "orgs": set(),
+            }
+        for claim in all_claims:
+            if claim.subject_id not in seed_info or claim.status in ignored_statuses:
+                continue
+            bucket = seed_info[claim.subject_id]
+            if claim.object_id and claim.object_id in all_entities:
+                obj = all_entities[claim.object_id]
+                if (
+                    obj.type == EntityType.USERNAME
+                    and claim.predicate in {
+                        EdgeType.HAS_USERNAME.value,
+                        EdgeType.IDENTIFIED_AS.value,
+                        EdgeType.OWNS.value,
+                    }
+                    and is_valid_username(obj.canonical_value)
+                ):
+                    bucket["usernames"].add(obj.canonical_value.lower())
+                elif (
+                    obj.type == EntityType.EMAIL
+                    and claim.predicate == EdgeType.HAS_EMAIL.value
+                    and not is_noreply_email(obj.canonical_value)
+                ):
+                    bucket["emails"].add(normalize_email(obj.canonical_value))
+                elif (
+                    obj.type == EntityType.LOCATION
+                    and claim.predicate == EdgeType.LOCATED_IN.value
+                ):
+                    loc_norm = normalize_location(obj.canonical_value)
+                    if loc_norm:
+                        bucket["locations"].add(loc_norm)
+                elif (
+                    obj.type == EntityType.ORGANIZATION
+                    and claim.predicate == EdgeType.ASSOCIATED_WITH.value
+                ):
+                    org_norm = normalize_organization(obj.canonical_value)
+                    if org_norm:
+                        bucket["orgs"].add(org_norm)
+            elif (
+                claim.predicate == "HAS_ATTRIBUTE:login"
+                and isinstance(claim.object_literal, str)
+                and is_valid_username(claim.object_literal)
+            ):
+                bucket["usernames"].add(claim.object_literal.strip().lower())
+
+        profile_emails = {
+            normalize_email(e.value)
+            for e in parse_output.entities
+            if e.type == EntityType.EMAIL and not is_noreply_email(e.value)
+        }
+        person_handles: dict[str, set[str]] = {}
+        person_locs: dict[str, set[str]] = {}
+        person_orgs: dict[str, set[str]] = {}
+        for rel in parse_output.relations:
+            if rel.subject_type != EntityType.PERSON:
+                continue
+            pkey = normalize_person(rel.subject_value)
+            if not pkey:
+                continue
+            if rel.predicate == EdgeType.HAS_USERNAME and rel.object_type == EntityType.USERNAME:
+                h = rel.object_value.strip().lower().lstrip("@")
+                if h:
+                    person_handles.setdefault(pkey, set()).add(h)
+            elif rel.predicate == EdgeType.LOCATED_IN and rel.object_type == EntityType.LOCATION:
+                loc = normalize_location(rel.object_value)
+                if loc:
+                    person_locs.setdefault(pkey, set()).add(loc)
+            elif rel.predicate == EdgeType.ASSOCIATED_WITH and rel.object_type == EntityType.ORGANIZATION:
+                org = normalize_organization(rel.object_value)
+                if org:
+                    person_orgs.setdefault(pkey, set()).add(org)
+
+        rename_map: dict[str, str] = {}
+        updated_entities: list[EntityCandidate] = []
+        for cand in parse_output.entities:
+            if cand.type != EntityType.PERSON or (
+                tool_id != "github_osint" and (cand.metadata or {}).get("source") != "github"
+            ):
+                updated_entities.append(cand)
+                continue
+            pkey = normalize_person(cand.value)
+            cand_aliases = {normalize_person(a) for a in cand.aliases if a}
+            colliding_seed = None
+            for sp in seed_persons:
+                sp_aliases = {normalize_person(a) for a in sp.aliases if a}
+                if (
+                    pkey == sp.canonical_value
+                    or pkey in sp_aliases
+                    or sp.canonical_value in cand_aliases
+                ):
+                    colliding_seed = sp
+                    break
+            if colliding_seed is None:
+                updated_entities.append(cand)
+                continue
+
+            meta = dict(cand.metadata or {})
+            attrs = dict(cand.attributes or {})
+            handles = set(person_handles.get(pkey, ()))
+            for raw_login in (meta.get("github_login"), attrs.get("login")):
+                login_str = str(raw_login or "").strip().lower().lstrip("@")
+                if login_str:
+                    handles.add(login_str)
+            gh_locs = set(person_locs.get(pkey, ()))
+            if meta.get("github_location"):
+                loc_norm = normalize_location(str(meta["github_location"]))
+                if loc_norm:
+                    gh_locs.add(loc_norm)
+            gh_orgs = set(person_orgs.get(pkey, ()))
+            if meta.get("github_company"):
+                org_norm = normalize_organization(str(meta["github_company"]))
+                if org_norm:
+                    gh_orgs.add(org_norm)
+
+            info = seed_info[colliding_seed.entity_id]
+            corroborated = bool(
+                (handles & info["usernames"]) or (profile_emails & info["emails"])
+            )
+            if corroborated:
+                updated_entities.append(cand)
+                continue
+
+            is_single_token = len(pkey.split()) == 1
+            loc_conflict = bool(
+                gh_locs
+                and info["locations"]
+                and not any(g in s or s in g for g in gh_locs for s in info["locations"])
+            )
+            org_conflict = bool(
+                gh_orgs
+                and info["orgs"]
+                and not any(g in s or s in g for g in gh_orgs for s in info["orgs"])
+            )
+            if not (is_single_token or loc_conflict or org_conflict):
+                updated_entities.append(cand)
+                continue
+
+            login_tag = sorted(handles)[0] if handles else "profile"
+            disamb_name = f"{cand.value.strip()} (github:{login_tag})"
+            rename_map[pkey] = disamb_name
+            meta["disambiguated_from_seed"] = True
+            meta["profile_conflict"] = bool(loc_conflict or org_conflict)
+            result.warnings.append(
+                f"Disambiguated uncorroborated GitHub profile {cand.value!r} "
+                f"(login={login_tag}) from seed person {colliding_seed.display_value!r}"
+            )
+            updated_entities.append(
+                cand.model_copy(
+                    update={
+                        "value": disamb_name,
+                        "aliases": [f"github:{login_tag}"],
+                        "direct": False,
+                        "confidence": min(cand.confidence, 0.45),
+                        "metadata": meta,
+                    }
+                )
+            )
+
+        if not rename_map:
+            return parse_output
+
+        updated_relations: list[RelationCandidate] = []
+        for rel in parse_output.relations:
+            updates: dict[str, object] = {}
+            if rel.subject_type == EntityType.PERSON:
+                skey = normalize_person(rel.subject_value)
+                if skey in rename_map:
+                    updates["subject_value"] = rename_map[skey]
+                    updates["direct"] = False
+                    updates["confidence"] = min(rel.confidence, 0.45)
+            if rel.object_type == EntityType.PERSON:
+                okey = normalize_person(rel.object_value)
+                if okey in rename_map:
+                    updates["object_value"] = rename_map[okey]
+                    updates["direct"] = False
+                    updates["confidence"] = min(rel.confidence, 0.45)
+            updated_relations.append(rel.model_copy(update=updates) if updates else rel)
+
+        return parse_output.model_copy(
+            update={"entities": updated_entities, "relations": updated_relations}
+        )
 
     def _unify_duplicate_persons(
         self,
@@ -166,6 +400,10 @@ class EvidenceIngestor:
 
         parent = {p.entity_id: p.entity_id for p in persons}
         person_by_id = {p.entity_id: p for p in persons}
+        for pid, keys in list(ident_map.items()):
+            ent = person_by_id.get(pid)
+            if ent is not None and (ent.metadata or {}).get("disambiguated_from_seed"):
+                ident_map[pid] = {k for k in keys if k.startswith("e:")}
 
         def find(x: str) -> str:
             while parent[x] != x:

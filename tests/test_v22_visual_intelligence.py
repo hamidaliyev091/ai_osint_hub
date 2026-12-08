@@ -180,14 +180,14 @@ class TestPhotoSeededInvestigationsAndDossiers:
 
         md_doc = render_markdown(dossier)
         html_doc = render_html(dossier)
-        assert "## 9. Security & Vulnerability Findings" in md_doc
+        assert "## 8. Security & Vulnerability Findings" in md_doc
         assert "CVE-2025-9999" in md_doc
-        assert "## 10. Visual Forensics & Image Correlation" in md_doc
+        assert "## 9. Visual Forensics & Image Correlation" in md_doc
         assert "Visual similarity leads" in md_doc
 
         assert '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">' in html_doc
-        assert "9. Security &amp; Vulnerability Findings" in html_doc
-        assert "10. Visual Forensics &amp; Image Correlation" in html_doc
+        assert "8. Security &amp; Vulnerability Findings" in html_doc
+        assert "9. Visual Forensics &amp; Image Correlation" in html_doc
         assert "<script>alert(1)</script>" not in html_doc
 
     def test_cli_investigate_image_flag(self, tmp_path: Path, tmp_hub_home: Path, capsys):

@@ -804,7 +804,7 @@ class MultiClueIntake:
 
         # A raw input that is exactly one bare handle (e.g. `investigate
         # hamid091`) remains a valid target; a prose sentence never is.
-        if not any(clue.entity_type == EntityType.USERNAME for clue in clues):
+        if not any(clue.entity_type == EntityType.USERNAME for clue in clues) and not structured_person:
             stripped = text.strip()
             if re.fullmatch(r"@?[A-Za-z0-9][A-Za-z0-9._\-]{1,63}", stripped):
                 candidate = _valid_handle_literal(stripped)
@@ -926,11 +926,20 @@ class MultiClueIntake:
             name_variants.append((first_variants, surname_options))
 
         # ── usernames: high-precision first+surname combinations (max 6) ──
+        has_explicit_handles_or_emails = bool(known_usernames or known_emails)
+        single_token_candidates: set[str] = set()
         usernames: list[str] = []
         for first_variants, surname_options in name_variants:
             if not surname_options:
-                # Single-name subjects only get their cleaned name as a handle.
-                usernames.extend(first_variants[:2])
+                if has_explicit_handles_or_emails:
+                    continue
+                # Never auto-synthesize short pure-alpha first names (e.g. "Hamid")
+                # as usernames; keep only longer or handle-shaped single tokens at low confidence.
+                for tok in first_variants[:2]:
+                    clean_tok = tok.strip().lstrip("@").lower()
+                    if len(clean_tok) >= 8 or not clean_tok.isalpha():
+                        usernames.append(clean_tok)
+                        single_token_candidates.add(clean_tok)
                 continue
             for first in first_variants[:2]:
                 for surname in surname_options[:3]:
@@ -968,7 +977,7 @@ class MultiClueIntake:
             add_draft(HypothesisDraft(
                 entity_type=EntityType.USERNAME,
                 value=candidate,
-                confidence=0.30,
+                confidence=0.20 if candidate in single_token_candidates else 0.30,
                 generator="username_permutation",
                 rationale=("Name-derived high-precision handle (transliterated)"
                            " from user-provided subject"),

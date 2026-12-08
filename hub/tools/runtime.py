@@ -589,12 +589,14 @@ class ToolRuntime:
             resolved_params = dict(params)
             if capability.tool_id == "ffuf_fuzz":
                 raw_url = str(resolved_params.get("url") or "").strip()
-                if raw_url and "://" not in raw_url:
-                    raw_url = f"https://{raw_url}"
-                if raw_url and "FUZZ" not in raw_url:
-                    raw_url = raw_url.rstrip("/") + "/FUZZ"
-                if raw_url:
-                    resolved_params["url"] = raw_url
+                prepared_url, reject_reason = capabilities.prepare_ffuf_url(raw_url)
+                if not prepared_url:
+                    return _Outcome(
+                        ExecutionStatus.ERROR,
+                        ErrorCode.SCOPE_BLOCKED,
+                        error_message=reject_reason or f"ffuf_fuzz: invalid target URL {raw_url!r}",
+                    )
+                resolved_params["url"] = prepared_url
                 if not resolved_params.get("wordlist"):
                     default_wl = (
                         Path(__file__).resolve().parents[1]

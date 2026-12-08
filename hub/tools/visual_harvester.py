@@ -563,7 +563,6 @@ async def harvest_from_tool_output(
                 "algorithm": "sha256",
                 "phash": phash,
                 "dhash": dhash,
-                "media_file": item["media_file"],
             },
             attributes=hash_attrs,
             evidence=evidence,

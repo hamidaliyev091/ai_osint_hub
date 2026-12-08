@@ -20,7 +20,10 @@ from typing import Iterable, Optional
 from hub.erkg.graph import GraphView
 from hub.erkg.resolution import derive_entity_drafts
 from hub.erkg.store import ERKGStore
-from hub.investigation.pivot import entity_host_outside_allowlist
+from hub.investigation.pivot import (
+    entity_host_outside_allowlist,
+    tool_excluded_by_active_guardrail,
+)
 from hub.models import (
     EdgeType,
     EntityType,
@@ -128,6 +131,7 @@ class HypothesisGenerator:
                 cap.tool_id for cap in cap_registry.for_entity(subject.type)
                 if cap.tool_id.lower() in available
                 and cap.tool_id not in seen_tools
+                and not tool_excluded_by_active_guardrail(cap, subject, scope)
             ]
             if not tools:
                 continue
@@ -149,8 +153,11 @@ class HypothesisGenerator:
             subject = graph.entity(claim.subject_id)
             if subject is None:
                 continue
-            tools = [cap.tool_id for cap in cap_registry.for_entity(subject.type)
-                     if cap.tool_id.lower() in available]
+            tools = [
+                cap.tool_id for cap in cap_registry.for_entity(subject.type)
+                if cap.tool_id.lower() in available
+                and not tool_excluded_by_active_guardrail(cap, subject, scope)
+            ]
             if not tools:
                 continue
             add(_open_hypothesis(
@@ -171,6 +178,8 @@ class HypothesisGenerator:
                 continue
             for capability in cap_registry.for_entity(entity.type):
                 if capability.tool_id.lower() not in available:
+                    continue
+                if tool_excluded_by_active_guardrail(capability, entity, scope):
                     continue
                 if self.store.has_execution(inv, entity_id, capability.tool_id,
                                             param_hash_for(capability, entity.type,
@@ -237,8 +246,11 @@ class HypothesisGenerator:
             if not claims:
                 continue
             if all(claim.status == EpistemicStatus.HYPOTHESIS for claim in claims):
-                tools = [cap.tool_id for cap in cap_registry.for_entity(entity.type)
-                         if cap.tool_id.lower() in available]
+                tools = [
+                    cap.tool_id for cap in cap_registry.for_entity(entity.type)
+                    if cap.tool_id.lower() in available
+                    and not tool_excluded_by_active_guardrail(cap, entity, scope)
+                ]
                 if not tools:
                     continue
                 add(_open_hypothesis(

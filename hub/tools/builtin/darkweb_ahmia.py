@@ -20,7 +20,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from hub.models import ErrorCode, ScopeConfig
 from hub.tools.builtin import BuiltinOutput
-from hub.tools.builtin._http import failure_output, fetch, make_client
+from hub.tools.builtin._http import FetchResult, failure_output, fetch, make_client
 
 __all__ = ["collect"]
 
@@ -137,6 +137,19 @@ def _unavailable(message: str) -> BuiltinOutput:
                          error_code=ErrorCode.SPAWN_ERROR, error_message=message)
 
 
+def _network_error(message: str) -> BuiltinOutput:
+    return BuiltinOutput(exit_code=1, stderr=message,
+                         error_code=ErrorCode.NETWORK_ERROR, error_message=message)
+
+
+def _transport_failure(label: str, result: FetchResult) -> BuiltinOutput:
+    if result.error_code == ErrorCode.TIMEOUT:
+        return failure_output(label, result)
+    message = f"{label}: {result.error or 'request failed'}"
+    return BuiltinOutput(exit_code=1, stderr=result.error or message,
+                         error_code=ErrorCode.NETWORK_ERROR, error_message=message)
+
+
 async def _execute(params: dict, timeout_sec: int) -> BuiltinOutput:
     domain = str(params.get("domain") or "").strip()
     email = str(params.get("email") or "").strip()
@@ -150,7 +163,7 @@ async def _execute(params: dict, timeout_sec: int) -> BuiltinOutput:
     async with client:
         result = await fetch(client, search_url, max_bytes=MAX_HTML_BYTES)
         if result.error:
-            return failure_output("darkweb_ahmia", result)
+            return _transport_failure("darkweb_ahmia", result)
         if result.status_code in {403, 429}:
             return _rate_limited(result.status_code)
 
@@ -162,15 +175,17 @@ async def _execute(params: dict, timeout_sec: int) -> BuiltinOutput:
             html = result.body.decode("utf-8", errors="replace")
         else:
             if not 200 <= status < 300:
-                return _unavailable(
+                return _network_error(
                     f"Ahmia search returned HTTP {status} (index unavailable)")
             # The search redirected away (usually to the homepage): fetch the
             # homepage to obtain the dynamic hidden token, then retry once.
             home = await fetch(client, AHMIA_HOME, max_bytes=MAX_HTML_BYTES)
             if home.error:
-                return failure_output("darkweb_ahmia homepage token", home)
+                return _transport_failure("darkweb_ahmia homepage token", home)
+            if home.status_code in {403, 429}:
+                return _rate_limited(home.status_code)
             if not 200 <= home.status_code < 300:
-                return _unavailable(
+                return _network_error(
                     f"Ahmia homepage returned HTTP {home.status_code}; search blocked")
             token_name, token_value = _extract_search_token(
                 home.body.decode("utf-8", errors="replace"))
@@ -183,11 +198,11 @@ async def _execute(params: dict, timeout_sec: int) -> BuiltinOutput:
             )
             retry = await fetch(client, retry_url, max_bytes=MAX_HTML_BYTES)
             if retry.error:
-                return failure_output("darkweb_ahmia search retry", retry)
+                return _transport_failure("darkweb_ahmia search retry", retry)
             if retry.status_code in {403, 429}:
                 return _rate_limited(retry.status_code)
             if not 200 <= retry.status_code < 300:
-                return _unavailable(
+                return _network_error(
                     f"Ahmia search retry returned HTTP {retry.status_code}")
             if not _is_search_page(retry.url):
                 return _unavailable(

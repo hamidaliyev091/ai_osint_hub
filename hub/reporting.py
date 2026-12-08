@@ -530,16 +530,46 @@ def build_dossier(store: ERKGStore, target_id: str, *,
                 v.setdefault("affected_targets", []).append(subj_val)
 
     visual_assets: list[dict[str, Any]] = []
-    for ent in entities:
+    seen_visual_files: set[str] = set()
+    seen_visual_shas: set[str] = set()
+
+    def _dossier_visual_priority(ent: Entity) -> tuple:
+        m = ent.metadata or {}
+        return (
+            0 if m.get("media_asset") else 1,
+            0 if ent.type == EntityType.URL else 1,
+            0 if m.get("filename") else 1,
+            0 if m.get("source_label") else 1,
+            ent.first_seen,
+            ent.entity_id,
+        )
+
+    for ent in sorted(entities, key=_dossier_visual_priority):
         meta = dict(ent.metadata or {})
         if not (meta.get("media_asset") or meta.get("media_file") or (ent.type == EntityType.URL and (meta.get("phash") or meta.get("dhash")))):
             continue
+        raw_file = str(meta.get("filename") or meta.get("media_file") or "").strip()
+        canon_file = Path(raw_file).name if raw_file else ""
+        if canon_file in {".", ".."}:
+            canon_file = ""
+        file_key = canon_file.lower()
+        sha_val = str(meta.get("sha256") or (ent.canonical_value if ent.type == EntityType.HASH and len(ent.canonical_value) == 64 else "")).strip().lower()
+        if file_key and file_key in seen_visual_files:
+            continue
+        if sha_val and ent.type == EntityType.HASH and not meta.get("media_asset") and sha_val in seen_visual_shas:
+            continue
+        if sha_val and sha_val in seen_visual_shas and not file_key:
+            continue
+        if file_key:
+            seen_visual_files.add(file_key)
+        if sha_val:
+            seen_visual_shas.add(sha_val)
         gps = meta.get("gps")
         visual_assets.append({
             "entity_id": ent.entity_id,
-            "filename": _safe(meta.get("filename") or meta.get("media_file") or "", 160),
+            "filename": _safe(canon_file or raw_file, 160),
             "source_tool": _safe(meta.get("source_tool") or meta.get("source_label") or "", 60),
-            "sha256": str(meta.get("sha256") or (ent.canonical_value if ent.type == EntityType.HASH else "")),
+            "sha256": sha_val or str(meta.get("sha256") or (ent.canonical_value if ent.type == EntityType.HASH else "")),
             "phash": str(meta.get("phash") or ""),
             "dhash": str(meta.get("dhash") or ""),
             "width": meta.get("width"),
@@ -694,8 +724,15 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             f"| SOW Reference SHA-256 | `{_md_value(roe_info['sow_reference_sha256'] or 'n/a')}` |",
             "",
         ]
+    section_no = 0
+
+    def next_sec() -> int:
+        nonlocal section_no
+        section_no += 1
+        return section_no
+
     lines += [
-        "## 1. Executive Summary",
+        f"## {next_sec()}. Executive Summary",
         "",
         "| Epistemic status | Claims |",
         "|---|---|",
@@ -726,7 +763,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     lines.append("")
 
     # ── 2. Findings ──
-    lines += ["## 2. Findings (evidence-cited)", ""]
+    lines += [f"## {next_sec()}. Findings (evidence-cited)", ""]
     typed: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for entity in dossier["entities"]:
         typed[entity["type"]].append(entity)
@@ -775,7 +812,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         lines.append("")
 
     # ── 3. Relationships ──
-    lines += ["## 3. Relationship Map (evidence-cited edges)", ""]
+    lines += [f"## {next_sec()}. Relationship Map (evidence-cited edges)", ""]
     relationships = dossier["relationships"]
     if not relationships:
         lines.append("_No relationship claims recorded._")
@@ -795,7 +832,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     lines.append("")
 
     # ── 4. Contradictions ──
-    lines += ["## 4. Contradictions", ""]
+    lines += [f"## {next_sec()}. Contradictions", ""]
     contradictions = dossier["contradictions"]
     if not contradictions:
         lines.append("_No functional contradictions detected between sources._")
@@ -828,8 +865,9 @@ def render_markdown(dossier: dict[str, Any]) -> str:
 
     # ── 5. Gaps / dead ends / unverified hypotheses ──
     gaps = dossier["collection_gaps"]
-    lines += ["## 5. Collection Gaps, Dead Ends & Unverified Hypotheses", ""]
-    lines += ["### 5.1 Failed collections", ""]
+    gaps_sec = next_sec()
+    lines += [f"## {gaps_sec}. Collection Gaps, Dead Ends & Unverified Hypotheses", ""]
+    lines += [f"### {gaps_sec}.1 Failed collections", ""]
     if gaps["failed_runs"]:
         lines += ["| Tool | Entity | Status | Error code | Artifact |",
                   "|---|---|---|---|---|"]
@@ -839,14 +877,14 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                          f"{_cite([run['artifact_id']])} |")
     else:
         lines.append("_None._")
-    lines += ["", "### 5.2 Empty results (dead ends)", ""]
+    lines += ["", f"### {gaps_sec}.2 Empty results (dead ends)", ""]
     if gaps["empty_runs"]:
         for run in gaps["empty_runs"]:
             lines.append(f"- {run['tool_id']} on `{_md_value(run['entity_id'], 80)}` "
                          f"— EMPTY at {run['run_at']}")
     else:
         lines.append("_None._")
-    lines += ["", "### 5.3 Unverified / unresolved hypotheses", ""]
+    lines += ["", f"### {gaps_sec}.3 Unverified / unresolved hypotheses", ""]
     if gaps["unresolved_hypotheses"]:
         for hypothesis in gaps["unresolved_hypotheses"]:
             lines.append(f"- **[{hypothesis['status']}] "
@@ -854,13 +892,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                          f"(tools: {', '.join(hypothesis['proposed_tool_ids']) or 'n/a'})")
     else:
         lines.append("_All hypotheses were answered or ruled out._")
-    lines += ["", "### 5.4 Unresolved contradictions", ""]
+    lines += ["", f"### {gaps_sec}.4 Unresolved contradictions", ""]
     if gaps["unresolved_contradictions"]:
         for contradiction_id in gaps["unresolved_contradictions"]:
             lines.append(f"- `{contradiction_id}`")
     else:
         lines.append("_None._")
-    lines += ["", "### 5.5 Tools with no successful collection", ""]
+    lines += ["", f"### {gaps_sec}.5 Tools with no successful collection", ""]
     if gaps["tools_that_never_succeeded"]:
         lines.append("- " + ", ".join(gaps["tools_that_never_succeeded"]))
     else:
@@ -868,7 +906,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     lines.append("")
 
     # ── 6. Provenance appendix ──
-    lines += ["## 6. Provenance Appendix — Immutable Evidence Artifacts", ""]
+    lines += [f"## {next_sec()}. Provenance Appendix — Immutable Evidence Artifacts", ""]
     artifacts = dossier["provenance_artifacts"]
     if not artifacts:
         lines.append("_No artifacts recorded._")
@@ -891,7 +929,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
 
     # ── 7. Method ──
     lines += [
-        "## 7. Method & Epistemic Model", "",
+        f"## {next_sec()}. Method & Epistemic Model", "",
         "- **CONFIRMED** — ≥2 independent tools agree, deterministic confidence ≥0.90, "
         "all sources direct.",
         "- **CORROBORATED** — ≥2 independent tools agree (confidence ≥0.85).",
@@ -911,7 +949,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     ai_insights = dossier.get("ai_insights") or []
     if ai_insights:
         lines += [
-            "## 8. AI-Assisted Reflection & Hypotheses (AI_INFERRED — Requires Verification)",
+            f"## {next_sec()}. AI-Assisted Reflection & Hypotheses (AI_INFERRED — Requires Verification)",
             "",
             "> Advisory AI synthesis generated from quarantined OSINT evidence. "
             "Treat every item below as `AI_INFERRED` until corroborated by deterministic tools.",
@@ -933,7 +971,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     vulnerabilities = dossier.get("vulnerabilities") or []
     if vulnerabilities:
         lines += [
-            "## 9. Security & Vulnerability Findings",
+            f"## {next_sec()}. Security & Vulnerability Findings",
             "",
             "| Finding | Severity | Status | Affected targets | Evidence |",
             "|---|---|---|---|---|",
@@ -949,7 +987,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     visual_assets = dossier.get("visual_assets") or []
     visual_corr = dossier.get("visual_correlations") or []
     if visual_assets or visual_corr:
-        lines += ["## 10. Visual Forensics & Image Correlation", ""]
+        lines += [f"## {next_sec()}. Visual Forensics & Image Correlation", ""]
         if visual_assets:
             lines += [
                 "| Asset | SHA-256 | pHash | GPS | OCR / Signals | Evidence |",
@@ -984,7 +1022,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     correlated = dossier.get("correlated_findings") or []
     if correlated:
         lines += [
-            "## 11. Correlated Attack-Path Findings",
+            f"## {next_sec()}. Correlated Attack-Path Findings",
             "",
             "| Rule | Title | Severity | Risk | Status | Summary | Evidence |",
             "|---|---|---|---:|---|---|---|",
@@ -1247,6 +1285,13 @@ footer {{
             "</table></div>"
         )
 
+    section_no = 0
+
+    def next_sec() -> int:
+        nonlocal section_no
+        section_no += 1
+        return section_no
+
     # Summary cards.
     counters = [
         ("Entities", summary.get("entity_count", 0)),
@@ -1255,7 +1300,7 @@ footer {{
         ("Evidence artifacts", summary.get("artifact_count", 0)),
         ("Contradictions", summary.get("contradiction_count", 0)),
     ]
-    parts.append('<h2>1. Executive Summary</h2><div class="grid">')
+    parts.append(f'<h2>{next_sec()}. Executive Summary</h2><div class="grid">')
     for label, value in counters:
         parts.append(f'<div class="card"><b>{_h(value)}</b><span>{_h(label)}</span></div>')
     parts.append("</div>")
@@ -1283,7 +1328,7 @@ footer {{
         parts.append("</ul>")
 
     # Findings.
-    parts.append("<h2>2. Findings (evidence-cited)</h2>")
+    parts.append(f"<h2>{next_sec()}. Findings (evidence-cited)</h2>")
     entities = dossier.get("entities") or []
     if not entities:
         parts.append('<p class="muted">No entities were collected.</p>')
@@ -1331,7 +1376,7 @@ footer {{
                     f'<span class="artifact">{artifacts}</span></div>')
 
     # Relationships.
-    parts.append("<h2>3. Relationship Map</h2>")
+    parts.append(f"<h2>{next_sec()}. Relationship Map</h2>")
     relationships = dossier.get("relationships") or []
     if not relationships:
         parts.append('<p class="muted">No relationship claims recorded.</p>')
@@ -1354,7 +1399,7 @@ footer {{
         parts.append("</table>")
 
     # Contradictions.
-    parts.append("<h2>4. Contradictions</h2>")
+    parts.append(f"<h2>{next_sec()}. Contradictions</h2>")
     contradictions = dossier.get("contradictions") or []
     if not contradictions:
         parts.append('<p class="muted">No functional contradictions detected.</p>')
@@ -1378,7 +1423,7 @@ footer {{
 
     # Gaps.
     gaps = dossier.get("collection_gaps") or {}
-    parts.append("<h2>5. Collection Gaps, Dead Ends &amp; Unverified Hypotheses</h2>")
+    parts.append(f"<h2>{next_sec()}. Collection Gaps, Dead Ends &amp; Unverified Hypotheses</h2>")
     parts.append("<h3>Failed collections</h3>")
     if gaps.get("failed_runs"):
         parts.append("<table><tr><th>Tool</th><th>Entity</th><th>Status</th>"
@@ -1418,7 +1463,7 @@ footer {{
                  if unresolved else '<p class="muted">None.</p>')
 
     # Provenance.
-    parts.append("<h2>6. Provenance Appendix — Immutable Evidence Artifacts</h2>")
+    parts.append(f"<h2>{next_sec()}. Provenance Appendix — Immutable Evidence Artifacts</h2>")
     artifacts = dossier.get("provenance_artifacts") or []
     if not artifacts:
         parts.append('<p class="muted">No artifacts recorded.</p>')
@@ -1440,7 +1485,7 @@ footer {{
         parts.append("</table>")
 
     parts.append(
-        "<h2>7. Method &amp; Epistemic Model</h2>"
+        f"<h2>{next_sec()}. Method &amp; Epistemic Model</h2>"
         "<ul>"
         "<li><b>CONFIRMED</b> — ≥2 independent tools agree, confidence ≥0.90, direct sources.</li>"
         "<li><b>CORROBORATED</b> — ≥2 independent tools agree (confidence ≥0.85).</li>"
@@ -1456,7 +1501,7 @@ footer {{
     ai_insights = dossier.get("ai_insights") or []
     if ai_insights:
         parts.append(
-            "<h2>8. AI-Assisted Reflection &amp; Hypotheses "
+            f"<h2>{next_sec()}. AI-Assisted Reflection &amp; Hypotheses "
             "(AI_INFERRED — Requires Verification)</h2>"
             '<div class="ai-panel">'
             '<p class="muted" style="margin-top:0">Advisory AI synthesis over '
@@ -1489,7 +1534,7 @@ footer {{
 
     vulnerabilities = dossier.get("vulnerabilities") or []
     if vulnerabilities:
-        parts.append("<h2>9. Security &amp; Vulnerability Findings</h2>")
+        parts.append(f"<h2>{next_sec()}. Security &amp; Vulnerability Findings</h2>")
         parts.append("<table><tr><th>Finding</th><th>Severity</th><th>Status</th><th>Targets</th><th>Evidence</th></tr>")
         for vuln in vulnerabilities:
             targets = ", ".join(_h(t, 80) for t in (vuln.get("affected_targets") or [])[:5]) or _h(vuln.get("matched_at") or "—", 80)
@@ -1505,7 +1550,7 @@ footer {{
     visual_assets = dossier.get("visual_assets") or []
     visual_corr = dossier.get("visual_correlations") or []
     if visual_assets or visual_corr:
-        parts.append("<h2>10. Visual Forensics &amp; Image Correlation</h2>")
+        parts.append(f"<h2>{next_sec()}. Visual Forensics &amp; Image Correlation</h2>")
         if visual_assets:
             parts.append("<table><tr><th>Asset</th><th>SHA-256</th><th>pHash</th><th>GPS</th><th>OCR / Signals</th><th>Evidence</th></tr>")
             for asset in visual_assets[:50]:
@@ -1532,7 +1577,7 @@ footer {{
 
     correlated = dossier.get("correlated_findings") or []
     if correlated:
-        parts.append("<h2>11. Correlated Attack-Path Findings</h2>")
+        parts.append(f"<h2>{next_sec()}. Correlated Attack-Path Findings</h2>")
         parts.append(
             "<table><tr><th>Rule</th><th>Title</th><th>Severity</th><th>Risk</th>"
             "<th>Status</th><th>Summary</th><th>Evidence</th></tr>"

@@ -188,9 +188,17 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             "public_repos": user.get("public_repos") if isinstance(
                 user.get("public_repos"), int) else 0,
         }
+        organisation = _organisation(_as_text(user.get("company")))
+        location = _as_text(user.get("location"))
         aliases = [login] if login and login != name else []
         if add_entity(EntityType.PERSON, name, 0.85, evidence,
-                      metadata={"source": "github"}, attributes=attributes):
+                      metadata={
+                          "source": "github",
+                          "github_login": login,
+                          "github_location": location,
+                          "github_company": organisation,
+                      },
+                      attributes=attributes):
             entities[-1].aliases.extend(aliases)
         if not primary_person:
             primary_person = name
@@ -208,14 +216,12 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         if blog:
             add_entity(EntityType.URL, blog, 0.70,
                        f"GitHub profile links personal site for {name}: {blog}")
-        organisation = _organisation(_as_text(user.get("company")))
         if organisation:
             org_evidence = f"GitHub profile company of {name}: {_as_text(user.get('company'))}"
             add_entity(EntityType.ORGANIZATION, organisation, 0.70, org_evidence,
                        metadata={"source": "github:company"})
             add_relation(EntityType.PERSON, name, EdgeType.ASSOCIATED_WITH,
                          EntityType.ORGANIZATION, organisation, 0.65, org_evidence)
-        location = _as_text(user.get("location"))
         if location:
             location_evidence = f"GitHub profile location of {name}: {location}"
             add_entity(EntityType.LOCATION, location, 0.60, location_evidence,
@@ -229,13 +235,29 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         full_name = _as_text(repo.get("full_name"))
         if not full_name:
             continue
+        raw_html_url = _as_text(repo.get("html_url"))
+        if raw_html_url.startswith(("http://", "https://")):
+            repo_url = raw_html_url
+        else:
+            clean_slug = full_name.strip("/")
+            if clean_slug.lower().startswith(("github.com/", "gitlab.com/", "bitbucket.org/")):
+                repo_url = f"https://{clean_slug}"
+            else:
+                repo_url = f"https://github.com/{clean_slug}"
         evidence = (f"GitHub public repository {full_name}"
                     + (f" ({_as_text(repo.get('language'))})" if repo.get("language") else "")
                     + (f": {_as_text(repo.get('description'))}" if repo.get("description") else ""))
-        metadata = {"language": _as_text(repo.get("language")),
-                    "fork": bool(repo.get("fork"))}
+        metadata = {
+            "language": _as_text(repo.get("language")),
+            "fork": bool(repo.get("fork")),
+            "url": repo_url,
+            "host": "github.com",
+            "full_name": full_name,
+        }
         if add_entity(EntityType.REPOSITORY, full_name, 0.80, evidence,
-                      metadata=metadata):
+                      metadata=metadata, attributes={"url": repo_url}):
+            if repo_url not in entities[-1].aliases:
+                entities[-1].aliases.append(repo_url)
             if primary_person:
                 add_relation(EntityType.PERSON, primary_person, EdgeType.OWNS,
                              EntityType.REPOSITORY, full_name, 0.80, evidence)

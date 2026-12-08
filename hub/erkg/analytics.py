@@ -8,6 +8,7 @@ required) on top of :class:`hub.erkg.graph.GraphView` and
 from __future__ import annotations
 
 from collections import deque
+from pathlib import Path
 from typing import Any, Optional
 
 from hub.erkg.confidence import status_rank
@@ -432,12 +433,87 @@ def _entity_hash_signals(graph: GraphView) -> dict[str, dict[str, Any]]:
     return signals
 
 
+def _entity_sha256(entity: Entity, meta: dict[str, Any] | None = None) -> str:
+    m = meta if meta is not None else (entity.metadata or {})
+    sha = str(
+        m.get("sha256")
+        or (entity.canonical_value if entity.type == EntityType.HASH and len(entity.canonical_value) == 64 else "")
+    ).strip().lower()
+    if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+        return sha
+    return ""
+
+
+def _entity_visual_identity(entity: Entity) -> tuple[str, str, bool, bool]:
+    meta = entity.metadata or {}
+    raw_file = str(meta.get("filename") or meta.get("media_file") or "").strip()
+    canon_file = Path(raw_file).name.lower() if raw_file else ""
+    if canon_file in {".", ".."}:
+        canon_file = ""
+    sha = _entity_sha256(entity, meta)
+    is_media_asset = bool(meta.get("media_asset"))
+    is_companion_hash = entity.type == EntityType.HASH and (
+        bool(meta.get("companion_hash")) or (not is_media_asset and not canon_file)
+    )
+    return canon_file, sha, is_media_asset, is_companion_hash
+
+
+def _same_underlying_visual_asset(graph: GraphView, eid_a: str, eid_b: str) -> bool:
+    """True when two graph entities represent the same underlying visual file/copy."""
+    ent_a = graph.entities.get(eid_a)
+    ent_b = graph.entities.get(eid_b)
+    if ent_a is None or ent_b is None:
+        return False
+    file_a, sha_a, media_a, comp_a = _entity_visual_identity(ent_a)
+    file_b, sha_b, media_b, comp_b = _entity_visual_identity(ent_b)
+    if file_a and file_b and file_a == file_b:
+        return True
+    if sha_a and sha_a == sha_b:
+        if comp_a or comp_b:
+            return True
+        if (ent_a.type == EntityType.HASH and not media_a) or (
+            ent_b.type == EntityType.HASH and not media_b
+        ):
+            return True
+    return False
+
+
+def _filter_companion_hash_eids(graph: GraphView, eids: list[str]) -> list[str]:
+    """Exclude non-media-asset companion HASH nodes already backed by a URL asset."""
+    url_shas = {
+        _entity_sha256(ent)
+        for eid in eids
+        if (ent := graph.entities.get(eid)) is not None and ent.type == EntityType.URL
+    }
+    url_shas.discard("")
+    kept: list[str] = []
+    for eid in eids:
+        ent = graph.entities.get(eid)
+        if ent is None:
+            continue
+        meta = ent.metadata or {}
+        if ent.type == EntityType.HASH and not meta.get("media_asset"):
+            sha = _entity_sha256(ent, meta)
+            if sha and sha in url_shas:
+                continue
+        kept.append(eid)
+    return kept
+
+
+def _distinct_visual_asset_count(graph: GraphView, member_ids: list[str]) -> int:
+    roots: list[str] = []
+    for eid in member_ids:
+        if not any(_same_underlying_visual_asset(graph, eid, existing) for existing in roots):
+            roots.append(eid)
+    return len(roots)
+
+
 def correlate_perceptual_hashes(
     graph: GraphView, *, max_hamming: int = 6
 ) -> list[dict[str, Any]]:
     """Group entities sharing identical mmh3 or <= ``max_hamming`` pHash/dHash."""
     signals = _entity_hash_signals(graph)
-    eids = sorted(signals)
+    eids = _filter_companion_hash_eids(graph, sorted(signals))
     if len(eids) < 2:
         return []
 
@@ -461,6 +537,8 @@ def correlate_perceptual_hashes(
     for i in range(len(eids)):
         for j in range(i + 1, len(eids)):
             a, b = eids[i], eids[j]
+            if _same_underlying_visual_asset(graph, a, b):
+                continue
             sa, sb = signals[a], signals[b]
             matched_reasons: list[dict[str, Any]] = []
 
@@ -496,7 +574,7 @@ def correlate_perceptual_hashes(
     clusters: list[dict[str, Any]] = []
     for root in sorted(clusters_map):
         members = sorted(clusters_map[root])
-        if len(members) < 2:
+        if len(members) < 2 or _distinct_visual_asset_count(graph, members) < 2:
             continue
         member_set = set(members)
         matches = [
@@ -778,7 +856,7 @@ def correlate_visual_assets(
         if entry:
             visual_signals[eid] = entry
 
-    eids = sorted(visual_signals)
+    eids = _filter_companion_hash_eids(graph, sorted(visual_signals))
     if len(eids) < 2:
         return []
 
@@ -802,6 +880,8 @@ def correlate_visual_assets(
     for i in range(len(eids)):
         for j in range(i + 1, len(eids)):
             a, b = eids[i], eids[j]
+            if _same_underlying_visual_asset(graph, a, b):
+                continue
             sa, sb = visual_signals[a], visual_signals[b]
             reasons: list[dict[str, Any]] = []
             if "sha256" in sa and "sha256" in sb and sa["sha256"] == sb["sha256"]:
@@ -844,7 +924,7 @@ def correlate_visual_assets(
     clusters: list[dict[str, Any]] = []
     for root in sorted(groups):
         members = sorted(groups[root])
-        if len(members) < 2:
+        if len(members) < 2 or _distinct_visual_asset_count(graph, members) < 2:
             continue
         member_set = set(members)
         matches = [

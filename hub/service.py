@@ -37,6 +37,24 @@ REFLECTION_NOTE = (
 )
 
 
+def _canonical_repo_url(canonical_value: str, metadata: dict[str, Any] | None = None) -> str:
+    """Resolve a repository slug or canonical value into a full HTTPS repository URL."""
+    meta = metadata or {}
+    for key in ("url", "html_url"):
+        candidate = str(meta.get(key) or "").strip()
+        if candidate.startswith(("http://", "https://")):
+            return candidate
+    val = str(canonical_value or "").strip().strip("/")
+    if not val:
+        return ""
+    if val.startswith(("http://", "https://")):
+        return val
+    first = val.split("/", 1)[0]
+    if "." in first:
+        return f"https://{val}"
+    return f"https://github.com/{val}"
+
+
 class InvestigationService:
     """High-level operations for CLI and MCP transports."""
 
@@ -817,7 +835,18 @@ class InvestigationService:
         seen_files: set[str] = set()
         seen_shas: set[str] = set()
 
-        for ent in entities:
+        def _visual_priority(ent) -> tuple:
+            meta = ent.metadata or {}
+            return (
+                0 if meta.get("media_asset") else 1,
+                0 if ent.type == EntityType.URL else 1,
+                0 if meta.get("filename") else 1,
+                0 if meta.get("source_label") else 1,
+                ent.first_seen,
+                ent.entity_id,
+            )
+
+        for ent in sorted(entities, key=_visual_priority):
             meta = dict(ent.metadata or {})
             ent_claims = claims_by_subj.get(ent.entity_id, [])
             attr_map: dict[str, Any] = {}
@@ -838,18 +867,23 @@ class InvestigationService:
             if not is_visual:
                 continue
 
-            raw_name = media_file or str(meta.get("filename") or "")
+            raw_name = str(meta.get("filename") or media_file or "")
             candidate_name = Path(raw_name).name if raw_name else ""
             filename = (
                 candidate_name
                 if candidate_name and candidate_name not in {".", ".."}
                 else ""
             )
-            if filename:
-                seen_files.add(filename)
+            file_key = filename.lower()
+            if file_key and file_key in seen_files:
+                continue
+            if sha256 and ent.type == EntityType.HASH and not meta.get("media_asset") and sha256 in seen_shas:
+                continue
+            if sha256 and sha256 in seen_shas and not filename:
+                continue
+            if file_key:
+                seen_files.add(file_key)
             if sha256:
-                if sha256 in seen_shas and not filename:
-                    continue
                 seen_shas.add(sha256)
 
             file_path: Optional[Path] = None
@@ -924,7 +958,7 @@ class InvestigationService:
                     continue
                 if child.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
                     continue
-                if child.name in seen_files:
+                if child.name.lower() in seen_files:
                     continue
                 try:
                     info = inspect_image_bytes(
@@ -934,7 +968,7 @@ class InvestigationService:
                     )
                 except Exception:  # noqa: BLE001
                     continue
-                seen_files.add(child.name)
+                seen_files.add(child.name.lower())
                 items.append({
                     "id": f"file:{child.name}",
                     "filename": child.name,
@@ -979,6 +1013,19 @@ class InvestigationService:
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
                 a, b = items[i], items[j]
+                file_a = str(a.get("filename") or "").strip().lower()
+                file_b = str(b.get("filename") or "").strip().lower()
+                if file_a and file_b and file_a == file_b:
+                    continue
+                sha_a = str(a.get("sha256") or "").strip().lower()
+                sha_b = str(b.get("sha256") or "").strip().lower()
+                url_a = str(a.get("source_url") or "").strip().lower()
+                url_b = str(b.get("source_url") or "").strip().lower()
+                if sha_a and sha_a == sha_b and not (
+                    (file_a and file_b and file_a != file_b)
+                    or (url_a and url_b and url_a != url_b)
+                ):
+                    continue
                 best_kind = ""
                 best_dist = 999
                 for kind in ("phash", "dhash"):
@@ -1437,7 +1484,7 @@ class InvestigationService:
                     continue
                 meta = ent.metadata or {}
                 st, conf, srcs, _ = _best_claim_info(ent.entity_id)
-                repo_url = str(meta.get("url") or f"https://{ent.canonical_value}")
+                repo_url = _canonical_repo_url(ent.canonical_value, meta)
                 repos.append({
                     "entity_id": ent.entity_id,
                     "full_name": ent.display_value,

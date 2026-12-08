@@ -50,10 +50,15 @@ from hub.tools.base import infer_value_type
 
 __all__ = [
     "PolicyDecision",
+    "SCOPED_ACTIVE_TOOLS",
+    "THIRD_PARTY_PLATFORM_HOSTS",
     "extract_targets",
     "check_capability",
     "build_policy_audit_event",
     "is_public_ip",
+    "is_third_party_platform_host",
+    "has_explicit_scope_boundary",
+    "host_explicitly_allowlisted",
     "host_in_scope",
     "url_in_scope",
     "url_denied",
@@ -61,6 +66,110 @@ __all__ = [
     "resolve_safe_ips",
     "assert_safe_host",
 ]
+
+SCOPED_ACTIVE_TOOLS: frozenset[str] = frozenset({
+    "ffuf_fuzz",
+    "nuclei_scan",
+    "nmap",
+    "nmap_scan",
+    "whatweb",
+    "photon_crawler",
+})
+
+THIRD_PARTY_PLATFORM_HOSTS: frozenset[str] = frozenset({
+    "github.com",
+    "githubusercontent.com",
+    "github.io",
+    "gitlab.com",
+    "bitbucket.org",
+    "gravatar.com",
+    "wp.com",
+    "gmail.com",
+    "googlemail.com",
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "microsoft.com",
+    "yahoo.com",
+    "ymail.com",
+    "icloud.com",
+    "apple.com",
+    "proton.me",
+    "protonmail.com",
+    "yandex.com",
+    "yandex.ru",
+    "mail.ru",
+    "aol.com",
+    "gmx.com",
+    "gmx.net",
+    "medium.com",
+    "twitter.com",
+    "x.com",
+    "twimg.com",
+    "instagram.com",
+    "cdninstagram.com",
+    "facebook.com",
+    "fb.com",
+    "fbcdn.net",
+    "linkedin.com",
+    "licdn.com",
+    "youtube.com",
+    "youtu.be",
+    "ytimg.com",
+    "tiktok.com",
+    "reddit.com",
+    "redd.it",
+    "redditstatic.com",
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "t.me",
+    "telegram.org",
+    "telegram.me",
+    "twitch.tv",
+    "pinterest.com",
+    "pinimg.com",
+    "mastodon.social",
+    "threads.net",
+    "vk.com",
+    "steam.com",
+    "steamcommunity.com",
+    "dev.to",
+    "substack.com",
+    "tumblr.com",
+    "flickr.com",
+    "vimeo.com",
+    "spotify.com",
+    "soundcloud.com",
+    "keybase.io",
+    "about.me",
+    "linktr.ee",
+    "patreon.com",
+    "ko-fi.com",
+    "behance.net",
+    "dribbble.com",
+    "stackoverflow.com",
+    "stackexchange.com",
+    "quora.com",
+    "wikipedia.org",
+    "wikimedia.org",
+    "npmjs.com",
+    "pypi.org",
+    "docker.com",
+    "cloudflare.com",
+    "cloudfront.net",
+    "fastly.net",
+    "akamaihd.net",
+    "jsdelivr.net",
+    "unpkg.com",
+    "imgur.com",
+    "giphy.com",
+    "cloudinary.com",
+})
 
 # Parameter formats / names that carry a network location target.
 _HOST_FORMATS = {"hostname", "domain", "subdomain", "ip", "ipv4", "ipv6", "url", "url_or_domain"}
@@ -139,6 +248,64 @@ def _normalise_domain_entry(entry: Any) -> str:
 
 def _host_matches_domain(host: str, domain: str) -> bool:
     return bool(host) and bool(domain) and (host == domain or host.endswith("." + domain))
+
+
+def is_third_party_platform_host(host: str) -> bool:
+    """True when ``host`` belongs to a protected third-party platform/CDN/avatar host."""
+    normalised = _normalise_host(host)
+    if not normalised:
+        return False
+    return any(_host_matches_domain(normalised, domain) for domain in THIRD_PARTY_PLATFORM_HOSTS)
+
+
+def has_explicit_scope_boundary(scope: ScopeConfig, *, roe_id: str = "") -> bool:
+    """True when an explicit network/entity scope allowlist or signed RoE is set."""
+    return bool(
+        scope.allow_domains
+        or scope.allow_ips
+        or scope.allow_cidrs
+        or scope.allow_entities
+        or roe_id
+        or scope.roe is not None
+    )
+
+
+def host_explicitly_allowlisted(
+    host: str,
+    scope: ScopeConfig,
+    *,
+    urls: Iterable[str] = (),
+) -> bool:
+    """True when a host (incl. third-party platform hosts) is explicitly allowlisted."""
+    normalised = _normalise_host(host)
+    if not normalised:
+        return False
+    if scope.allow_domains and _host_allowed(normalised, scope):
+        return True
+    if scope.roe is not None and scope.roe.allow_domains:
+        roe_domains = [
+            entry for entry in (_normalise_domain_entry(item) for item in scope.roe.allow_domains)
+            if entry
+        ]
+        if any(_host_matches_domain(normalised, domain) for domain in roe_domains):
+            return True
+    entity_entries = list(scope.allow_entities or [])
+    if scope.roe is not None and scope.roe.allow_entities:
+        entity_entries.extend(scope.roe.allow_entities)
+    host_types = {EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP}
+    url_list = [str(u).strip() for u in urls if str(u or "").strip()]
+    for entry in entity_entries:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        if _entity_entry_matches(text, normalised, host_types):
+            return True
+        prefix, sep, rest = text.partition(":")
+        candidate_url = rest.strip() if (sep and prefix.strip().lower() == "url") else text
+        if "://" in candidate_url and _normalise_host(candidate_url) == normalised:
+            if not url_list or any(_normalise_host(u) == normalised for u in url_list):
+                return True
+    return False
 
 
 def is_public_ip(value: Any) -> bool:
@@ -711,6 +878,41 @@ def _check_scope_core(
                     ErrorCode.SCOPE_BLOCKED,
                     f"{capability.tool_id}: target {host!r} is a non-public IP address",
                     rule_reason_code="NON_PUBLIC_IP_BLOCKED",
+                    roe_id=roe_id,
+                    roe_signer_key_id=roe_signer_key_id,
+                    roe_trust_status=roe_trust_status,
+                )
+
+    # 5b. Active web/network scanning requires an explicit scope boundary and
+    # must never pivot onto third-party platform/CDN/avatar hosts unless allowlisted.
+    is_scoped_active_tool = (
+        capability.tool_id.lower() in SCOPED_ACTIVE_TOOLS
+        or (
+            mode == ExecutionMode.ACTIVE_RECON
+            and effective_touches_target
+            and capability.impact_level != ImpactLevel.CREDENTIAL_AUDIT
+        )
+    )
+    if is_scoped_active_tool:
+        if not has_explicit_scope_boundary(scope, roe_id=roe_id):
+            return _deny(
+                ErrorCode.SCOPE_BLOCKED,
+                f"{capability.tool_id}: active web/network scanning requires an explicit scope boundary "
+                f"(allow_domains, allow_ips, allow_cidrs, allow_entities, or signed RoE)",
+                rule_reason_code="ACTIVE_SCOPE_BOUNDARY_REQUIRED",
+                roe_id=roe_id,
+                roe_signer_key_id=roe_signer_key_id,
+                roe_trust_status=roe_trust_status,
+            )
+        for host in targets:
+            if is_third_party_platform_host(host) and not host_explicitly_allowlisted(
+                host, scope, urls=url_values
+            ):
+                return _deny(
+                    ErrorCode.SCOPE_BLOCKED,
+                    f"{capability.tool_id}: target host {host!r} is a protected third-party "
+                    f"platform/CDN host and is not explicitly allowlisted",
+                    rule_reason_code="THIRD_PARTY_PLATFORM_BLOCKED",
                     roe_id=roe_id,
                     roe_signer_key_id=roe_signer_key_id,
                     roe_trust_status=roe_trust_status,

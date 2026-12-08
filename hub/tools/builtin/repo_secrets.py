@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from hub.models import ErrorCode, ScopeConfig
 from hub.security.policy import url_in_scope
@@ -108,29 +109,95 @@ def scan_text_for_secrets(text: str, *, location: str = "") -> list[dict[str, st
     return findings
 
 
+_GIT_REPO_HOSTS = frozenset({
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "gitea.com",
+})
+_NON_REPO_FIRST_SEGMENTS = frozenset({
+    "settings", "login", "signup", "explore", "topics", "search", "users",
+    "orgs", "marketplace", "sponsors", "features", "pricing", "about",
+    "avatar", "avatars", "u",
+})
+_MEDIA_CDN_HOSTS = frozenset({
+    "avatars.githubusercontent.com",
+    "user-images.githubusercontent.com",
+    "camo.githubusercontent.com",
+    "gravatar.com",
+    "www.gravatar.com",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
+})
+_REJECTED_MEDIA_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".svgz", ".ico", ".bmp",
+    ".avif", ".tif", ".tiff", ".mp4", ".mp3", ".webm", ".wav", ".avi", ".mov",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pdf",
+})
+
+
 def _repo_candidate_urls(target: str) -> list[str]:
     text = str(target or "").strip()
+    if not text:
+        return []
     if text.startswith(("http://", "https://")):
-        low = text.lower()
-        if "github.com/" in low and "/blob/" not in low and "/raw/" not in low:
-            parts = text.split("github.com/", 1)[1].strip("/").split("/")
-            if len(parts) >= 2:
-                owner, repo = parts[0], parts[1].removesuffix(".git")
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return []
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if not host or host in _MEDIA_CDN_HOSTS:
+            return []
+        path = parts.path or ""
+        low_path = path.lower()
+        if any(low_path.endswith(ext) for ext in _REJECTED_MEDIA_EXTENSIONS):
+            return []
+        segments = [seg for seg in path.split("/") if seg]
+        if host == "raw.githubusercontent.com" and len(segments) >= 3:
+            return [text]
+        if host in _GIT_REPO_HOSTS and len(segments) >= 2:
+            if segments[0].lower() in _NON_REPO_FIRST_SEGMENTS:
+                return []
+            owner = segments[0]
+            repo = segments[1].removesuffix(".git")
+            if not owner or not repo:
+                return []
+            if host == "github.com" and "/blob/" not in low_path and "/raw/" not in low_path:
                 return [
                     f"https://raw.githubusercontent.com/{owner}/{repo}/main/.env",
                     f"https://raw.githubusercontent.com/{owner}/{repo}/main/config.json",
-                    text,
+                    f"https://github.com/{owner}/{repo}",
                 ]
-        return [text]
+            return [text]
+        if low_path.endswith(".git"):
+            return [text]
+        return []
     if "/" in text and " " not in text:
-        owner, repo = [p for p in text.strip("/").split("/")[:2]]
-        repo = repo.removesuffix(".git")
-        if owner and repo:
-            return [
-                f"https://raw.githubusercontent.com/{owner}/{repo}/main/.env",
-                f"https://raw.githubusercontent.com/{owner}/{repo}/main/config.json",
-                f"https://github.com/{owner}/{repo}",
-            ]
+        parts = [p for p in text.strip("/").split("/") if p]
+        if len(parts) >= 3 and parts[0].lower().removeprefix("www.") in _GIT_REPO_HOSTS:
+            host = parts[0].lower().removeprefix("www.")
+            if parts[1].lower() in _NON_REPO_FIRST_SEGMENTS:
+                return []
+            owner, repo = parts[1], parts[2].removesuffix(".git")
+            if owner and repo:
+                if host == "github.com":
+                    return [
+                        f"https://raw.githubusercontent.com/{owner}/{repo}/main/.env",
+                        f"https://raw.githubusercontent.com/{owner}/{repo}/main/config.json",
+                        f"https://github.com/{owner}/{repo}",
+                    ]
+                return [f"https://{host}/{owner}/{repo}"]
+        elif len(parts) == 2 and "." not in parts[0] and parts[0].lower() not in _NON_REPO_FIRST_SEGMENTS:
+            owner, repo = parts[0], parts[1].removesuffix(".git")
+            if owner and repo:
+                return [
+                    f"https://raw.githubusercontent.com/{owner}/{repo}/main/.env",
+                    f"https://raw.githubusercontent.com/{owner}/{repo}/main/config.json",
+                    f"https://github.com/{owner}/{repo}",
+                ]
     return []
 
 

@@ -32,6 +32,12 @@ from hub.models import (
     param_hash,
     short_id,
 )
+from hub.security.policy import (
+    SCOPED_ACTIVE_TOOLS,
+    has_explicit_scope_boundary,
+    host_explicitly_allowlisted,
+    is_third_party_platform_host,
+)
 from hub.tools import capabilities as cap_registry
 
 #: Fast foundational resolvers prioritized ahead of speculative sweeps on host seeds.
@@ -107,6 +113,42 @@ def entity_host_outside_allowlist(entity, scope: Optional[ScopeConfig]) -> bool:
         return True
     if roe_domains and not _host_matches_any(host, roe_domains):
         return True
+    return False
+
+
+def tool_excluded_by_active_guardrail(
+    capability,
+    entity,
+    scope: Optional[ScopeConfig],
+) -> bool:
+    """True when an active/web scanner should not target ``entity`` under ``scope``."""
+    if scope is None:
+        return False
+    tool_lower = str(getattr(capability, "tool_id", "") or "").strip().lower()
+    if tool_lower == "ffuf_fuzz":
+        if (entity.metadata or {}).get("media_asset"):
+            return True
+        if entity.type is EntityType.URL:
+            prepared, _ = cap_registry.prepare_ffuf_url(entity.canonical_value)
+            if not prepared:
+                return True
+    if tool_lower in SCOPED_ACTIVE_TOOLS:
+        if not has_explicit_scope_boundary(scope):
+            return True
+        host = ""
+        if entity.type is EntityType.URL:
+            try:
+                host = (urlsplit(entity.canonical_value).hostname or "").strip().lower().rstrip(".")
+            except ValueError:
+                host = ""
+        elif entity.type in {EntityType.DOMAIN, EntityType.SUBDOMAIN, EntityType.IP}:
+            host = str(entity.canonical_value or "").strip().lower().rstrip(".")
+        if host and is_third_party_platform_host(host) and not host_explicitly_allowlisted(
+            host,
+            scope,
+            urls=[entity.canonical_value] if entity.type is EntityType.URL else (),
+        ):
+            return True
     return False
 
 
@@ -327,6 +369,8 @@ class PivotScorer:
             capabilities = cap_registry.for_entity(entity.type)
             for capability in capabilities:
                 if capability.tool_id.lower() not in allowed:
+                    continue
+                if tool_excluded_by_active_guardrail(capability, entity, scope):
                     continue
                 if (
                     capability.tool_id.lower() == "github_osint"
@@ -643,4 +687,5 @@ __all__ = [
     "EntitySignal",
     "entity_signals",
     "entity_host_outside_allowlist",
+    "tool_excluded_by_active_guardrail",
 ]
