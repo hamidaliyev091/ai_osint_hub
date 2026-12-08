@@ -281,6 +281,7 @@ def install_security_middleware(app: FastAPI) -> None:
                     return JSONResponse(
                         {"status": "error", "errors": ["cross-origin request blocked by CSRF policy"]},
                         status_code=403,
+                        headers={"Cache-Control": "no-cache"},
                     )
 
         expected_token = (os.environ.get("AI_OSINT_HUB_API_TOKEN") or "").strip()
@@ -294,14 +295,18 @@ def install_security_middleware(app: FastAPI) -> None:
                 return JSONResponse(
                     {"status": "error", "errors": ["unauthorized: bearer token required"]},
                     status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
+                    headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-cache"},
                 )
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        if path == "/" or path.startswith("/static/workbench/"):
+        if (
+            path == "/"
+            or path.startswith("/static/workbench/")
+            or path.startswith("/api/v1/engagements")
+        ):
             response.headers.setdefault("Cache-Control", "no-cache")
         if path == "/":
             response.headers.setdefault(

@@ -946,6 +946,166 @@ def cmd_resolve(service: InvestigationService, args) -> int:
     return 0
 
 
+def cmd_ingest(service: InvestigationService, args) -> int:
+    """Multi-scanner pentest engagement ingestion & correlation commands."""
+    from hub.ingest.exporters import (
+        export_ghostwriter_graphql,
+        export_markdown,
+        export_sarif,
+    )
+    from hub.ingest.models import Engagement, ScopeRule, ScopeRuleType, ScopeTargetKind
+    from hub.ingest.pipeline import IngestionPipeline
+    from hub.ingest.store import EngagementStore
+
+    ledger_path = Path(service.engine().state_root()).resolve() / "engagements.sqlite3"
+    store = EngagementStore(ledger_path)
+    try:
+        action = args.ingest_action
+        if action == "create":
+            eng_kwargs: dict[str, Any] = {
+                "client_name": args.client,
+                "roe_reference": args.roe_ref or "",
+                "start_date": args.start_date or "",
+                "end_date": args.end_date or "",
+                "retention_days": int(args.retention_days),
+            }
+            if args.id:
+                eng_kwargs["id"] = args.id
+            eng = store.create_engagement(Engagement(**eng_kwargs))
+            rules: list[ScopeRule] = []
+            for dom in args.allow_domain or []:
+                rules.append(
+                    ScopeRule(
+                        engagement_id=eng.id,
+                        rule_type=ScopeRuleType.ALLOW,
+                        target_kind=ScopeTargetKind.DOMAIN,
+                        value=dom,
+                    )
+                )
+            for cidr in args.allow_cidr or []:
+                rules.append(
+                    ScopeRule(
+                        engagement_id=eng.id,
+                        rule_type=ScopeRuleType.ALLOW,
+                        target_kind=ScopeTargetKind.CIDR,
+                        value=cidr,
+                    )
+                )
+            for ip_val in args.allow_ip or []:
+                rules.append(
+                    ScopeRule(
+                        engagement_id=eng.id,
+                        rule_type=ScopeRuleType.ALLOW,
+                        target_kind=ScopeTargetKind.IP,
+                        value=ip_val,
+                    )
+                )
+            for dom in args.exclude_domain or []:
+                rules.append(
+                    ScopeRule(
+                        engagement_id=eng.id,
+                        rule_type=ScopeRuleType.EXCLUDE,
+                        target_kind=ScopeTargetKind.DOMAIN,
+                        value=dom,
+                    )
+                )
+            for cidr in args.exclude_cidr or []:
+                rules.append(
+                    ScopeRule(
+                        engagement_id=eng.id,
+                        rule_type=ScopeRuleType.EXCLUDE,
+                        target_kind=ScopeTargetKind.CIDR,
+                        value=cidr,
+                    )
+                )
+            if rules:
+                store.replace_scope_rules(eng.id, rules)
+            payload = {"engagement": eng.model_dump(mode="json"), "scope_rules": len(rules)}
+            if args.json:
+                _print_json(payload)
+            else:
+                print(f"Created engagement {eng.id} ({eng.client_name}) with {len(rules)} scope rule(s)")
+            return 0
+
+        if action == "scan":
+            pipeline = IngestionPipeline(store)
+            result = pipeline.ingest_file(
+                args.engagement_id,
+                args.artifact_path,
+                scanner_hint=args.scanner,
+            )
+            payload = result.model_dump(mode="json")
+            if args.json:
+                _print_json(payload)
+            else:
+                print(
+                    f"Ingested {result.scan_run.scanner.value} run {result.scan_run.id} "
+                    f"(duplicate={result.idempotent_duplicate}, "
+                    f"findings={result.in_scope_findings}, quarantined={result.quarantined_out_of_scope})"
+                )
+            return 0
+
+        if action == "status":
+            eng = store.get_engagement(args.engagement_id)
+            if eng is None:
+                raise LookupError(f"engagement not found: {args.engagement_id}")
+            payload = {
+                "engagement": eng.model_dump(mode="json"),
+                "scan_runs": [r.model_dump(mode="json") for r in store.list_scan_runs(args.engagement_id)],
+                "assets": len(store.list_assets(args.engagement_id)),
+                "services": len(store.list_services(args.engagement_id)),
+                "findings": len(store.list_findings(args.engagement_id)),
+                "correlated_issues": len(store.list_correlated_issues(args.engagement_id)),
+                "quarantined_out_of_scope": len(store.list_out_of_scope(args.engagement_id)),
+            }
+            if args.json:
+                _print_json(payload)
+            else:
+                print(
+                    f"Engagement {eng.id} ({eng.client_name}): "
+                    f"scans={len(payload['scan_runs'])}, assets={payload['assets']}, "
+                    f"services={payload['services']}, findings={payload['findings']}, "
+                    f"issues={payload['correlated_issues']}, quarantined={payload['quarantined_out_of_scope']}"
+                )
+            return 0
+
+        if action == "export":
+            fmt = (args.format or "sarif").strip().lower()
+            if fmt == "sarif":
+                out_text = json.dumps(export_sarif(store, args.engagement_id), indent=2)
+            elif fmt in ("md", "markdown"):
+                out_text = export_markdown(store, args.engagement_id)
+            elif fmt in ("ghostwriter", "graphql"):
+                out_text = json.dumps(export_ghostwriter_graphql(store, args.engagement_id), indent=2)
+            else:
+                raise ValueError(f"unsupported export format: {fmt}")
+            if args.out:
+                Path(args.out).write_text(out_text, encoding="utf-8")
+                if args.json:
+                    _print_json({"status": "exported", "format": fmt, "path": args.out})
+                else:
+                    print(f"Exported {fmt} report -> {args.out}")
+            else:
+                print(out_text)
+            return 0
+
+        if action == "purge":
+            attestation = store.purge_engagement(args.engagement_id)
+            if attestation is None:
+                raise LookupError(f"engagement not found: {args.engagement_id}")
+            if args.json:
+                _print_json(attestation)
+            else:
+                print(
+                    f"Purged engagement {args.engagement_id} "
+                    f"(attestation={attestation['attestation_sha256'][:16]}...)"
+                )
+            return 0
+        return 1
+    finally:
+        store.close()
+
+
 # ════════════════════════════════════════════════════════════════════════
 # Parser
 # ════════════════════════════════════════════════════════════════════════
@@ -1338,6 +1498,50 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--rules-dir", default=None, help="optional directory of extra YAML rules")
     findings_cmd.add_argument("--json", action="store_true")
     findings_cmd.set_defaults(handler=cmd_findings)
+
+    ingest_cmd = subparsers.add_parser(
+        "ingest", help="scope-aware multi-scanner pentest ingestion & correlation ledger"
+    )
+    ingest_sub = ingest_cmd.add_subparsers(dest="ingest_action", required=True)
+
+    ing_create = ingest_sub.add_parser("create", help="create an engagement with default-deny scope")
+    ing_create.add_argument("--id", default=None)
+    ing_create.add_argument("--client", required=True)
+    ing_create.add_argument("--roe-ref", default="")
+    ing_create.add_argument("--start-date", default="")
+    ing_create.add_argument("--end-date", default="")
+    ing_create.add_argument("--retention-days", type=int, default=30)
+    ing_create.add_argument("--allow-domain", action="append", default=None)
+    ing_create.add_argument("--allow-cidr", action="append", default=None)
+    ing_create.add_argument("--allow-ip", action="append", default=None)
+    ing_create.add_argument("--exclude-domain", action="append", default=None)
+    ing_create.add_argument("--exclude-cidr", action="append", default=None)
+    ing_create.add_argument("--json", action="store_true")
+    ing_create.set_defaults(handler=cmd_ingest)
+
+    ing_scan = ingest_sub.add_parser("scan", help="ingest Nmap XML, Nuclei JSON/JSONL, or BBOT NDJSON")
+    ing_scan.add_argument("engagement_id")
+    ing_scan.add_argument("artifact_path")
+    ing_scan.add_argument("--scanner", choices=["nmap", "nuclei", "bbot"], default=None)
+    ing_scan.add_argument("--json", action="store_true")
+    ing_scan.set_defaults(handler=cmd_ingest)
+
+    ing_status = ingest_sub.add_parser("status", help="summarize engagement ledger counts")
+    ing_status.add_argument("engagement_id")
+    ing_status.add_argument("--json", action="store_true")
+    ing_status.set_defaults(handler=cmd_ingest)
+
+    ing_export = ingest_sub.add_parser("export", help="export engagement findings (sarif|md|ghostwriter)")
+    ing_export.add_argument("engagement_id")
+    ing_export.add_argument("--format", choices=["sarif", "md", "ghostwriter"], default="sarif")
+    ing_export.add_argument("--out", default=None)
+    ing_export.add_argument("--json", action="store_true")
+    ing_export.set_defaults(handler=cmd_ingest)
+
+    ing_purge = ingest_sub.add_parser("purge", help="delete engagement data and emit attestation")
+    ing_purge.add_argument("engagement_id")
+    ing_purge.add_argument("--json", action="store_true")
+    ing_purge.set_defaults(handler=cmd_ingest)
     return parser
 
 

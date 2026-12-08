@@ -11,12 +11,15 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from hub.api import (
+    StreamingBodyLimitMiddleware,
     build_ai_router,
     build_bundles_router,
     build_cases_router,
+    build_engagements_router,
     build_tools_router,
     build_visuals_router,
 )
+from hub.api.engagements import DEFAULT_ENGAGEMENT_BODY_BYTES, DEFAULT_IMPORT_MAX_BODY_BYTES
 from hub.api import cases as _cases_api
 from hub.api.cases import (
     _probe_stream_state,
@@ -50,6 +53,7 @@ from hub.api.deps import (
     assemble_workbench_html,
     install_security_middleware,
 )
+from hub.ingest.store import EngagementStore
 from hub.service import InvestigationService
 
 WORKBENCH_HTML = assemble_workbench_html()
@@ -59,7 +63,13 @@ def _stream_deadline_seconds(service: InvestigationService, target_id: str) -> f
     return _cases_api._stream_deadline_seconds(service, target_id, probe_fn=_probe_stream_state)
 
 
-def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
+def create_app(
+    service: Optional[InvestigationService] = None,
+    *,
+    engagement_store: Optional[EngagementStore] = None,
+    import_max_body_bytes: int = DEFAULT_IMPORT_MAX_BODY_BYTES,
+    engagement_default_max_body_bytes: int = DEFAULT_ENGAGEMENT_BODY_BYTES,
+) -> FastAPI:
     """Build the FastAPI application around one service instance."""
     app = FastAPI(
         title=APP_TITLE,
@@ -71,6 +81,11 @@ def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
     app.state.tasks = tasks
     app.state.background_errors = {}
 
+    app.add_middleware(
+        StreamingBodyLimitMiddleware,
+        default_max_body_bytes=engagement_default_max_body_bytes,
+        import_max_body_bytes=import_max_body_bytes,
+    )
     install_security_middleware(app)
 
     try:
@@ -81,6 +96,10 @@ def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
         pass
 
     svc: InvestigationService = app.state.service
+    if engagement_store is None:
+        ledger_path = Path(svc.engine().state_root()).resolve() / "engagements.sqlite3"
+        engagement_store = EngagementStore(ledger_path)
+    app.state.engagement_store = engagement_store
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():
@@ -106,6 +125,12 @@ def create_app(service: Optional[InvestigationService] = None) -> FastAPI:
     app.include_router(build_ai_router(svc))
     app.include_router(build_visuals_router(svc))
     app.include_router(build_bundles_router(svc))
+    app.include_router(
+        build_engagements_router(
+            engagement_store,
+            import_max_body_bytes=import_max_body_bytes,
+        )
+    )
 
     return app
 

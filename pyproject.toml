@@ -7,7 +7,7 @@ name = "ai-osint-hub"
 version = "3.0.0a3"
 description = "Autonomous, evidence-cited OSINT investigation: ERKG memory, epistemic provenance, hypothesis-driven pivot engine, MCP + CLI."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "hamidaliyev091" }]
@@ -19,7 +19,8 @@ dependencies = [
     "mcp>=1.0,<2",
     "pyyaml>=6.0",
     "pypdf>=6.7.1",
-    "fastapi>=0.110",
+    "fastapi>=0.165.0",
+    "starlette>=1.3.1",
     "uvicorn>=0.30",
     "python-multipart>=0.0.9",
     "Pillow>=10.0",
@@ -50,7 +51,7 @@ markers = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]

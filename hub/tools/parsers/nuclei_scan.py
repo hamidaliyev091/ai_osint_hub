@@ -1,10 +1,22 @@
-"""Deterministic parser for nuclei ``-jsonl`` vulnerability discovery output."""
+"""Deterministic parser for nuclei ``-jsonl`` / ``-je`` vulnerability discovery output."""
 
 from __future__ import annotations
 
+import io
 import json
 import re
 
+from hub.ingest.json_stream import (
+    JSONDepthError,
+    JSONStreamLimitError,
+    StreamStats,
+    check_json_depth,
+    iter_json_array_stream,
+    iter_jsonl_stream,
+)
+from hub.ingest.redact import redact_evidence_text
+from hub.ingest.sniff import sniff_format
+from hub.ingest.models import SniffedFormat
 from hub.models import EdgeType, EntityType
 from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate, infer_value_type
 
@@ -33,7 +45,7 @@ def _subject_for(raw: str, fallback: str) -> tuple[EntityType, str]:
 
 
 def parse(raw_stdout: str, target: str = "") -> ParseOutput:
-    """Parse nuclei JSONL findings into VULNERABILITY entities & relations."""
+    """Parse nuclei JSONL / JSON array findings into VULNERABILITY entities & relations."""
     text = raw_stdout or ""
     if not text.strip():
         return ParseOutput(warnings=["nuclei_scan: empty stdout"], parser_version=PARSER_VERSION)
@@ -44,16 +56,38 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
     seen_findings: set[str] = set()
     seen_urls: set[str] = set()
 
-    for line in text.splitlines():
-        raw = line.strip()
-        if not raw or not raw.startswith("{"):
-            continue
-        try:
-            obj = json.loads(raw)
-        except ValueError as exc:
-            warnings.append(f"nuclei_scan: malformed JSONL line: {exc}")
-            continue
-        if not isinstance(obj, dict):
+    raw_bytes = text.encode("utf-8", errors="replace")
+    fmt = sniff_format(raw_bytes[:16384])
+    stats = StreamStats()
+    events: list[dict] = []
+
+    try:
+        if fmt == SniffedFormat.NUCLEI_JSON_ARRAY:
+            events = list(iter_json_array_stream(io.BytesIO(raw_bytes), stats))
+        elif fmt == SniffedFormat.NUCLEI_JSONL:
+            events = list(iter_jsonl_stream(io.BytesIO(raw_bytes), stats))
+        else:
+            # Fallback line-by-line JSONL with depth guard for minimal/test snippets
+            for line in text.splitlines():
+                raw_line = line.strip()
+                if not raw_line or not raw_line.startswith("{"):
+                    continue
+                check_json_depth(raw_line)
+                try:
+                    obj = json.loads(raw_line)
+                except ValueError as exc:
+                    warnings.append(f"nuclei_scan: malformed JSONL line: {exc}")
+                    continue
+                if isinstance(obj, dict):
+                    events.append(obj)
+    except (JSONDepthError, JSONStreamLimitError) as exc:
+        warnings.append(f"nuclei_scan: security guard triggered: {exc}")
+        return ParseOutput(warnings=warnings, parser_version=PARSER_VERSION)
+
+    warnings.extend(stats.warnings)
+
+    for obj in events:
+        if obj.get("matcher-status") is False:
             continue
 
         template_id = str(obj.get("template-id") or obj.get("templateID") or "").strip()
@@ -73,17 +107,23 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
 
         matched_at = str(obj.get("matched-at") or obj.get("url") or obj.get("host") or "").strip()
         matcher = str(obj.get("matcher-name") or "").strip()
-        description = str(info.get("description") or "").strip()
+        description = redact_evidence_text(info.get("description") or "")
 
         finding_id = cve_id or template_id or re.sub(r"\s+", "-", title.lower())
-        vuln_label = f"{finding_id}: {title}" if finding_id and finding_id.lower() not in title.lower() else title
-        dedupe_key = f"{vuln_label.lower()}|{matched_at.lower()}"
+        vuln_label = (
+            f"{finding_id}: {title}"
+            if finding_id and finding_id.lower() not in title.lower()
+            else title
+        )
+        dedupe_key = f"{vuln_label.lower()}|{matched_at.lower()}|{matcher.lower()}"
         if not vuln_label or dedupe_key in seen_findings:
             continue
         seen_findings.add(dedupe_key)
 
         conf = _CONFIDENCE_BY_SEVERITY.get(severity, 0.65)
-        evidence = f"nuclei [{severity}] {vuln_label}" + (f" at {matched_at}" if matched_at else "")
+        evidence = redact_evidence_text(
+            f"nuclei [{severity}] {vuln_label}" + (f" at {matched_at}" if matched_at else "")
+        )
         attrs: dict[str, object] = {
             "severity": severity,
             "template_id": template_id,

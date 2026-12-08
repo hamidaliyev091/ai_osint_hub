@@ -1,0 +1,23 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.98 scan initiated Tue Dec  8 22:04:32 2026 as: nmap -sT -sV -&#45;script http-title -p 42263 -oX - 127.0.0.1 -->
+<nmaprun scanner="nmap" args="nmap -sT -sV -&#45;script http-title -p 42263 -oX - 127.0.0.1" start="1796753072" startstr="Tue Dec  8 22:04:32 2026" version="7.98" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="1" services="42263"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1796753072" endtime="1796753078"><status state="up" reason="localhost-response" reason_ttl="0"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<hostnames>
+<hostname name="localhost" type="PTR"/>
+</hostnames>
+<ports><port protocol="tcp" portid="42263"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="http" product="BaseHTTPServer" version="0.6" extrainfo="Python 3.14.4" method="probed" conf="10"><cpe>cpe:/a:python:python:3.14.4</cpe></service><script id="http-server-header" output="BaseHTTP/0.6 Python/3.14.4"><elem>BaseHTTP/0.6 Python/3.14.4</elem>
+</script><script id="http-title" output="AI OSINT Hub Loopback Lab"><elem key="title">AI OSINT Hub Loopback Lab</elem>
+</script></port>
+</ports>
+<times srtt="8" rttvar="5000" to="100000"/>
+</host>
+<runstats><finished time="1796753078" timestr="Tue Dec  8 22:04:38 2026" summary="Nmap done at Tue Dec  8 22:04:38 2026; 1 IP address (1 host up) scanned in 6.32 seconds" elapsed="6.32" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>
+
