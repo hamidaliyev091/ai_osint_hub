@@ -25,10 +25,10 @@ Most OSINT and recon scripts dump disconnected JSON blobs and break silently on 
 - **Explicit Operational Profiles (`PASSIVE` / `STANDARD` / `DEEP`)**:
   - `PASSIVE`: Strictly zero-target-touch sources (`touches_target=False`).
   - `STANDARD` *(default)*: Passive sources plus SSRF-guarded direct HTTP/TLS/crawl probes; active recon opt-in via `--allow-active-recon`.
-  - `DEEP`: Activates all authorized reconnaissance & vulnerability capabilities (`subfinder`, `nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope while honoring deny rules and keeping unrequested credential brute-force blocked.
-- **First-Class Image Intake & BYOK Reverse-Image Search (`--image`, `hub/tools/visual_harvester.py`, `hub/tools/reverse_image.py`)**: Seed or upload PNG/JPEG/WebP photos to extract sanitized EXIF/GPS, run sandboxed OCR, correlate perceptual hashes (`pHash`/`dHash`) + optional CLIP cosine embeddings, and trigger explicit-consent, EXIF-stripped BYOK reverse-image search (`serpapi`, `tineye`).
-- **Neutral Multi-Clue Intake (`hub/intake.py`, `hub/extractors.py`)**: Worldwide phone normalization (`--default-region` opt-in), boundary-safe person/handle extraction, and bounded transliterated hypotheses.
-- **Production Security & Workbench Parity (`hub/api/`, `hub/bundle.py`)**: Host/Origin CSRF checks, optional `AI_OSINT_HUB_API_TOKEN` Bearer auth, loopback-first server binding, HTML dossier CSP headers, 4 themes, and export-only `.osintcase.zip --redact-pii` (scrubbing `PERSON`/GPS/`EMAIL`/`PHONE`/secrets and omitting raw media unless `--keep-stripped-media` is given).
+  - `DEEP`: Activates all authorized reconnaissance & vulnerability capabilities (`subfinder`, `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope boundaries (`allow_domains`, `allow_ips`, `allow_cidrs`, or signed RoE) while blocking third-party platform infrastructure (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted, honoring deny rules, and keeping unrequested credential brute-force blocked.
+- **First-Class Image Intake & BYOK Reverse-Image Search (`--image`, `hub/tools/visual_harvester.py`, `hub/tools/reverse_image.py`)**: Seed or upload PNG/JPEG/WebP photos to extract sanitized EXIF/GPS, run sandboxed OCR, correlate perceptual hashes (`pHash`/`dHash`) + optional CLIP cosine embeddings with canonical file deduplication, and trigger explicit-consent, EXIF-stripped BYOK reverse-image search (`serpapi`, `tineye`).
+- **Neutral Multi-Clue Intake (`hub/intake.py`, `hub/extractors.py`)**: Worldwide phone normalization (`--default-region` opt-in), boundary-safe person/handle extraction with generic first-name disambiguation, and bounded transliterated hypotheses.
+- **Production Security & Workbench Parity (`hub/api/`, `hub/bundle.py`)**: Host/Origin CSRF checks, optional `AI_OSINT_HUB_API_TOKEN` Bearer auth with Workbench unlock modal, loopback-first server binding, HTML dossier CSP headers, 4 themes, Ed25519 ProofPack v3 exports (`--sign-key` / `verify-bundle`), and export-only `.osintcase.zip --redact-pii` (scrubbing `PERSON`/GPS/`EMAIL`/`PHONE`/secrets and omitting raw media unless `--keep-stripped-media` is given).
 
 ---
 
@@ -94,16 +94,18 @@ python -m hub.cli mcp-config --client antigravity
 ```mermaid
 flowchart LR
     Intake["Text, Structured & --image Seeds"] --> Engine["Autonomous Pivot Engine"]
-    Engine -->|Profile & Scope Gate| Runtime["Hardened 36-Tool Runtime"]
+    Engine -->|Profile, RoE & Scope Gate| Runtime["Hardened 42-Tool Runtime"]
     Runtime --> Parsers["Deterministic Parsers"]
     Runtime -->|SSRF-Safe fetch_safe| Visuals["Visual Harvester + pHash/CLIP"]
-    Parsers --> ERKG["ERKG Resolution & Person Merge"]
+    Parsers --> ERKG["ERKG Resolution & Disambiguation"]
     Visuals --> ERKG
+    ERKG --> Correlation["10 YAML Correlation Rules"]
     ERKG --> Store[("SQLite WAL + media/")]
     Store --> Service["Shared Service Layer (`hub/service.py`)"]
-    Service --> CLI["CLI (`hub/cli.py`)"]
+    Service --> CLI["CLI (`hub/cli.py`) & ProofPack v3"]
     Service --> Web["Modular FastAPI (`hub/api/`) + Workbench"]
     Service --> MCP["Stdio MCP + App (`hub/mcp_server.py`)"]
+    Service -.->|"Lazy Dispatch"| EE["Optional EE PDF/DOCX (`ee/`)"]
     Store -.->|"Opt-In & Quarantined"| AI["AI Mode: Off | ONNX | Ollama | Cloud"]
 ```
 
@@ -116,9 +118,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details on o
 Security controls live in code rather than prompt text ([SECURITY.md](SECURITY.md)):
 
 - **Zero-Shell Subprocess Runtime (`hub/tools/runtime.py`)**: All binaries run via `create_subprocess_exec(*argv)` (`shell=False`, `stdin=DEVNULL`) with scrubbed environment variables and process-tree kill on timeout.
-- **Code-Enforced Scope & Profiles (`hub/security/policy.py`)**: `PASSIVE` excludes all `touches_target=True` probes; `STANDARD` keeps active recon opt-in; `DEEP` authorizes active recon/vuln scans inside `allow_domains`/`allow_ips`; `INTRUSIVE_BLOCKED` capabilities (`hydra`) never auto-spawn.
-- **Web API Hardening (`hub/api/deps.py`, `hub/cli.py`)**: Non-loopback `serve`/`web` requires `AI_OSINT_HUB_API_TOKEN` (Bearer `hmac.compare_digest`) or `--unsafe-no-auth`; cross-origin mutating requests are rejected (`403` CSRF); `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`; streaming upload caps enforce 5 MB image and 50 MB/75 MB bundle limits.
-- **SSRF, XSS & Bundle Hardening (`hub/tools/builtin/_http.py`, `hub/reporting.py`, `hub/bundle.py`)**: Per-hop DNS/IP validation (`assert_safe_host`) blocks loopback/private/link-local targets including across redirects; AI base URLs forbid internal hosts for cloud keys; DOM UIs and standalone HTML dossiers emit strict CSP and zero `innerHTML`/`backdrop-filter`.
+- **Code-Enforced Scope, Signed RoE & Profiles (`hub/security/{policy,roe}.py`)**: `PASSIVE` excludes all `touches_target=True` probes; `STANDARD` keeps active recon opt-in; `DEEP` authorizes active recon/vuln scans inside explicit scope (`allow_domains`/`allow_ips`/`allow_cidrs` or signed Ed25519 `RoEEnvelope` pinned via `AI_OSINT_HUB_ROE_TRUSTED_PUBKEY`) while blocking third-party platforms (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted; `INTRUSIVE_BLOCKED` capabilities (`hydra`) never auto-spawn; policy decisions log to a PII-safe digest hash chain.
+- **Web API & Vault Hardening (`hub/api/deps.py`, `hub/cli.py`, `hub/security/vault.py`)**: Non-loopback `serve`/`web` requires `AI_OSINT_HUB_API_TOKEN` (Bearer `hmac.compare_digest` + Web UI unlock modal) or `--unsafe-no-auth`; cross-origin mutating requests are rejected (`403` CSRF); `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`; streaming upload caps enforce 5 MB image and 50 MB/75 MB bundle limits; API credentials at rest use Fernet/PBKDF2 encryption.
+- **SSRF, Proxy, XSS & Bundle Hardening (`hub/tools/builtin/_http.py`, `hub/reporting.py`, `hub/bundle.py`)**: Per-hop pre-connect IP pinning (`_PinnedIPBackend`, IPv4-first failover) blocks loopback/private/link-local targets including across redirects, with zero local DNS leaks under `socks5h://`; `repo_secrets` masks tokens pre-persistence and `doc_metadata` enforces a 25 MiB decompression cap + XXE rejection; standalone HTML dossiers emit strict CSP and zero `innerHTML`/`backdrop-filter`; ProofPack v3 `.osintcase.zip` verifies Ed25519 `manifest.sig` and defaults early failures to `chain_valid=False`.
 
 ---
 
@@ -150,6 +152,6 @@ Security controls live in code rather than prompt text ([SECURITY.md](SECURITY.m
 
 ## Documentation & Release Hygiene
 
-- [Architecture Overview](docs/ARCHITECTURE.md) · [MCP Integration Guide](docs/MCP_USAGE.md)
-- [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+- [Architecture Overview](docs/ARCHITECTURE.md) · [MCP Integration Guide](docs/MCP_USAGE.md) · [Live-Fire Friction Log](docs/live_fire_friction_log.md)
+- [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md)
 - [Agent Operating Rules](AGENTS.md) · Project Metadata ([pyproject.toml](pyproject.toml))

@@ -36,4 +36,4 @@ body:
     id: python-version
     attributes:
       label: Python & Package Version
-      placeholder: "e.g., Python 3.13 / ai-osint-hub 2.1.0"
+      placeholder: "e.g., Python 3.13 / ai-osint-hub 3.0.0a3"

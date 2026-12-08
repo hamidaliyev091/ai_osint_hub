@@ -44,7 +44,11 @@ python -m pytest -q --tb=short
 python -m pytest tests/test_security.py tests/test_erkg.py -q
 python -m pytest tests/test_v2_release.py -q
 
-# Verify CLI & 32-tool capability matrix
+# Lint and frontend JS syntax check
+uvx ruff check hub ee tests
+node --check hub/static/workbench/app.js
+
+# Verify CLI & 42-tool capability matrix
 python -m hub.cli tools
 python -m hub.cli doctor --no-smoke
 ```
@@ -59,14 +63,16 @@ AI_OSINT_HUB_LIVE=1 python -m pytest tests/test_live_smoke.py -q
 
 ## Architecture & Module Map
 
-- `hub/models.py` — single source of truth for Pydantic domain models and closed enums (`EpistemicStatus`, `EntityType`, `EdgeType`).
-- `hub/erkg/` — entity resolution, deterministic confidence math, SQLite/WAL transactional store, graph view, analytics, and ingestion.
-- `hub/tools/` — capability registry (`capabilities.py`), cross-platform binary locator (`locator.py`), hardened async subprocess runtime (`runtime.py`), deterministic parsers (`parsers/`), and native passive collectors (`builtin/`).
-- `hub/security/` — pre-spawn scope/SSRF policy (`policy.py`), indirect prompt-injection & visual quarantine (`quarantine.py`), and secret redaction (`redaction.py`).
+- `hub/models.py` — single source of truth for Pydantic domain models, `OperationalProfile`, `ScopeConfig`, `RoEEnvelope`, and closed enums (`EpistemicStatus`, `EntityType`, `EdgeType`).
+- `hub/erkg/` — entity resolution, deterministic confidence + upstream lineage math, SQLite/WAL transactional store, graph view, analytics, and ingestion/disambiguation.
+- `hub/correlation/` — deterministic attack-path correlation engine and 10 YAML rules (`rules/*.yaml`).
+- `hub/tools/` — 42-tool capability registry (`capabilities.py`), cross-platform binary locator (`locator.py`), hardened async subprocess runtime (`runtime.py`), visual forensics (`visual_harvester.py`, `reverse_image.py`), deterministic parsers (`parsers/`), and native passive/direct collectors (`builtin/`).
+- `hub/security/` — pre-spawn scope/RoE/third-party platform gate (`policy.py`, `roe.py`, `signing.py`), Fernet credential vault (`vault.py`), indirect prompt-injection & visual quarantine (`quarantine.py`), and secret redaction (`redaction.py`).
 - `hub/investigation/` — hypothesis generation, mathematical pivot scoring, stopping rules, quarantined reflection, and investigation engine loop.
 - `hub/ai/` — optional hybrid local/cloud AI & VLM layer (`enabled=False` default).
-- `hub/bundle.py` & `hub/demo.py` — hardened `.osintcase.zip` export/import and synthetic offline demo case.
-- `hub/service.py`, `hub/cli.py`, `hub/mcp_server.py`, `hub/web.py`, `hub/reporting.py` — parity service (`overview`, `visuals`, `upload_visual`, etc.), CLI, stdio MCP + MCP App, 4-theme Workbench, and evidence-cited dossiers.
+- `hub/bundle.py` & `hub/demo.py` — signed ProofPack v3 `.osintcase.zip` export/import and synthetic offline demo case.
+- `hub/service.py`, `hub/cli.py`, `hub/mcp_server.py`, `hub/api/`, `hub/web.py`, `hub/static/workbench/`, `hub/reporting.py` — parity service (`overview`, `visuals`, `upload_visual`, etc.), CLI, stdio MCP + MCP App, modular FastAPI routers, 4-theme Workbench, and evidence-cited dossiers.
+- `ee/` — optional commercial licensing (`ee/licensing.py`) and white-label PDF/DOCX renderers (`ee/reporting/`); `hub/` must **never** import `ee/` at module top level.
 
 ---
 
@@ -84,4 +90,5 @@ Before submitting any PR, verify every item below:
 - [ ] **Secret Hygiene:** No raw API keys, tokens, or credentials in code, tests, logs, or SQLite artifacts. Secrets register with `hub/security/redaction.py`.
 - [ ] **DOM & XSS Safety:** Zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, or `eval` in `hub/web.py`, `hub/mcp_server.py`, or `hub/reporting.py`. Markdown links allow only `http:`, `https:`, and `mailto:`. Zero `backdrop-filter` or external runtime CDN dependencies.
 - [ ] **Bundle Safety:** Any archive handling validates Zip-Slip paths, symlinks, compression-bomb limits, SHA-256 digests, and SQLite `trusted_schema = OFF` + `integrity_check`.
-- [ ] **Tests Pass:** Full offline `python -m pytest -q` passes across all tests with zero failures.
+- [ ] **Open-Core & Container Boundary:** `hub/` contains zero top-level imports of `ee/`; commercial targets exclude copyleft/NPSL tools.
+- [ ] **Checks Pass:** `uvx ruff check hub ee tests`, `node --check hub/static/workbench/app.js`, and full offline `python -m pytest -q` pass with zero failures.

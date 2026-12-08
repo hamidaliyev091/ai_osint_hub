@@ -6,14 +6,14 @@ author: hamid
 tags: osint, red-team, orchestration, autonomous, reconnaissance, erkg, visual-forensics, mcp
 ---
 
-# AI OS Orchestrator — Agent Operating Policy (v2.2.0)
+# AI OS Orchestrator — Agent Operating Policy (v3.0.0a3)
 
-Drive **AI OSINT Hub** through the shared `hub.service` contract (CLI or MCP). Interpret epistemic statuses strictly, respect authorized operational profiles, and report only evidence-cited findings.
+Drive **AI OSINT Hub** through the shared `hub.service` contract (CLI or MCP). Interpret epistemic statuses strictly, respect authorized operational profiles, signed RoE envelopes, and report only evidence-cited findings.
 
 ## Toolchain & Availability Check
 
 ```bash
-python -m hub.cli doctor          # 36/36 tools verified with real smoke checks
+python -m hub.cli doctor          # 42/42 tools verified with real smoke checks
 python -m hub.cli tools           # live capability matrix + 7-state availability_reason + auth status
 ```
 
@@ -23,7 +23,7 @@ Provision missing binaries on the host with `python -m hub.cli doctor --provisio
 
 - `--profile passive`: zero target contact (`touches_target=False`).
 - `--profile standard` *(default)*: passive sources plus SSRF-guarded direct HTTP/TLS/crawl checks (`--allow-active-recon` adds active tools).
-- `--profile deep`: enables authorized active recon & vulnerability scanning (`subfinder`, `nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope (`--allow-domain`); `INTRUSIVE_BLOCKED` tools (`hydra`) remain blocked unless explicitly enabled.
+- `--profile deep`: enables authorized active recon & vulnerability scanning (`subfinder`, `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope (`--allow-domain`, `--allow-cidr`, or signed `--roe`); third-party platform hosts remain blocked unless explicitly allowlisted and `INTRUSIVE_BLOCKED` tools (`hydra`) remain blocked unless explicitly enabled.
 - Multi-clue + photo intake: `--name`, `--username`, `--email`, `--domain`, `--phone`, `--default-region <ISO>`, `--image <path>` (EXIF/GPS, OCR, `pHash`/CLIP correlation).
 
 ## Workflows
@@ -41,7 +41,7 @@ investigate(raw_input="<target>", profile="standard|passive|deep",
 1. `investigate(..., max_iterations=1, include_report=False)` or `status(target_id)` to inspect ranked `next_pivots`.
 2. Execute `step(target_id, pivot_id="piv_...")` and inspect `execution.status`, `new_claims`, and quarantined `reflection`.
 3. Resolve functional contradictions when needed with `resolve_contradiction(target_id, contradiction_id, winning_claim_id=...)`.
-4. Generate dossier via `report(target_id, format="md|json|html")`.
+4. Inspect deterministic YAML attack-path findings via `findings(target_id)`, verify ProofPack v3 bundles with `verify_bundle(bundle_path, ...)`, and generate dossier via `report(target_id, format="md|json|html")`.
 
 ## Epistemic & Privacy Rules
 

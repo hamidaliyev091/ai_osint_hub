@@ -6,9 +6,10 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 
 | Version | Supported | Notes |
 |---|---|---|
-| `2.2.x` | Yes | Current release (36 tools, `PASSIVE`/`STANDARD`/`DEEP` profiles, photo seeds & consent-gated BYOK reverse-image search, modular `hub/api/`, CSRF/Bearer/non-loopback guards, CSP dossiers) |
-| `2.1.x` | Security fixes only | Prior v2.1 release |
-| `< 2.0.0` | No | Legacy `hub.orchestrate` JSON-file orchestrator (deprecated compatibility shim) |
+| `3.0.x` (`3.0.0a3`) | Yes | Current Open-Core release (`Apache-2.0` core + commercial `ee/`, 42 tools, signed Ed25519 RoE, ProofPack v3, Fernet vault, `_PinnedIPBackend`, active-tool scope & third-party guardrails, zero-copyleft containers) |
+| `2.2.x` | Security fixes only | Prior v2.2 release (36 tools) |
+| `2.1.x` | No | Prior v2.1 release |
+| `< 2.0.0` | No | Legacy `hub.orchestrate` JSON-file orchestrator (removed compatibility shim) |
 
 ---
 
@@ -21,11 +22,11 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 - Timeouts enforce process-tree termination (`os.killpg` on POSIX, `taskkill /F /T` on Windows).
 - Provisioning tarball extraction enforces path traversal guards (`is_relative_to`) and WSL provisioning executes `apt-get` shell-free via `--exec`.
 
-### 2. Code-Enforced Scope, Operational Profiles & SSRF (`hub/security/policy.py`, `hub/tools/builtin/_http.py`, `hub/ai/providers.py`)
+### 2. Code-Enforced Scope, Signed RoE, Profiles & SSRF (`hub/security/{policy,roe}.py`, `hub/tools/builtin/_http.py`, `hub/ai/providers.py`)
 
-- **Explicit Profiles (`PASSIVE`, `STANDARD`, `DEEP`):** `PASSIVE` blocks all `touches_target=True` probes; `STANDARD` runs passive + safe direct HTTP/TLS probes while requiring `allow_active_recon=True` for active recon; `DEEP` enables authorized active recon & vulnerability scanning (`nmap`, `gobuster`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope while honoring `deny_domains`, `deny_entities`, and `deny_urls`. Offline `CREDENTIAL_AUDIT` (`hashcat`) requires `authorization_required` opt-in rather than domain allowlists.
+- **Explicit Profiles & Scope Boundaries (`PASSIVE`, `STANDARD`, `DEEP`):** `PASSIVE` blocks all `touches_target=True` probes (allowing offline local `doc_metadata` inspection); `STANDARD` runs passive + safe direct HTTP/TLS probes while requiring `allow_active_recon=True` for active recon; `DEEP` enables authorized active recon & vulnerability scanning (`nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) only when an explicit scope boundary (`allow_domains`, `allow_ips`, `allow_cidrs`, or active signed RoE) is present (`ACTIVE_SCOPE_BOUNDARY_REQUIRED`) and blocks third-party platform hosts (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted. Signed Ed25519 RoE verification enforces server-pinned `AI_OSINT_HUB_ROE_TRUSTED_PUBKEY` (never widened by REST/MCP callers) and logs digest-only PII-safe hash-chain entries pre-spawn. Offline `CREDENTIAL_AUDIT` (`hashcat`) requires `authorization_required` opt-in rather than domain allowlists.
 - **`INTRUSIVE_BLOCKED` (`hydra`):** Never spawns unless explicitly enabled; surfaced honestly via 7-state `AvailabilityReason.POLICY_BLOCKED`.
-- **Per-Hop SSRF & Redirect Validation:** `fetch_safe` validates resolved DNS IPs on initial connect and across every manual HTTP redirect hop (`follow_redirects=False`), blocking loopback (`127.0.0.0/8`, `::1`), RFC 1918 private networks, link-local / cloud metadata (`169.254.169.254`), non-HTTP(S) schemes, and DNS failures. Cloud AI endpoints carrying API keys also enforce SSRF host validation.
+- **Per-Hop IP Pinning, Proxy Hardening & SSRF Validation:** `fetch_safe` validates resolved DNS IPs via pre-connect `_PinnedIPBackend` pinning (IPv4-first failover) and manual redirect hop checks (`follow_redirects=False`), enforces zero local DNS leaks under `socks5h://` (`_assert_safe_host_offline`), scrubs proxy credentials (`scrub_proxy_credentials`), disables implicit env proxy inheritance (`trust_env=False`), and blocks loopback (`127.0.0.0/8`, `::1`), RFC 1918 private networks, link-local / cloud metadata (`169.254.169.254`), and non-HTTP(S) schemes. `doc_metadata` enforces `MAX_DOC_UNCOMPRESSED_BYTES = 25 MiB` + XXE guards, and `repo_secrets` masks tokens pre-persistence. Cloud AI endpoints carrying API keys also enforce SSRF host validation.
 
 ### 3. Indirect Prompt-Injection & Visual Privacy (`hub/security/quarantine.py`, `hub/tools/visual_harvester.py`, `hub/tools/reverse_image.py`)
 
@@ -34,14 +35,14 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 
 ### 4. Web Workbench Authentication, CSRF & Media Safety (`hub/api/deps.py`, `hub/cli.py`, `hub/reporting.py`)
 
-- Non-loopback web binding (`cli serve`/`web --host <non-loopback>`) is refused unless `AI_OSINT_HUB_API_TOKEN` is set or `--unsafe-no-auth` is explicitly passed. `/healthz` stays unauthenticated for container liveness checks without exposing data.
+- Non-loopback web binding (`cli serve`/`web --host <non-loopback>`) is refused unless `AI_OSINT_HUB_API_TOKEN` is set or `--unsafe-no-auth` is explicitly passed; the Workbench prompts with an interactive Bearer token unlock modal (`sessionStorage`) on `401`. `/healthz` stays unauthenticated for container liveness checks without exposing data.
 - `install_security_middleware` enforces Host/Origin CSRF checks (`403` on mismatched `Origin` for mutating `/api/*`), constant-time Bearer token validation (`hmac.compare_digest`), strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and streaming upload byte caps (`5 MB` images / `50 MB` zip). `POST /api/doctor` with `provision=true` is disabled unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`.
 - UIs and HTML dossiers use zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`, enforce `http:`/`https:`/`mailto:` link allowlists, and emit standalone HTML CSP headers (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`).
 
-### 5. Secret Vault, Redaction & Portable Case Bundles (`hub/credentials.py`, `hub/bundle.py`)
+### 5. Fernet Encrypted Vault, Redaction & ProofPack v3 Bundles (`hub/security/vault.py`, `hub/credentials.py`, `hub/bundle.py`)
 
-- Credentials live in `$AI_OSINT_HUB_HOME/credentials.json` (`0600`) and are scrubbed via `hub/security/redaction.py` without clearing unrelated `ai_*` secrets. Never harvested from `~/.dsh/.credentials.yaml`, `~/.claude/`, or `~/.codex/`.
-- `.osintcase.zip` exports with `redact_pii=True` operate only on a temporary SQLite copy (`VACUUM`), scrub `PERSON`, GPS `LOCATION`, `EMAIL`, `PHONE`, secrets, and titles, and omit raw `media/` files unless `keep_stripped_media=True` (Pillow metadata stripping). Imports enforce Zip-Slip, symlink, ratio, SHA-256, `PRAGMA trusted_schema = OFF`, and Pillow validation on `media/*`.
+- Credentials live encrypted at rest via Fernet/PBKDF2 in `$AI_OSINT_HUB_HOME/credentials.json` (`0600`, `vault.key` / `AI_OSINT_HUB_VAULT_KEY`) and are scrubbed via `hub/security/redaction.py` without clearing unrelated `ai_*` secrets. Never harvested from `~/.dsh/.credentials.yaml`, `~/.claude/`, or `~/.codex/`.
+- ProofPack v3 (`.osintcase.zip` with Ed25519 `manifest.sig`, backward-compatible `BUNDLE_FORMAT_VERSION = "2.0.0"`) exports with `redact_pii=True` operate only on a temporary SQLite copy (`VACUUM`), scrub `PERSON`, GPS `LOCATION`, `EMAIL`, `PHONE`, secrets, and titles, and omit raw `media/` files unless `keep_stripped_media=True` (Pillow metadata stripping). Imports enforce Zip-Slip, symlink, ratio, SHA-256, `PRAGMA trusted_schema = OFF`, Pillow validation on `media/*`, and fail-closed `chain_valid=False` on early validation errors.
 
 ---
 

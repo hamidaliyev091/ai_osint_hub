@@ -42,5 +42,5 @@ if ! "$VENV_PYTHON" -c "import hub" >/dev/null 2>&1; then
     fi
 fi
 
-echo "[ai-osint-hub] Launching v2.2.0 Web Workbench ..."
+echo "[ai-osint-hub] Launching v3.0.0a3 Web Workbench ..."
 exec "$VENV_PYTHON" -m hub.cli web --open "$@"
