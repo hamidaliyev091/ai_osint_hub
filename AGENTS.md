@@ -1,16 +1,16 @@
-# AGENTS.md — AI OSINT Hub (v3.0.0a2)
+# AGENTS.md — AI OSINT Hub (v3.0.0a3)
 
 Operating contract for coding agents. Read before editing. Keep this file `< 12 KB`.
 
 ## Project & Architecture
 
-Open-Core autonomous OSINT + authorized Red Team workbench (`3.0.0a2`, Apache-2.0 `hub/` core + commercial `ee/` namespace). Python 3.10+, Pydantic v2, SQLite WAL, `asyncio`, FastAPI.
+Open-Core autonomous OSINT + authorized Red Team workbench (`3.0.0a3`, Apache-2.0 `hub/` core + commercial `ee/` namespace). Python 3.10+, Pydantic v2, SQLite WAL, `asyncio`, FastAPI.
 - Domain models & enums: `hub/models.py`; tool registry (**42 capabilities**): `hub/tools/capabilities.py`; service parity: `hub/service.py`.
 - Correlation engine: `hub/correlation/engine.py` + `hub/correlation/rules/*.yaml` (10 deterministic YAML rules).
 - Security, RoE & Vault: `hub/security/{policy,signing,roe,vault,quarantine,redaction}.py`.
 - Shared extractors: `hub/extractors.py`; web modular API: `hub/api/{deps,cases,tools,visuals,ai,bundles}.py` + `hub/static/workbench/{index.html,styles.css,app.js}` assembled by `hub/web.py`.
 - Commercial EE overlay (`ee/`): `ee/licensing.py` (offline Ed25519) + `ee/reporting/{branding,pdf,docx}.py`. **Never hard-import `ee` from `hub/`.**
-- Keep `SCHEMA_VERSION = "2.0.0"` and `BUNDLE_FORMAT_VERSION = "2.0.0"` (`PROOFPACK_FORMAT_VERSION = "3.0.0"`) in DB/bundles (`__version__` / CLI / API / MCP = `"3.0.0a2"`).
+- Keep `SCHEMA_VERSION = "2.0.0"` and `BUNDLE_FORMAT_VERSION = "2.0.0"` (`PROOFPACK_FORMAT_VERSION = "3.0.0"`) in DB/bundles (`__version__` / CLI / API / MCP = `"3.0.0a3"`).
 
 ## Commands
 

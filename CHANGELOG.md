@@ -2,6 +2,25 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.0a3] — 2026-12-08
+
+Live-fire hardening release incorporating all 19 friction fixes (`LF-01`–`LF-19`) validated against live target sweeps, Web Workbench, ProofPack v3 verification, and branded EE PDF/DOCX deliverables (`docs/live_fire_friction_log.md`).
+
+### Fixed
+
+- **Scope Enforcement & Pivot Budgeting (`LF-01`, `LF-04`, `LF-05`):** Enforced host allowlists across passive, direct, and active collectors with evidence-backed `resolved_domain_ips` plumbing, non-pivotable out-of-scope `registrable_parent` nodes, effective RoE allowlist/`roe_id` diagnostics, `SUBDOMAIN` host support with `dns_lookup`-first pivot ordering, and non-budget-consuming `SCOPE_BLOCKED` skips.
+- **Web UI Bearer Auth & Workbench Polish (`LF-02`, `LF-08`, `LF-13`, `LF-14`):** Added Gruvbox Bearer token unlock modal (`sessionStorage`) with automatic `401` interception across REST, streaming SSE, authenticated images, and downloads; wired dynamic `hub.__version__`, `/favicon.ico`, and `Cache-Control: no-cache` headers; mapped `OPTIONAL_UNCONFIGURED` tools cleanly into `needs_key` so `ready + blocked + needs_key + missing == total`.
+- **HTTP/IPv4 Resilience, Error Classification & Parser Dedup (`LF-10`, `LF-11`, `LF-19`):** Added `ErrorCode.NETWORK_ERROR` for transport/upstream HTTP failures (`fetch_safe`, `darkweb_ahmia` HTTP 504), IPv4-first multi-IP failover and automatic `https://` → `http://` fallback in `http_headers`/`favicon_hash`, and Shodan `Service` vs `Port` attribute deduplication.
+- **Active-Tool Scope Guardrails, `ffuf_fuzz` Calibration & `repo_secrets` Scoping (`LF-15`, `LF-18`):** Required explicit scope boundaries (`ACTIVE_SCOPE_BOUNDARY_REQUIRED`) and added a `THIRD_PARTY_PLATFORM_HOSTS` denylist (`THIRD_PARTY_PLATFORM_BLOCKED`) for active web/network scanners; added `prepare_ffuf_url` normalization, `-ac` auto-calibration, and `WILDCARD_REPEAT_THRESHOLD = 8` soft-200 collapse; stored canonical `https://github.com/<owner>/<repo>` URLs and restricted `repo_secrets` to `EntityType.REPOSITORY` / verified Git repos.
+- **Visual Deduplication & Person Disambiguation (`LF-16`, `LF-17`):** Deduplicated harvested visual assets across `visual_harvester.py`, `service.py`, `reporting.py`, and `analytics.py` to eliminate false self-match alerts while preserving genuine cross-platform matches; stopped auto-deriving generic first names as usernames when explicit handles/emails exist (`intake.py`) and prevented conflicting uncorroborated GitHub profiles from merging onto seed `PERSON` entities (`ingestion.py`).
+- **Deliverables, CLI & ProofPack Polish (`LF-03`, `LF-06`, `LF-07`, `LF-08`, `LF-09`, `LF-12`, `LF-19`):** Filtered internal intake metadata and `IDENTIFIED_AS` consistently across Executive Summary counts and Markdown/HTML/EE PDF/DOCX findings; suppressed full body stdout dumps on `report --out`; defaulted early bundle verification failures to `chain_valid=False`; added OSS RoE attestation blocks and sequential dynamic section numbering (`1, 2, 3...`); refined EE DOCX table padding, zebra shading, and 32-char SHA-256 wrapping.
+
+### Changed
+
+- **Release Metadata:** Bumped package, CLI, API, MCP App, and EE version strings to `3.0.0a3` (`SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, and `BUNDLE_FORMAT_VERSION = "2.0.0"` unchanged).
+
+---
+
 ## [3.0.0a2] — 2026-12-08
 
 Supply-chain CI hardening and `master` alpha release promotion after full 8/8 cross-OS CI verification on `feat/v3.0-alpha`.
