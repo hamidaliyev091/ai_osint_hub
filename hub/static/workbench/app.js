@@ -2520,6 +2520,9 @@
     if (sel) { sel.value = tid; }
     renderCasesList();
     updateDownloads();
+    if (window.innerWidth <= 960 && byId("workbench")) {
+      byId("workbench").classList.add("rail-left-collapsed");
+    }
     refreshState();
   }
 
@@ -3027,6 +3030,33 @@
     applyChecklistUI();
   }
 
+  var lastViewportBand = null;
+
+  function viewportBandForWidth(w) {
+    if (w <= 960) { return "narrow"; }
+    if (w <= 1220) { return "medium"; }
+    return "wide";
+  }
+
+  function syncResponsiveRails(force) {
+    var wb = byId("workbench");
+    if (!wb) { return; }
+    var band = viewportBandForWidth(window.innerWidth || 1280);
+    if (!force && band === lastViewportBand) { return; }
+    lastViewportBand = band;
+    if (band === "narrow") {
+      wb.classList.add("rail-left-collapsed");
+      wb.classList.add("rail-right-collapsed");
+    } else if (band === "medium") {
+      wb.classList.remove("rail-left-collapsed");
+      wb.classList.add("rail-right-collapsed");
+    } else {
+      wb.classList.remove("rail-left-collapsed");
+      wb.classList.remove("rail-right-collapsed");
+    }
+    scheduleCyResize();
+  }
+
   function scheduleCyResize() {
     if (resizeTimer) { window.clearTimeout(resizeTimer); }
     resizeTimer = window.setTimeout(function () {
@@ -3474,7 +3504,10 @@
         scheduleCyResize();
       });
     }
-    window.addEventListener("resize", scheduleCyResize);
+    window.addEventListener("resize", function () {
+      syncResponsiveRails(false);
+      scheduleCyResize();
+    });
     var themeSelect = byId("theme-select");
     if (themeSelect) {
       themeSelect.addEventListener("change", function () { applyTheme(themeSelect.value); });
@@ -3792,6 +3825,7 @@
     if (authLockBtn) { authLockBtn.addEventListener("click", lockWorkbenchSession); }
     var scanImportBtn = byId("btn-scan-import");
     if (scanImportBtn) { scanImportBtn.addEventListener("click", uploadCaseScan); }
+    syncResponsiveRails(true);
     syncAuthControls();
     syncScanImportVisibility();
     updateDownloads();
