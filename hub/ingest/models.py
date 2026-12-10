@@ -114,6 +114,7 @@ class Engagement(BaseModel):
 
     id: str = Field(default_factory=lambda: new_id("eng"))
     client_name: str = Field(..., min_length=1, max_length=200)
+    case_id: Optional[str] = None
     roe_reference: str = ""
     start_date: str = ""
     end_date: str = ""
@@ -265,6 +266,8 @@ class ParsedAssetRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     raw_target: str
+    input_host: str = ""
+    matched_url: str = ""
     ip: Optional[str] = None
     hostnames: list[str] = Field(default_factory=list)
     resolved_hosts: list[str] = Field(default_factory=list)
@@ -282,6 +285,7 @@ class ParsedServiceRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     raw_target: str
+    input_host: str = ""
     host: str = ""
     ip: Optional[str] = None
     hostnames: list[str] = Field(default_factory=list)

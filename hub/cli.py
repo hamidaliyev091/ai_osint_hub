@@ -1027,6 +1027,51 @@ def cmd_ingest(service: InvestigationService, args) -> int:
                 print(f"Created engagement {eng.id} ({eng.client_name}) with {len(rules)} scope rule(s)")
             return 0
 
+        if action == "case":
+            from hub.ingest.case_bridge import RoEValidationError, StrictScopeViolationError
+
+            artifact_file = Path(args.artifact_path)
+            if not artifact_file.is_file():
+                raise FileNotFoundError(f"scan artifact not found: {artifact_file}")
+            raw_bytes = artifact_file.read_bytes()
+            try:
+                summary = service.ingest_case_scan(
+                    args.case_id,
+                    raw_bytes,
+                    filename=artifact_file.name,
+                    strict_scope=bool(args.strict_scope),
+                    scanner_hint=args.scanner,
+                    engagement_store=store,
+                )
+            except StrictScopeViolationError as exc:
+                if args.json:
+                    _print_json({
+                        "status": "rejected",
+                        "code": "ingest_rejected_strict_scope",
+                        "errors": [str(exc)],
+                        "summary": exc.summary,
+                    })
+                else:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            except RoEValidationError as exc:
+                if args.json:
+                    _print_json({"status": "rejected", "errors": [str(exc)]})
+                else:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if args.json:
+                _print_json(summary)
+            else:
+                print(
+                    f"Case {summary['case_id']} ingested {summary['scanner']} scan "
+                    f"(replay={summary['idempotent_replay']}, parsed={summary['parsed_records']}, "
+                    f"quarantined={summary['quarantined_out_of_scope']}, "
+                    f"redactions={summary['redactions_applied']}, "
+                    f"attack_paths={summary['attack_paths_triggered']})"
+                )
+            return 0
+
         if action == "scan":
             pipeline = IngestionPipeline(store)
             result = pipeline.ingest_file(
@@ -1518,6 +1563,20 @@ def build_parser() -> argparse.ArgumentParser:
     ing_create.add_argument("--exclude-cidr", action="append", default=None)
     ing_create.add_argument("--json", action="store_true")
     ing_create.set_defaults(handler=cmd_ingest)
+
+    ing_case = ingest_sub.add_parser(
+        "case", help="ingest a scanner artifact into an investigation Case ERKG & Custody chain"
+    )
+    ing_case.add_argument("case_id")
+    ing_case.add_argument("artifact_path")
+    ing_case.add_argument("--scanner", choices=["nmap", "nuclei", "bbot"], default=None)
+    ing_case.add_argument(
+        "--strict-scope",
+        action="store_true",
+        help="abort with zero Case ERKG mutation if any record violates Case/RoE scope",
+    )
+    ing_case.add_argument("--json", action="store_true")
+    ing_case.set_defaults(handler=cmd_ingest)
 
     ing_scan = ingest_sub.add_parser("scan", help="ingest Nmap XML, Nuclei JSON/JSONL, or BBOT NDJSON")
     ing_scan.add_argument("engagement_id")

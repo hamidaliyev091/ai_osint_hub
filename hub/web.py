@@ -121,7 +121,14 @@ def create_app(
         return {"status": "ok", "version": APP_VERSION}
 
     app.include_router(build_tools_router(svc))
-    app.include_router(build_cases_router(svc, tasks))
+    app.include_router(
+        build_cases_router(
+            svc,
+            tasks,
+            engagement_store=engagement_store,
+            import_max_body_bytes=import_max_body_bytes,
+        )
+    )
     app.include_router(build_ai_router(svc))
     app.include_router(build_visuals_router(svc))
     app.include_router(build_bundles_router(svc))

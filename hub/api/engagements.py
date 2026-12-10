@@ -88,6 +88,8 @@ class StreamingBodyLimitMiddleware:
         self.import_max_body_bytes = import_max_body_bytes
 
     def _limit_for_path(self, path: str) -> Optional[int]:
+        if path.startswith("/api/investigations/") and path.endswith("/ingest"):
+            return self.import_max_body_bytes
         if not path.startswith("/api/v1/engagements"):
             return None
         if path.endswith("/imports"):

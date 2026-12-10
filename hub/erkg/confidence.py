@@ -92,11 +92,18 @@ def canonical_upstream(source: ClaimSource) -> str:
     return _UPSTREAM_ALIASES.get(origin, f"upstream:{origin}")
 
 
+_EXTERNAL_SCANNER_RELIABILITIES: dict[str, float] = {
+    "bbot": 0.78,
+    "nuclei": 0.90,
+}
+
+
 def reliability_for_tool(tool_id: str) -> float:
     """Look up declared reliability in the capability registry (falls back)."""
     if not tool_id:
         return DEFAULT_RELIABILITY
-    if tool_id.lower() == SEED_SOURCE:
+    lowered = tool_id.strip().lower()
+    if lowered == SEED_SOURCE:
         return SEED_RELIABILITY
     try:
         from hub.tools.capabilities import get_tool
@@ -106,7 +113,7 @@ def reliability_for_tool(tool_id: str) -> float:
             return cap.reliability
     except Exception:  # noqa: BLE001 - registry import must never break scoring
         pass
-    return DEFAULT_RELIABILITY
+    return _EXTERNAL_SCANNER_RELIABILITIES.get(lowered, DEFAULT_RELIABILITY)
 
 
 def unique_sources(sources: list[ClaimSource]) -> dict[str, ClaimSource]:

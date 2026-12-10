@@ -5,6 +5,8 @@
     source: null,
     payload: null,
     overview: null,
+    findings: [],
+    lastIngest: null,
     visuals: null,
     analytics: null,
     toolsData: null,
@@ -30,14 +32,15 @@
     phone: "#0f766e", repository: "#475569", social_profile: "#16a34a",
     breach_record: "#dc2626", crypto_address: "#ca8a04", service: "#65a30d",
     credential: "#b91c1c", hash: "#64748b", port: "#d97706", location: "#059669",
-    url: "#0284c7"
+    url: "#0284c7", vulnerability: "#dc2626"
   };
   var TYPE_SHAPES = {
     person: "diamond", organization: "round-rectangle", domain: "hexagon",
     subdomain: "round-hexagon", ip: "rectangle", asn: "barrel",
     email: "ellipse", username: "ellipse", phone: "tag",
     hash: "cut-rectangle", service: "round-triangle", url: "vee",
-    location: "pentagon", breach_record: "octagon", credential: "star"
+    location: "pentagon", breach_record: "octagon", credential: "star",
+    vulnerability: "octagon"
   };
   var SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -62,15 +65,65 @@
     if (!input) { return []; }
     return (input.value || "").split(/[\s,;]+/).filter(function (item) { return item; });
   }
+  function canonicalStatusMeta(rawStatus, stopReason) {
+    var st = String(rawStatus || "").trim().toLowerCase();
+    var reason = String(stopReason || "").trim();
+    if (st === "completed") {
+      return { label: "COMPLETED", pillClass: "completed", badgeClass: "CONFIRMED", title: reason || "completed" };
+    }
+    if (st === "terminated" || st === "cancelled") {
+      return {
+        label: st === "cancelled" ? "CANCELLED" : "TERMINATED",
+        pillClass: "terminated",
+        badgeClass: "SINGLE_SOURCE_LEAD",
+        title: reason ? (st + ": " + reason) : st
+      };
+    }
+    if (st === "failed" || st === "error") {
+      return {
+        label: "FAILED",
+        pillClass: "failed",
+        badgeClass: "CONTRADICTED",
+        title: reason || st
+      };
+    }
+    if (st === "active" || st === "running") {
+      return { label: "ACTIVE", pillClass: "active", badgeClass: "AI_INFERRED", title: "running" };
+    }
+    return {
+      label: st ? st.toUpperCase() : "IDLE",
+      pillClass: "",
+      badgeClass: "",
+      title: reason || st || "idle"
+    };
+  }
   function setStatus(text, completed) {
+    var stopReason = arguments.length > 2 ? arguments[2] : "";
     var node = byId("status-pill");
     if (!node) { return; }
-    node.textContent = (text === undefined || text === null) ? "" : String(text);
-    node.classList.toggle("completed",
-      !!completed || node.textContent === "COMPLETED");
-    var lowered = node.textContent.toLowerCase();
-    if (lowered === "running" || lowered === "completed") {
+    var raw = (text === undefined || text === null) ? "" : String(text);
+    var meta = canonicalStatusMeta(raw, stopReason);
+    node.textContent = meta.label;
+    node.classList.remove("completed", "terminated", "failed", "active");
+    if (meta.pillClass) {
+      node.classList.add(meta.pillClass);
+    } else if (completed) {
+      node.classList.add("completed");
+    }
+    node.setAttribute("title", meta.title || "");
+    var lowered = raw.toLowerCase();
+    if (lowered === "running" || lowered === "active" || lowered === "completed") {
       clearError();
+    }
+  }
+  function syncStatusFromInvestigation(inv) {
+    if (!inv) { return; }
+    setStatus(inv.status || "idle", inv.status === "completed", inv.stop_reason || "");
+  }
+  function syncScanImportVisibility() {
+    var panel = byId("scan-import-panel");
+    if (panel) {
+      panel.hidden = !(state.targetId && !state.authLocked);
     }
   }
   function isTransientNetworkError(err) {
@@ -102,10 +155,11 @@
       ? String(state.payload.investigation.status || "") : "";
   }
   function isTerminalStatus(status) {
-    return status === "completed" || status === "terminated" || status === "failed";
+    return status === "completed" || status === "terminated" || status === "failed" || status === "cancelled";
   }
-  function settleCompleted() {
-    setStatus("COMPLETED", true);
+  function settleCompleted(terminalStatus, stopReason) {
+    var resolved = terminalStatus || payloadStatus() || "completed";
+    setStatus(resolved, resolved === "completed", stopReason);
     refreshState().then(function () {
       fetchDossier();
       fetchTimeline();
@@ -119,9 +173,10 @@
     function tick() {
       attempts += 1;
       refreshState().then(function () {
+        var inv = (state.payload && state.payload.investigation) || {};
         var status = payloadStatus();
         if (isTerminalStatus(status)) {
-          settleCompleted();
+          settleCompleted(status, inv.stop_reason);
         } else if (attempts < 90) {
           window.setTimeout(tick, 1000);
         } else {
@@ -211,6 +266,7 @@
     state.authRequired = true;
     var firstLock = !state.authLocked;
     state.authLocked = true;
+    syncScanImportVisibility();
     setStatus("locked");
     setText("tools-summary-badge", "locked");
     setText("ai-status-badge", "locked");
@@ -232,11 +288,26 @@
   function clearLockedWorkbenchViews() {
     state.analytics = null;
     state.toolsData = null;
+    state.findings = [];
+    state.lastIngest = null;
     state.selectedNode = null;
     state.pathSourceId = null;
     state.graphView.shortestPathNodes = {};
     state.graphView.shortestPathEdges = {};
     state.graphView.hidden = {};
+    syncScanImportVisibility();
+    var scanBanner = byId("scan-import-banner");
+    if (scanBanner) {
+      scanBanner.hidden = true;
+      scanBanner.className = "scan-import-banner";
+      scanBanner.textContent = "";
+    }
+    var scanFile = byId("scan-import-file");
+    if (scanFile) { scanFile.value = ""; }
+    var scanStrict = byId("scan-import-strict");
+    if (scanStrict) { scanStrict.checked = false; }
+    var scanBtn = byId("btn-scan-import");
+    if (scanBtn) { scanBtn.disabled = false; }
     if (state.cy) {
       try { state.cy.destroy(); } catch (err) { /* ignore */ }
       state.cy = null;
@@ -355,6 +426,7 @@
       if (input) { input.value = ""; }
       state.authLocked = false;
       state.authRequired = true;
+      syncScanImportVisibility();
       closeAuthTokenModal();
       var banner = byId("auth-locked-banner");
       if (banner) { banner.hidden = true; }
@@ -556,7 +628,7 @@
       setStatus(data.investigation ? String(data.investigation.status) : "running");
     } else if (name === "done") {
       if (state.source) { state.source.close(); state.source = null; }
-      settleCompleted();
+      settleCompleted(data.status || payloadStatus(), data.stop_reason);
       return;
     } else if (name === "timeout") {
       if (state.source) { state.source.close(); state.source = null; }
@@ -625,12 +697,13 @@
       if (state.source) { state.source = null; }
       refreshState().then(function () {
         if (isTerminalStatus(payloadStatus())) {
-          settleCompleted();
-        } else if (byId("status-pill").textContent !== "COMPLETED") {
+          var inv = (state.payload && state.payload.investigation) || {};
+          settleCompleted(inv.status, inv.stop_reason);
+        } else if (!isTerminalStatus(payloadStatus().toLowerCase())) {
           setStatus("stream closed");
         }
       }).catch(function () {
-        if (byId("status-pill").textContent !== "COMPLETED") {
+        if (!isTerminalStatus(payloadStatus().toLowerCase())) {
           setStatus("stream closed");
         }
       });
@@ -658,12 +731,13 @@
       if (state.source) { state.source.close(); state.source = null; }
       refreshState().then(function () {
         if (isTerminalStatus(payloadStatus())) {
-          settleCompleted();
-        } else if (byId("status-pill").textContent !== "COMPLETED") {
+          var inv = (state.payload && state.payload.investigation) || {};
+          settleCompleted(inv.status, inv.stop_reason);
+        } else if (!isTerminalStatus(payloadStatus().toLowerCase())) {
           setStatus("stream closed");
         }
       }).catch(function () {
-        if (byId("status-pill").textContent !== "COMPLETED") {
+        if (!isTerminalStatus(payloadStatus().toLowerCase())) {
           setStatus("stream closed");
         }
       });
@@ -677,15 +751,21 @@
   }
 
   function refreshState() {
-    if (!state.targetId) { return Promise.resolve(); }
+    if (!state.targetId) {
+      syncScanImportVisibility();
+      return Promise.resolve();
+    }
+    syncScanImportVisibility();
     return api("/api/investigations/" + encodeURIComponent(state.targetId)).then(function (payload) {
       state.payload = payload;
+      syncStatusFromInvestigation(payload.investigation);
       renderGraph(payload);
       renderTelemetry(payload);
       renderAiInsights(payload);
       updateScopeSummary(payload);
       setText("stats-line", summarize(payload));
       fetchOverview();
+      fetchFindings();
       fetchVisuals();
       fetchAnalytics();
       fetchDossier();
@@ -700,6 +780,110 @@
       }
       showError(err);
     });
+  }
+
+  function renderScanImportBanner(mode, summaryText, detailLines) {
+    var banner = byId("scan-import-banner");
+    if (!banner) { return; }
+    banner.hidden = false;
+    banner.className = "scan-import-banner " + (mode || "is-ok");
+    banner.textContent = "";
+    var head = make("strong", "", summaryText || "");
+    banner.appendChild(head);
+    if (detailLines && detailLines.length) {
+      var sub = make("div", "mono", detailLines.join(" · "));
+      sub.style.marginTop = "4px";
+      sub.style.fontSize = "11px";
+      banner.appendChild(sub);
+    }
+  }
+
+  function uploadCaseScan() {
+    if (!state.targetId) {
+      showError(new Error("Select or create a Case before importing a scanner output."));
+      return;
+    }
+    var fileInput = byId("scan-import-file");
+    if (!fileInput || !fileInput.files || !fileInput.files[0]) {
+      renderScanImportBanner("is-warn", "Select a scanner output file first (.xml, .jsonl, .json, .ndjson).", []);
+      return;
+    }
+    var file = fileInput.files[0];
+    var strictEl = byId("scan-import-strict");
+    var strictScope = !!(strictEl && strictEl.checked);
+    var btn = byId("btn-scan-import");
+    if (btn) { btn.disabled = true; }
+    renderScanImportBanner("is-ok", "Importing and verifying " + file.name + " against Case RoE scope…", []);
+
+    var fd = new FormData();
+    fd.append("file", file);
+    fd.append("strict_scope", strictScope ? "true" : "false");
+    var usedTok = getAuthToken();
+
+    fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/ingest", {
+      method: "POST",
+      headers: authHeaders(),
+      body: fd
+    }).then(function (resp) {
+      if (resp.status === 401) {
+        handleAuthRequired("API authentication required (401 Unauthorized).", usedTok);
+        throw new Error("Bearer token required (HTTP 401)");
+      }
+      return resp.text().then(function (txt) {
+        var data = {};
+        try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = {}; }
+        if (!resp.ok) {
+          var errMsg = data.detail || (data.errors && data.errors.join("; ")) || ("HTTP " + resp.status);
+          var err = new Error(String(errMsg));
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      });
+    }).then(function (data) {
+      state.lastIngest = data;
+      var hasWarn = !!(
+        data.truncated
+        || (data.quarantined_out_of_scope || 0) > 0
+        || (data.malformed_lines || 0) > 0
+      );
+      var mode = hasWarn ? "is-warn" : "is-ok";
+      var prefix = data.idempotent_replay ? "Idempotent replay: " : "Imported ";
+      var headline = prefix + String(data.scanner || "scan").toUpperCase() +
+        " (" + (data.parsed_records || 0) + " records, " +
+        (data.attack_paths_triggered || 0) + " attack path(s))";
+      var details = [
+        "stored_sha256=" + String(data.stored_artifact_sha256 || "").slice(0, 12),
+        "redactions=" + (data.redactions_applied || 0),
+        "quarantined=" + (data.quarantined_out_of_scope || 0),
+        "malformed=" + (data.malformed_lines || 0),
+        "truncated=" + Boolean(data.truncated)
+      ];
+      renderScanImportBanner(mode, headline, details);
+      fileInput.value = "";
+      updateDownloads();
+      refreshCases();
+      return refreshState();
+    }).catch(function (err) {
+      var details = [];
+      if (err && err.payload && err.payload.summary) {
+        details.push("quarantined=" + (err.payload.summary.quarantined_out_of_scope || 0));
+        details.push("strict_scope=" + Boolean(err.payload.summary.strict_scope));
+      }
+      renderScanImportBanner("is-error", "Import rejected: " + String(err.message || err), details);
+    }).finally(function () {
+      if (btn) { btn.disabled = false; }
+    });
+  }
+
+  function fetchFindings() {
+    if (!state.targetId) { return Promise.resolve(); }
+    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/findings")
+      .then(function (data) {
+        state.findings = (data && data.findings) || [];
+        renderAttackPaths();
+      })
+      .catch(function () { /* non-blocking findings fetch */ });
   }
 
   function inspectEntityById(entityId) {
@@ -808,6 +992,11 @@
       kpi.appendChild(tile);
     });
     contentEl.appendChild(kpi);
+
+    var apSec = make("section", "ov-section");
+    apSec.id = "attack-paths-section";
+    contentEl.appendChild(apSec);
+    renderAttackPaths();
 
     var alerts = ov.alerts || [];
     if (alerts.length) {
@@ -919,6 +1108,51 @@
     renderGroup("Domains & Subdomains", ov.domains);
     renderGroup("Repositories", ov.repos);
     renderGroup("IPs & ASNs", ov.ips);
+  }
+
+  function renderAttackPaths() {
+    var apSec = byId("attack-paths-section");
+    if (!apSec) { return; }
+    apSec.textContent = "";
+    var findings = state.findings || [];
+    apSec.appendChild(make("h3", "", "Correlated Attack Paths (" + findings.length + ")"));
+    if (!findings.length) {
+      apSec.appendChild(make("p", "muted", "No attack-path correlation rules triggered yet."));
+      return;
+    }
+    var grid = make("div", "cards-grid");
+    findings.forEach(function (item) {
+      var sev = String(item.severity || "info").toLowerCase();
+      var card = make("div", "attack-path-card sev-" + sev);
+      var head = make("div", "row");
+      var sevBadge = (sev === "critical" || sev === "high") ? "CONTRADICTED" : (sev === "medium" ? "SINGLE_SOURCE_LEAD" : "AI_INFERRED");
+      head.appendChild(make("span", "badge " + sevBadge, sev.toUpperCase()));
+      head.appendChild(make("span", "badge " + String(item.epistemic_status || ""), String(item.epistemic_status || "")));
+      head.appendChild(make("span", "spacer"));
+      head.appendChild(make("span", "mono muted", "risk " + Number(item.risk_score || 0).toFixed(1)));
+      card.appendChild(head);
+      card.appendChild(make("strong", "", String(item.title || item.rule_id || "Finding")));
+      if (item.evidence_summary) {
+        card.appendChild(make("div", "muted", String(item.evidence_summary)));
+      }
+      var steps = item.attack_path || [];
+      if (steps.length) {
+        var ol = make("ol", "attack-path-steps");
+        steps.forEach(function (stepText) {
+          ol.appendChild(make("li", "", String(stepText)));
+        });
+        card.appendChild(ol);
+      }
+      if (item.cited_artifact_ids && item.cited_artifact_ids.length) {
+        card.appendChild(make("div", "mono muted", "artifacts: " + item.cited_artifact_ids.join(", ")));
+      }
+      card.addEventListener("click", function () {
+        var eids = item.matched_entity_ids || [];
+        if (eids.length) { inspectEntityById(eids[0]); }
+      });
+      grid.appendChild(card);
+    });
+    apSec.appendChild(grid);
   }
 
   function fetchVisuals() {
@@ -2273,7 +2507,15 @@
     state.targetId = tid;
     state.selectedNode = null;
     state.pathSourceId = null;
+    state.findings = [];
     setText("target-label", tid);
+    syncScanImportVisibility();
+    var scanBanner = byId("scan-import-banner");
+    if (scanBanner) {
+      scanBanner.hidden = true;
+      scanBanner.className = "scan-import-banner";
+      scanBanner.textContent = "";
+    }
     var sel = byId("case-select");
     if (sel) { sel.value = tid; }
     renderCasesList();
@@ -2302,8 +2544,10 @@
       var top = make("div", "row");
       top.appendChild(make("span", "case-item-title", item.title ? (item.title + " (" + item.target_id + ")") : item.target_id));
       top.appendChild(make("span", "spacer"));
-      var st = String(item.status || "");
-      top.appendChild(make("span", "badge " + (st === "completed" ? "CONFIRMED" : ""), st));
+      var meta = canonicalStatusMeta(item.status, item.stop_reason);
+      var badge = make("span", "badge " + meta.badgeClass, meta.label);
+      if (meta.title) { badge.setAttribute("title", meta.title); }
+      top.appendChild(badge);
       btn.appendChild(top);
       if (item.raw_input) {
         btn.appendChild(make("div", "case-item-sub", String(item.raw_input)));
@@ -3546,7 +3790,10 @@
     }
     var authLockBtn = byId("auth-lock-btn");
     if (authLockBtn) { authLockBtn.addEventListener("click", lockWorkbenchSession); }
+    var scanImportBtn = byId("btn-scan-import");
+    if (scanImportBtn) { scanImportBtn.addEventListener("click", uploadCaseScan); }
     syncAuthControls();
+    syncScanImportVisibility();
     updateDownloads();
     refreshCases();
     refreshToolsHealth();

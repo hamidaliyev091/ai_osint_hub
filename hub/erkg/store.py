@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS policy_audit_log (
     roe_id TEXT NOT NULL DEFAULT '',
     roe_signer_key_id TEXT NOT NULL DEFAULT '',
     roe_trust_status TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
     prev_hash TEXT NOT NULL,
     entry_hash TEXT NOT NULL,
     PRIMARY KEY (investigation_id, seq)
@@ -295,6 +296,7 @@ class ERKGStore:
             ),
             "execution_ledger": (("lease_expires_at", "TEXT"),),
             "claim_artifacts": (("upstream_origin", "TEXT NOT NULL DEFAULT ''"),),
+            "policy_audit_log": (("details_json", "TEXT NOT NULL DEFAULT '{}'"),),
         }
         for table, columns in migrations.items():
             existing = {
@@ -1676,14 +1678,21 @@ class ERKGStore:
                         update={"entry_hash": chain_hash(prev_hash, built.hashable_payload())}
                     )
 
+                details_json_text = json.dumps(
+                    built.details or {},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
                 self._conn.execute(
                     """
                     INSERT INTO policy_audit_log (
                         investigation_id, seq, event_id, timestamp_utc, tool_id,
                         entity_id, execution_mode, impact_level, profile, allowed,
                         error_code, rule_reason_code, params_sha256, targets_sha256,
-                        roe_id, roe_signer_key_id, roe_trust_status, prev_hash, entry_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        roe_id, roe_signer_key_id, roe_trust_status, details_json,
+                        prev_hash, entry_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         built.investigation_id,
@@ -1703,6 +1712,7 @@ class ERKGStore:
                         built.roe_id,
                         built.roe_signer_key_id,
                         built.roe_trust_status,
+                        details_json_text,
                         built.prev_hash,
                         built.entry_hash,
                     ),
@@ -1717,6 +1727,13 @@ class ERKGStore:
             ).fetchall()
         events: list[PolicyAuditEvent] = []
         for row in rows:
+            raw_details = row["details_json"] if "details_json" in row.keys() else "{}"
+            try:
+                details = json.loads(raw_details or "{}")
+                if not isinstance(details, dict):
+                    details = {}
+            except ValueError:
+                details = {}
             events.append(
                 PolicyAuditEvent(
                     seq=int(row["seq"]),
@@ -1736,6 +1753,7 @@ class ERKGStore:
                     roe_id=row["roe_id"],
                     roe_signer_key_id=row["roe_signer_key_id"],
                     roe_trust_status=row["roe_trust_status"],
+                    details=details,
                     prev_hash=row["prev_hash"],
                     entry_hash=row["entry_hash"],
                 )

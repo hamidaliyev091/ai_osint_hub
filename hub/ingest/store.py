@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS ledger_schema_meta (
 CREATE TABLE IF NOT EXISTS engagements (
     id TEXT PRIMARY KEY,
     client_name TEXT NOT NULL,
+    case_id TEXT,
     roe_reference TEXT NOT NULL DEFAULT '',
     start_date TEXT NOT NULL DEFAULT '',
     end_date TEXT NOT NULL DEFAULT '',
@@ -229,10 +230,23 @@ class EngagementStore:
         self._in_transaction = False
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate_schema()
             self._conn.execute(
                 "INSERT OR REPLACE INTO ledger_schema_meta(key, value) VALUES ('schema_version', ?)",
                 (LEDGER_SCHEMA_VERSION,),
             )
+
+    def _migrate_schema(self) -> None:
+        """Apply idempotent additive migrations for existing engagement ledgers."""
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(engagements)").fetchall()
+        }
+        if "case_id" not in cols:
+            self._conn.execute("ALTER TABLE engagements ADD COLUMN case_id TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_engagements_case_id ON engagements(case_id)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -293,15 +307,30 @@ class EngagementStore:
 
     # ── Engagement & ScopeRule ─────────────────────────────────────
 
+    @staticmethod
+    def _row_to_engagement(row: sqlite3.Row) -> Engagement:
+        case_val = row["case_id"] if "case_id" in row.keys() else None
+        return Engagement(
+            id=row["id"],
+            client_name=row["client_name"],
+            case_id=case_val,
+            roe_reference=row["roe_reference"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            retention_days=row["retention_days"],
+            created_at=row["created_at"],
+        )
+
     def create_engagement(self, engagement: Engagement) -> Engagement:
         self._write(
             """
-            INSERT INTO engagements(id, client_name, roe_reference, start_date, end_date, retention_days, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO engagements(id, client_name, case_id, roe_reference, start_date, end_date, retention_days, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 engagement.id,
                 engagement.client_name,
+                engagement.case_id,
                 engagement.roe_reference,
                 engagement.start_date,
                 engagement.end_date,
@@ -315,30 +344,55 @@ class EngagementStore:
         row = self._query_one("SELECT * FROM engagements WHERE id = ?", (engagement_id,))
         if row is None:
             return None
-        return Engagement(
-            id=row["id"],
-            client_name=row["client_name"],
-            roe_reference=row["roe_reference"],
-            start_date=row["start_date"],
-            end_date=row["end_date"],
-            retention_days=row["retention_days"],
-            created_at=row["created_at"],
+        return self._row_to_engagement(row)
+
+    def get_engagement_by_case_id(self, case_id: str) -> Optional[Engagement]:
+        """Return the engagement linked to ``case_id``, if any."""
+        cleaned = str(case_id or "").strip()
+        if not cleaned:
+            return None
+        row = self._query_one(
+            "SELECT * FROM engagements WHERE case_id = ? ORDER BY created_at ASC LIMIT 1",
+            (cleaned,),
         )
+        if row is None:
+            return None
+        return self._row_to_engagement(row)
+
+    def get_or_create_engagement_for_case(
+        self,
+        case_id: str,
+        *,
+        client_name: str = "",
+        roe_reference: str = "",
+    ) -> Engagement:
+        """Return the single engagement linked to ``case_id``, creating it once if needed."""
+        cleaned = str(case_id or "").strip()
+        if not cleaned:
+            raise ValueError("case_id must be a non-empty string")
+        with self._lock:
+            with self.transaction():
+                existing = self.get_engagement_by_case_id(cleaned)
+                if existing is not None:
+                    roe_clean = str(roe_reference or "").strip()
+                    if roe_clean and roe_clean != existing.roe_reference:
+                        self._write(
+                            "UPDATE engagements SET roe_reference = ? WHERE id = ?",
+                            (roe_clean, existing.id),
+                        )
+                        return existing.model_copy(update={"roe_reference": roe_clean})
+                    return existing
+                display = (client_name or cleaned).strip()[:200]
+                eng = Engagement(
+                    client_name=display or cleaned,
+                    case_id=cleaned,
+                    roe_reference=str(roe_reference or "").strip(),
+                )
+                return self.create_engagement(eng)
 
     def list_engagements(self) -> list[Engagement]:
         rows = self._query_all("SELECT * FROM engagements ORDER BY created_at DESC")
-        return [
-            Engagement(
-                id=row["id"],
-                client_name=row["client_name"],
-                roe_reference=row["roe_reference"],
-                start_date=row["start_date"],
-                end_date=row["end_date"],
-                retention_days=row["retention_days"],
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        return [self._row_to_engagement(row) for row in rows]
 
     def replace_scope_rules(self, engagement_id: str, rules: Iterable[ScopeRule]) -> list[ScopeRule]:
         stored: list[ScopeRule] = []

@@ -107,12 +107,14 @@ class IngestionPipeline:
         *,
         scanner_hint: Optional[str] = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        scope_gate: Optional[ScopeGate] = None,
     ) -> ImportResult:
         return self.ingest_stream(
             engagement_id,
             io.BytesIO(data),
             scanner_hint=scanner_hint,
             max_bytes=max_bytes,
+            scope_gate=scope_gate,
         )
 
     def ingest_file(
@@ -122,6 +124,7 @@ class IngestionPipeline:
         *,
         scanner_hint: Optional[str] = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        scope_gate: Optional[ScopeGate] = None,
     ) -> ImportResult:
         with Path(path).open("rb") as fh:
             return self.ingest_stream(
@@ -129,6 +132,7 @@ class IngestionPipeline:
                 fh,
                 scanner_hint=scanner_hint,
                 max_bytes=max_bytes,
+                scope_gate=scope_gate,
             )
 
     def ingest_stream(
@@ -138,6 +142,7 @@ class IngestionPipeline:
         *,
         scanner_hint: Optional[str] = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        scope_gate: Optional[ScopeGate] = None,
     ) -> ImportResult:
         eng = self.store.get_engagement(engagement_id)
         if eng is None:
@@ -210,6 +215,7 @@ class IngestionPipeline:
             parsed_assets=p_assets,
             parsed_services=p_services,
             parsed_findings=p_findings,
+            scope_gate=scope_gate,
         )
 
     def _commit_parsed_scan(
@@ -221,6 +227,7 @@ class IngestionPipeline:
         parsed_assets: list[ParsedAssetRecord],
         parsed_services: list[ParsedServiceRecord],
         parsed_findings: list[ParsedFindingRecord],
+        scope_gate: Optional[ScopeGate] = None,
     ) -> ImportResult:
         diff = DiffSummary()
         in_scope_asset_ids: set[str] = set()
@@ -255,8 +262,11 @@ class IngestionPipeline:
                     warnings=list(existing_inside.warnings),
                 )
 
-            scope_rules = self.store.list_scope_rules(engagement_id)
-            gate = ScopeGate(scope_rules)
+            if scope_gate is not None:
+                gate = scope_gate
+            else:
+                scope_rules = self.store.list_scope_rules(engagement_id)
+                gate = ScopeGate(scope_rules)
 
             # Preload existing engagement state once for O(1) resolution inside 1 transaction
             existing_assets = self.store.list_assets(engagement_id)
@@ -310,7 +320,8 @@ class IngestionPipeline:
                 for h in hostnames_raw:
                     nh = normalize_hostname(h)
                     if nh and normalize_ip(nh) is None and nh not in norm_hosts:
-                        norm_hosts.append(nh)
+                        if gate.is_hostname_permitted(nh):
+                            norm_hosts.append(nh)
 
                 target_ip = ip_norm
                 if not target_ip:
@@ -468,6 +479,8 @@ class IngestionPipeline:
                     scanner=scan_meta.scanner,
                     ip=pa.ip,
                     hostnames=pa.hostnames,
+                    input_host=pa.input_host,
+                    matched_url=pa.matched_url,
                     scope_distance=pa.scope_distance,
                 )
                 if not decision.allowed:
@@ -491,6 +504,7 @@ class IngestionPipeline:
                     scanner=scan_meta.scanner,
                     ip=ps.ip,
                     hostnames=ps.hostnames,
+                    input_host=ps.input_host,
                     matched_url=ps.url,
                     scope_distance=ps.scope_distance,
                 )

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 
@@ -38,8 +38,17 @@ from hub.api.deps import (
     _investigation_exists,
     _text,
     _value,
+    read_limited_upload,
+)
+from hub.api.engagements import (
+    DEFAULT_IMPORT_MAX_BODY_BYTES,
+    ENGAGEMENT_FORM_LIMITS,
 )
 from hub.erkg.graph import GraphView
+from hub.ingest.case_bridge import RoEValidationError, StrictScopeViolationError
+from hub.ingest.json_stream import JSONDepthError, JSONStreamLimitError
+from hub.ingest.nmap_parser import NmapParseError, XMLSecurityError
+from hub.ingest.pipeline import StreamSizeLimitError, UnsupportedFormatError
 from hub.investigation.engine import EngineError
 from hub.models import EpistemicStatus
 from hub.service import InvestigationService
@@ -536,7 +545,13 @@ async def _run_investigation(service: InvestigationService, target_id: str) -> N
         _mark_background_failure(service, target_id, exc)
 
 
-def build_cases_router(svc: InvestigationService, tasks: set[asyncio.Task[Any]]) -> APIRouter:
+def build_cases_router(
+    svc: InvestigationService,
+    tasks: set[asyncio.Task[Any]],
+    *,
+    engagement_store: Any = None,
+    import_max_body_bytes: int = DEFAULT_IMPORT_MAX_BODY_BYTES,
+) -> APIRouter:
     router = APIRouter()
 
     @router.post("/api/investigations")
@@ -888,5 +903,65 @@ def build_cases_router(svc: InvestigationService, tasks: set[asyncio.Task[Any]])
                 raise HTTPException(status_code=404, detail=message)
             return JSONResponse(jsonable_encoder(result), status_code=400)
         return JSONResponse(jsonable_encoder(_value(result, 1500)))
+
+    @router.post(
+        "/api/investigations/{target_id}/ingest",
+        max_body_size=import_max_body_bytes,
+        form_limits=ENGAGEMENT_FORM_LIMITS,
+    )
+    async def ingest_case_scan_route(
+        target_id: str,
+        file: Optional[UploadFile] = File(default=None),
+        strict_scope: bool = Form(default=False),
+        scanner: Optional[str] = Form(default=None),
+    ) -> Any:
+        if file is None:
+            raise HTTPException(status_code=400, detail="multipart file upload is required")
+        try:
+            if not _investigation_exists(svc, target_id):
+                raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
+            raw_bytes = await read_limited_upload(file, import_max_body_bytes, label="scan upload")
+            result = await asyncio.to_thread(
+                svc.ingest_case_scan,
+                target_id,
+                raw_bytes,
+                filename=file.filename or "",
+                strict_scope=bool(strict_scope),
+                scanner_hint=scanner,
+                engagement_store=engagement_store,
+                max_bytes=import_max_body_bytes,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except StrictScopeViolationError as exc:
+            return JSONResponse(
+                jsonable_encoder({
+                    "status": "rejected",
+                    "code": "ingest_rejected_strict_scope",
+                    "detail": str(exc),
+                    "summary": exc.summary,
+                }),
+                status_code=403,
+                headers={"Cache-Control": "no-cache"},
+            )
+        except RoEValidationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except StreamSizeLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (
+            XMLSecurityError,
+            JSONDepthError,
+            JSONStreamLimitError,
+            UnsupportedFormatError,
+            NmapParseError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await file.close()
+        return JSONResponse(
+            jsonable_encoder(result),
+            headers={"Cache-Control": "no-cache"},
+        )
 
     return router

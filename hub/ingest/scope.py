@@ -16,13 +16,33 @@ from hub.ingest.models import (
     ScopeTargetKind,
 )
 from hub.ingest.normalize import normalize_hostname, normalize_ip, parse_host_port
-from hub.models import ScopeConfig
+from hub.models import RoEEnvelope, ScopeConfig
+from hub.security.policy import is_third_party_platform_host
 
 __all__ = [
     "ScopeDecision",
     "ScopeGate",
+    "scope_rules_from_roe_envelope",
     "scope_rules_from_scope_config",
 ]
+
+# Non-public / infrastructure address ranges blocked by default when
+# ``block_private_addresses=True``. Note: documentation test-net prefixes
+# (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are intentionally NOT forced
+# into EXCLUDE so explicit allowlists for synthetic fixtures remain testable.
+_PRIVATE_BLOCK_CIDRS: tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "0.0.0.0/8",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
+_PRIVATE_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
 
 
 class ScopeDecision(BaseModel):
@@ -86,7 +106,16 @@ def _url_matches_prefix(candidate_url: str, prefix: str) -> bool:
 class ScopeGate:
     """Default-deny scope evaluator where EXCLUDE always overrides ALLOW."""
 
-    def __init__(self, rules: Iterable[ScopeRule]) -> None:
+    def __init__(
+        self,
+        rules: Iterable[ScopeRule],
+        *,
+        block_private_addresses: bool = False,
+        block_third_party_hosts: bool = False,
+    ) -> None:
+        self._rules: list[ScopeRule] = list(rules)
+        self._block_private_addresses = bool(block_private_addresses)
+        self._block_third_party_hosts = bool(block_third_party_hosts)
         self._allow_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
         self._exclude_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
         self._allow_ips: set[str] = set()
@@ -96,7 +125,11 @@ class ScopeGate:
         self._allow_url_prefixes: list[str] = []
         self._exclude_url_prefixes: list[str] = []
 
-        for rule in rules:
+        if self._block_private_addresses:
+            for cidr in _PRIVATE_BLOCK_CIDRS:
+                self._exclude_cidrs.append(ipaddress.ip_network(cidr, strict=False))
+
+        for rule in self._rules:
             val = rule.value.strip()
             if not val:
                 continue
@@ -112,13 +145,73 @@ class ScopeGate:
                 if norm_ip is not None:
                     (self._allow_ips if is_allow else self._exclude_ips).add(norm_ip)
             elif rule.target_kind == ScopeTargetKind.DOMAIN:
-                dom = normalize_hostname(val)
+                dom = normalize_hostname(val.lstrip("*.") if val.startswith("*.") else val)
                 if dom:
                     (self._allow_domains if is_allow else self._exclude_domains).add(dom)
             elif rule.target_kind == ScopeTargetKind.URL_PREFIX:
                 pref = _normalize_url_prefix(val)
                 if pref:
                     (self._allow_url_prefixes if is_allow else self._exclude_url_prefixes).append(pref)
+
+    @property
+    def compiled_rules(self) -> list[ScopeRule]:
+        """Return a copy of the ScopeRules used to build this gate."""
+        return list(self._rules)
+
+    @classmethod
+    def from_roe_envelope(
+        cls,
+        roe: RoEEnvelope,
+        *,
+        engagement_id: str = "",
+        block_private_addresses: bool = True,
+        block_third_party_hosts: bool = True,
+        extra_deny_domains: Iterable[str] = (),
+        extra_deny_cidrs: Iterable[str] = (),
+        extra_deny_urls: Iterable[str] = (),
+        extra_deny_entities: Iterable[str] = (),
+    ) -> "ScopeGate":
+        """Compile a default-deny ``ScopeGate`` directly from a signed ``RoEEnvelope``."""
+        rules = scope_rules_from_roe_envelope(
+            engagement_id,
+            roe,
+            extra_deny_domains=extra_deny_domains,
+            extra_deny_cidrs=extra_deny_cidrs,
+            extra_deny_urls=extra_deny_urls,
+            extra_deny_entities=extra_deny_entities,
+        )
+        return cls(
+            rules,
+            block_private_addresses=block_private_addresses,
+            block_third_party_hosts=block_third_party_hosts,
+        )
+
+    @classmethod
+    def from_scope_config(
+        cls,
+        scope: ScopeConfig,
+        *,
+        engagement_id: str = "",
+        block_third_party_hosts: bool = True,
+    ) -> "ScopeGate":
+        """Compile a default-deny ``ScopeGate`` from ``ScopeConfig`` (preferring attached RoE)."""
+        if scope.roe is not None:
+            return cls.from_roe_envelope(
+                scope.roe,
+                engagement_id=engagement_id,
+                block_private_addresses=scope.block_private_addresses,
+                block_third_party_hosts=block_third_party_hosts,
+                extra_deny_domains=scope.deny_domains,
+                extra_deny_cidrs=scope.deny_cidrs,
+                extra_deny_urls=scope.deny_urls,
+                extra_deny_entities=scope.deny_entities,
+            )
+        rules = scope_rules_from_scope_config(engagement_id, scope)
+        return cls(
+            rules,
+            block_private_addresses=scope.block_private_addresses,
+            block_third_party_hosts=block_third_party_hosts,
+        )
 
     def _ip_in_list(
         self,
@@ -141,6 +234,42 @@ class ScopeGate:
             return False
         return any(host == d or host.endswith("." + d) for d in domains)
 
+    def is_hostname_permitted(self, hostname: str) -> bool:
+        """Return True iff *hostname* passes exclusion filters and (when set) domain allowlists."""
+        dom = normalize_hostname(hostname)
+        if not dom or normalize_ip(dom) is not None:
+            return False
+        if self._is_excluded(ips=[], domains=[dom], urls=[]):
+            return False
+        if self._allow_domains:
+            return self._domain_in_set(dom, self._allow_domains)
+        return True
+
+    def is_url_permitted(self, url: str) -> bool:
+        """Return True iff the URL and its authority host pass ScopeGate exclusions & allowlists."""
+        text = (url or "").strip()
+        if not text:
+            return False
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return False
+        uhost = (parsed.hostname or "").strip().lower()
+        if not uhost:
+            return False
+        ip = normalize_ip(uhost)
+        if ip is not None:
+            if self._is_excluded(ips=[ip], domains=[], urls=[text]):
+                return False
+            return self._is_allowed(ips=[ip], domains=[], urls=[text])
+        if self._is_excluded(ips=[], domains=[uhost], urls=[text]):
+            return False
+        if self._allow_url_prefixes and any(
+            _url_matches_prefix(text, pref) for pref in self._allow_url_prefixes
+        ):
+            return True
+        return self.is_hostname_permitted(uhost)
+
     def _is_excluded(
         self,
         *,
@@ -152,8 +281,16 @@ class ScopeGate:
             if self._ip_in_list(ip_val, self._exclude_ips, self._exclude_cidrs):
                 return f"ip {ip_val} matched EXCLUDE rule"
         for dom in domains:
+            if self._block_private_addresses and dom in _PRIVATE_HOSTNAMES:
+                return f"domain {dom} matched private/loopback address block"
             if self._domain_in_set(dom, self._exclude_domains):
                 return f"domain {dom} matched EXCLUDE rule"
+            if (
+                self._block_third_party_hosts
+                and is_third_party_platform_host(dom)
+                and not self._domain_in_set(dom, self._allow_domains)
+            ):
+                return f"domain {dom} matched third-party platform/CDN/avatar denylist"
         for url in urls:
             for pref in self._exclude_url_prefixes:
                 if _url_matches_prefix(url, pref):
@@ -322,61 +459,122 @@ class ScopeGate:
         )
 
 
+def _build_scope_rules(
+    engagement_id: str,
+    *,
+    allow_domains: Iterable[str] = (),
+    deny_domains: Iterable[str] = (),
+    allow_ips: Iterable[str] = (),
+    allow_cidrs: Iterable[str] = (),
+    deny_cidrs: Iterable[str] = (),
+    deny_urls: Iterable[str] = (),
+    allow_entities: Iterable[str] = (),
+    deny_entities: Iterable[str] = (),
+) -> list[ScopeRule]:
+    rules: list[ScopeRule] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _push(rule_type: ScopeRuleType, kind: ScopeTargetKind, raw_val: str) -> None:
+        text = str(raw_val or "").strip()
+        if not text:
+            return
+        if kind == ScopeTargetKind.DOMAIN and text.startswith("*."):
+            text = text[2:].strip()
+        if not text:
+            return
+        dedupe = (rule_type.value, kind.value, text.lower())
+        if dedupe in seen:
+            return
+        seen.add(dedupe)
+        rules.append(
+            ScopeRule(
+                engagement_id=engagement_id,
+                rule_type=rule_type,
+                target_kind=kind,
+                value=text,
+            )
+        )
+
+    for dom in allow_domains:
+        _push(ScopeRuleType.ALLOW, ScopeTargetKind.DOMAIN, dom)
+    for dom in deny_domains:
+        _push(ScopeRuleType.EXCLUDE, ScopeTargetKind.DOMAIN, dom)
+    for ip_val in allow_ips:
+        _push(ScopeRuleType.ALLOW, ScopeTargetKind.IP, ip_val)
+    for cidr in allow_cidrs:
+        _push(ScopeRuleType.ALLOW, ScopeTargetKind.CIDR, cidr)
+    for cidr in deny_cidrs:
+        _push(ScopeRuleType.EXCLUDE, ScopeTargetKind.CIDR, cidr)
+    for url_pref in deny_urls:
+        _push(ScopeRuleType.EXCLUDE, ScopeTargetKind.URL_PREFIX, url_pref)
+
+    for entries, rtype in ((allow_entities, ScopeRuleType.ALLOW), (deny_entities, ScopeRuleType.EXCLUDE)):
+        for entry in entries:
+            raw = str(entry or "").strip()
+            if not raw or "@" in raw:
+                continue
+            prefix, sep, rest = raw.partition(":")
+            if sep and prefix.strip().lower() in {"ip", "domain", "subdomain", "url"}:
+                p = prefix.strip().lower()
+                val = rest.strip()
+                if p == "ip":
+                    _push(rtype, ScopeTargetKind.IP, val)
+                elif p == "url":
+                    _push(rtype, ScopeTargetKind.URL_PREFIX, val)
+                else:
+                    _push(rtype, ScopeTargetKind.DOMAIN, val)
+            elif normalize_ip(raw) is not None:
+                _push(rtype, ScopeTargetKind.IP, raw)
+            elif "://" in raw:
+                _push(rtype, ScopeTargetKind.URL_PREFIX, raw)
+            elif normalize_hostname(raw):
+                _push(rtype, ScopeTargetKind.DOMAIN, raw)
+
+    return rules
+
+
+def scope_rules_from_roe_envelope(
+    engagement_id: str,
+    roe: RoEEnvelope,
+    *,
+    extra_deny_domains: Iterable[str] = (),
+    extra_deny_cidrs: Iterable[str] = (),
+    extra_deny_urls: Iterable[str] = (),
+    extra_deny_entities: Iterable[str] = (),
+) -> list[ScopeRule]:
+    """Translate ``RoEEnvelope`` (plus optional extra deny rules) into canonical ``ScopeRule`` rows."""
+    return _build_scope_rules(
+        engagement_id,
+        allow_domains=roe.allow_domains,
+        deny_domains=[*roe.deny_domains, *extra_deny_domains],
+        allow_ips=roe.allow_ips,
+        allow_cidrs=roe.allow_cidrs,
+        deny_cidrs=[*roe.deny_cidrs, *extra_deny_cidrs],
+        deny_urls=[*roe.deny_urls, *extra_deny_urls],
+        allow_entities=roe.allow_entities,
+        deny_entities=[*roe.deny_entities, *extra_deny_entities],
+    )
+
+
 def scope_rules_from_scope_config(engagement_id: str, scope: ScopeConfig) -> list[ScopeRule]:
     """Translate ``hub.models.ScopeConfig`` into canonical ``ScopeRule`` rows."""
-    rules: list[ScopeRule] = []
-    for dom in scope.allow_domains:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.ALLOW,
-                target_kind=ScopeTargetKind.DOMAIN,
-                value=dom,
-            )
+    if scope.roe is not None:
+        return scope_rules_from_roe_envelope(
+            engagement_id,
+            scope.roe,
+            extra_deny_domains=scope.deny_domains,
+            extra_deny_cidrs=scope.deny_cidrs,
+            extra_deny_urls=scope.deny_urls,
+            extra_deny_entities=scope.deny_entities,
         )
-    for dom in scope.deny_domains:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.EXCLUDE,
-                target_kind=ScopeTargetKind.DOMAIN,
-                value=dom,
-            )
-        )
-    for ip_val in scope.allow_ips:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.ALLOW,
-                target_kind=ScopeTargetKind.IP,
-                value=ip_val,
-            )
-        )
-    for cidr in scope.allow_cidrs:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.ALLOW,
-                target_kind=ScopeTargetKind.CIDR,
-                value=cidr,
-            )
-        )
-    for cidr in scope.deny_cidrs:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.EXCLUDE,
-                target_kind=ScopeTargetKind.CIDR,
-                value=cidr,
-            )
-        )
-    for url_pref in scope.deny_urls:
-        rules.append(
-            ScopeRule(
-                engagement_id=engagement_id,
-                rule_type=ScopeRuleType.EXCLUDE,
-                target_kind=ScopeTargetKind.URL_PREFIX,
-                value=url_pref,
-            )
-        )
-    return rules
+    return _build_scope_rules(
+        engagement_id,
+        allow_domains=scope.allow_domains,
+        deny_domains=scope.deny_domains,
+        allow_ips=scope.allow_ips,
+        allow_cidrs=scope.allow_cidrs,
+        deny_cidrs=scope.deny_cidrs,
+        deny_urls=scope.deny_urls,
+        allow_entities=scope.allow_entities,
+        deny_entities=scope.deny_entities,
+    )

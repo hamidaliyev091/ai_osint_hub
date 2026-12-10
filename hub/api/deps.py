@@ -306,6 +306,7 @@ def install_security_middleware(app: FastAPI) -> None:
             path == "/"
             or path.startswith("/static/workbench/")
             or path.startswith("/api/v1/engagements")
+            or (path.startswith("/api/investigations/") and path.endswith("/ingest"))
         ):
             response.headers.setdefault("Cache-Control", "no-cache")
         if path == "/":

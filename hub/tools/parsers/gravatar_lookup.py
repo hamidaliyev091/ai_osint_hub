@@ -108,12 +108,12 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         add_entity(EntityType.EMAIL, email, 0.90, email_evidence,
                    metadata={"md5": md5, "sha256": sha256},
                    attributes={"md5": md5, "sha256": sha256})
-    add_entity(EntityType.SERVICE, "gravatar", 0.80,
-               f"Gravatar public profile service queried for {email or 'target'}",
-               metadata={"kind": "profile_service"})
 
     social_profile_added = False
     if exists:
+        add_entity(EntityType.SERVICE, "gravatar", 0.80,
+                   f"Gravatar public profile service queried for {email or 'target'}",
+                   metadata={"kind": "profile_service"})
         if email:
             add_relation(EntityType.EMAIL, email, EdgeType.REGISTERED_ON,
                          EntityType.SERVICE, "gravatar", 0.80,
@@ -132,22 +132,51 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 add_relation(EntityType.PERSON, person_name, EdgeType.HAS_EMAIL,
                              EntityType.EMAIL, email, 0.70,
                              f"Gravatar profile {person_name} is linked to {email}")
+            else:
+                add_relation(EntityType.PERSON, person_name, EdgeType.ASSOCIATED_WITH,
+                             EntityType.SERVICE, "gravatar", 0.70, person_evidence)
         if username:
             add_entity(EntityType.USERNAME, username, 0.80,
                        f"Gravatar preferredUsername: {username}",
                        metadata={"source": "gravatar"})
+            if email and not profile_url:
+                add_relation(EntityType.EMAIL, email, EdgeType.HAS_USERNAME,
+                             EntityType.USERNAME, username, 0.75,
+                             f"Gravatar preferredUsername for {email}: {username}")
         if profile_url:
             social_profile_added = add_entity(
                 EntityType.SOCIAL_PROFILE, profile_url, 0.85,
                 f"Gravatar profile URL for {email or 'target'}: {profile_url}")
-            if social_profile_added and username:
+            if social_profile_added:
                 add_relation(EntityType.SOCIAL_PROFILE, profile_url,
-                             EdgeType.HAS_USERNAME, EntityType.USERNAME, username,
-                             0.75, f"Gravatar profile {profile_url} uses username {username}")
+                             EdgeType.ASSOCIATED_WITH, EntityType.SERVICE, "gravatar",
+                             0.80, f"Gravatar profile {profile_url} hosted on gravatar")
+                if email:
+                    add_relation(EntityType.EMAIL, email, EdgeType.ASSOCIATED_WITH,
+                                 EntityType.SOCIAL_PROFILE, profile_url, 0.80,
+                                 f"Gravatar profile URL for {email}: {profile_url}")
+                if username:
+                    add_relation(EntityType.SOCIAL_PROFILE, profile_url,
+                                 EdgeType.HAS_USERNAME, EntityType.USERNAME, username,
+                                 0.75, f"Gravatar profile {profile_url} uses username {username}")
         if thumbnail_url:
-            add_entity(EntityType.URL, thumbnail_url, 0.60,
-                       f"Gravatar avatar thumbnail for {email or 'target'}: {thumbnail_url}",
-                       metadata={"content_kind": "avatar"})
+            thumb_added = add_entity(
+                EntityType.URL, thumbnail_url, 0.60,
+                f"Gravatar avatar thumbnail for {email or 'target'}: {thumbnail_url}",
+                metadata={"content_kind": "avatar"})
+            if thumb_added:
+                if email:
+                    add_relation(EntityType.EMAIL, email, EdgeType.ASSOCIATED_WITH,
+                                 EntityType.URL, thumbnail_url, 0.60,
+                                 f"Gravatar avatar URL for {email}")
+                elif social_profile_added:
+                    add_relation(EntityType.SOCIAL_PROFILE, profile_url,
+                                 EdgeType.ASSOCIATED_WITH, EntityType.URL, thumbnail_url,
+                                 0.60, "Gravatar avatar thumbnail URL")
+                else:
+                    add_relation(EntityType.SERVICE, "gravatar", EdgeType.ASSOCIATED_WITH,
+                                 EntityType.URL, thumbnail_url, 0.60,
+                                 "Gravatar avatar thumbnail URL")
         for account in accounts[:MAX_ACCOUNTS]:
             if not isinstance(account, dict):
                 continue
@@ -161,16 +190,32 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 f"; verified={verified}"
                 + (f"; url={account_url}" if account_url else "")
             )
+            anchor_type = (
+                EntityType.EMAIL if email
+                else (EntityType.SOCIAL_PROFILE if social_profile_added else EntityType.SERVICE)
+            )
+            anchor_val = email or (profile_url if social_profile_added else "gravatar")
             if account_url:
                 add_entity(EntityType.URL, account_url, 0.65, account_evidence,
                            metadata={"verified": verified,
                                      "service": shortname})
+                add_relation(anchor_type, anchor_val, EdgeType.ASSOCIATED_WITH,
+                             EntityType.URL, account_url, 0.65, account_evidence)
             if account_username:
                 add_entity(EntityType.USERNAME, account_username, 0.65,
                            account_evidence, metadata={"service": shortname})
+                if not (shortname and shortname.lower() != "gravatar"):
+                    add_relation(anchor_type, anchor_val, EdgeType.HAS_USERNAME,
+                                 EntityType.USERNAME, account_username, 0.60,
+                                 account_evidence)
             if shortname and shortname.lower() != "gravatar":
                 add_entity(EntityType.SERVICE, shortname, 0.60, account_evidence,
                            metadata={"kind": "linked_account"})
+                add_relation(anchor_type, anchor_val, EdgeType.REGISTERED_ON,
+                             EntityType.SERVICE, shortname, 0.60, account_evidence)
+                if account_url:
+                    add_relation(EntityType.URL, account_url, EdgeType.ASSOCIATED_WITH,
+                                 EntityType.SERVICE, shortname, 0.60, account_evidence)
                 if account_username:
                     add_relation(EntityType.SERVICE, shortname,
                                  EdgeType.HAS_USERNAME, EntityType.USERNAME,

@@ -224,6 +224,21 @@
               </div>
             </div>
           </div>
+          <section id="scan-import-panel" class="scan-import-panel" hidden aria-label="Import External Scanner Output">
+            <div class="row scan-import-row">
+              <div class="scan-import-heading">
+                <strong>Import External Scan</strong>
+                <span class="muted">Nmap XML · Nuclei JSON/JSONL · BBOT NDJSON</span>
+              </div>
+              <span class="spacer"></span>
+              <input id="scan-import-file" type="file" accept=".xml,.jsonl,.json,.ndjson" aria-label="Select scanner output file">
+              <label class="graph-toggle" for="scan-import-strict">
+                <input id="scan-import-strict" type="checkbox"> Strict RoE Scope
+              </label>
+              <button id="btn-scan-import" class="compact" type="button">Import Scan</button>
+            </div>
+            <div id="scan-import-banner" class="scan-import-banner" hidden role="status" aria-live="polite"></div>
+          </section>
           <div id="overview-content" class="overview-stack" hidden></div>
         </div>
       </div>

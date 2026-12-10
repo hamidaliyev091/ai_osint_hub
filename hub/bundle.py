@@ -400,6 +400,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _row_to_policy_event(row: sqlite3.Row) -> PolicyAuditEvent:
+    raw_details = row["details_json"] if "details_json" in row.keys() else "{}"
+    try:
+        details = json.loads(raw_details or "{}")
+        if not isinstance(details, dict):
+            details = {}
+    except ValueError:
+        details = {}
     return PolicyAuditEvent(
         seq=int(row["seq"]),
         event_id=str(row["event_id"]),
@@ -418,6 +425,7 @@ def _row_to_policy_event(row: sqlite3.Row) -> PolicyAuditEvent:
         roe_id=str(row["roe_id"] or ""),
         roe_signer_key_id=str(row["roe_signer_key_id"] or ""),
         roe_trust_status=str(row["roe_trust_status"] or ""),
+        details=details,
         prev_hash=str(row["prev_hash"]),
         entry_hash=str(row["entry_hash"]),
     )
@@ -508,6 +516,10 @@ def _scrub_and_rechain_audit_rows(
                 new_val = redact_pii_text(orig_val, person_names=person_names)
                 if new_val != orig_val:
                     updates[field_name] = new_val
+        if ev.details:
+            new_details = _redact_json_value(ev.details, person_names=person_names)
+            if isinstance(new_details, dict) and new_details != ev.details:
+                updates["details"] = new_details
         if updates:
             changed = True
             scrubbed_candidates.append(ev.model_copy(update=updates))
@@ -531,34 +543,66 @@ def _scrub_and_rechain_audit_rows(
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA trusted_schema = OFF;")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(policy_audit_log)").fetchall()}
+        has_details = "details_json" in cols
         conn.execute("BEGIN IMMEDIATE")
         for ev in rechained:
-            conn.execute(
-                """
-                UPDATE policy_audit_log
-                SET event_id=?, tool_id=?, entity_id=?, execution_mode=?, impact_level=?,
-                    profile=?, error_code=?, rule_reason_code=?, roe_id=?,
-                    roe_signer_key_id=?, roe_trust_status=?, prev_hash=?, entry_hash=?
-                WHERE investigation_id=? AND seq=?
-                """,
-                (
-                    ev.event_id,
-                    ev.tool_id,
-                    ev.entity_id,
-                    ev.execution_mode,
-                    ev.impact_level,
-                    ev.profile,
-                    ev.error_code,
-                    ev.rule_reason_code,
-                    ev.roe_id,
-                    ev.roe_signer_key_id,
-                    ev.roe_trust_status,
-                    ev.prev_hash,
-                    ev.entry_hash,
-                    ev.investigation_id,
-                    int(ev.seq),
-                ),
-            )
+            if has_details:
+                conn.execute(
+                    """
+                    UPDATE policy_audit_log
+                    SET event_id=?, tool_id=?, entity_id=?, execution_mode=?, impact_level=?,
+                        profile=?, error_code=?, rule_reason_code=?, roe_id=?,
+                        roe_signer_key_id=?, roe_trust_status=?, details_json=?,
+                        prev_hash=?, entry_hash=?
+                    WHERE investigation_id=? AND seq=?
+                    """,
+                    (
+                        ev.event_id,
+                        ev.tool_id,
+                        ev.entity_id,
+                        ev.execution_mode,
+                        ev.impact_level,
+                        ev.profile,
+                        ev.error_code,
+                        ev.rule_reason_code,
+                        ev.roe_id,
+                        ev.roe_signer_key_id,
+                        ev.roe_trust_status,
+                        json.dumps(ev.details or {}, sort_keys=True, ensure_ascii=False),
+                        ev.prev_hash,
+                        ev.entry_hash,
+                        ev.investigation_id,
+                        int(ev.seq),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE policy_audit_log
+                    SET event_id=?, tool_id=?, entity_id=?, execution_mode=?, impact_level=?,
+                        profile=?, error_code=?, rule_reason_code=?, roe_id=?,
+                        roe_signer_key_id=?, roe_trust_status=?, prev_hash=?, entry_hash=?
+                    WHERE investigation_id=? AND seq=?
+                    """,
+                    (
+                        ev.event_id,
+                        ev.tool_id,
+                        ev.entity_id,
+                        ev.execution_mode,
+                        ev.impact_level,
+                        ev.profile,
+                        ev.error_code,
+                        ev.rule_reason_code,
+                        ev.roe_id,
+                        ev.roe_signer_key_id,
+                        ev.roe_trust_status,
+                        ev.prev_hash,
+                        ev.entry_hash,
+                        ev.investigation_id,
+                        int(ev.seq),
+                    ),
+                )
         conn.execute("COMMIT")
         conn.execute("VACUUM")
     finally:

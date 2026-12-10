@@ -306,6 +306,16 @@ def _parse_text(text: str, subject_type: EntityType, subject_value: str) -> Pars
                 evidence=evidence,
                 metadata={"site": site_key},
             ))
+        relations.append(RelationCandidate(
+            subject_type=EntityType.SOCIAL_PROFILE,
+            subject_value=profile_url,
+            predicate=EdgeType.ASSOCIATED_WITH,
+            object_type=EntityType.SERVICE,
+            object_value=site_key,
+            confidence=0.85,
+            evidence=evidence,
+            metadata={"site": site_key},
+        ))
 
     for line in text.splitlines():
         stripped = line.strip()
@@ -339,6 +349,17 @@ def _parse_text(text: str, subject_type: EntityType, subject_value: str) -> Pars
             evidence=stripped,
             attributes={"registered": True},
         ))
+        if subject_value:
+            relations.append(RelationCandidate(
+                subject_type=subject_type,
+                subject_value=subject_value,
+                predicate=EdgeType.REGISTERED_ON,
+                object_type=EntityType.SERVICE,
+                object_value=site_key,
+                confidence=0.75,
+                evidence=stripped,
+                metadata={"site": site_key},
+            ))
 
     if not entities:
         return ParseOutput(warnings=["maigret: no claimed profiles recognised"])
@@ -387,6 +408,17 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             attributes={"registered": True},
         ))
         if not profile_url:
+            if relation_username:
+                relations.append(RelationCandidate(
+                    subject_type=subject_type,
+                    subject_value=relation_username,
+                    predicate=EdgeType.REGISTERED_ON,
+                    object_type=EntityType.SERVICE,
+                    object_value=site_key,
+                    confidence=0.85,
+                    evidence=evidence,
+                    metadata={"site": site_key},
+                ))
             continue
         entities.append(EntityCandidate(
             type=EntityType.SOCIAL_PROFILE,
@@ -407,6 +439,16 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
                 evidence=evidence,
                 metadata={"site": site_key},
             ))
+        relations.append(RelationCandidate(
+            subject_type=EntityType.SOCIAL_PROFILE,
+            subject_value=profile_url,
+            predicate=EdgeType.ASSOCIATED_WITH,
+            object_type=EntityType.SERVICE,
+            object_value=site_key,
+            confidence=0.90,
+            evidence=evidence,
+            metadata={"site": site_key},
+        ))
 
     if not entities:
         return ParseOutput(warnings=["maigret: no claimed profiles found in JSON output"])

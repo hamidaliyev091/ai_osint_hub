@@ -1581,6 +1581,33 @@ class InvestigationService:
         finally:
             store.close()
 
+    def ingest_case_scan(
+        self,
+        target_id: str,
+        raw_bytes: bytes,
+        *,
+        filename: str = "",
+        strict_scope: bool = False,
+        scanner_hint: Optional[str] = None,
+        engagement_store: Any = None,
+        max_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Ingest Nmap/Nuclei/BBOT scan bytes into a Case's linked Engagement & ERKG."""
+        from hub.ingest.case_bridge import ingest_scanner_into_case
+        from hub.ingest.nmap_parser import DEFAULT_MAX_BYTES
+
+        summary = ingest_scanner_into_case(
+            self,
+            target_id,
+            raw_bytes,
+            filename=filename,
+            strict_scope=strict_scope,
+            scanner_hint=scanner_hint,
+            engagement_store=engagement_store,
+            max_bytes=int(max_bytes) if max_bytes is not None else DEFAULT_MAX_BYTES,
+        )
+        return summary.model_dump(mode="json")
+
 
 # ════════════════════════════════════════════════════════════════════════
 # Compatibility helpers (legacy --init/--step action ids)

@@ -143,26 +143,38 @@ def _process_event(
         cpe_raw = [c.strip() for c in cpe_raw_field.split(",") if c.strip()]
 
     input_hostname, matched_hostname, port, scheme = _extract_host_port_scheme(obj)
-    ip = normalize_ip(str(obj.get("ip") or ""))
-    if ip is None and matched_hostname:
-        ip = normalize_ip(matched_hostname)
-    if ip is None and input_hostname:
-        ip = normalize_ip(input_hostname)
+    raw_input_ip = normalize_ip(input_hostname) if input_hostname else None
+    raw_matched_ip = normalize_ip(matched_hostname) if matched_hostname else None
+    is_redirect = bool(input_hostname and matched_hostname and matched_hostname != input_hostname)
+
+    ip = raw_matched_ip if is_redirect else normalize_ip(str(obj.get("ip") or ""))
+    if not is_redirect:
+        if ip is None and raw_matched_ip is not None:
+            ip = raw_matched_ip
+        if ip is None and raw_input_ip is not None:
+            ip = raw_input_ip
 
     hostnames: list[str] = []
-    for hn in (matched_hostname, input_hostname):
+    # Do not merge input_hostname onto a cross-host redirected destination (prevents OOS host smuggling)
+    hostname_sources = (matched_hostname,) if is_redirect else (matched_hostname, input_hostname)
+    for hn in hostname_sources:
         if hn and normalize_ip(hn) is None and hn not in hostnames:
             hostnames.append(hn)
 
     matched_at = str(obj.get("matched-at") or obj.get("url") or obj.get("host") or "").strip()
+    redacted_matched_url = redact_evidence_text(matched_at)
+    input_host_val = input_hostname or (normalize_ip(str(obj.get("ip") or "")) or "")
     raw_target = matched_at or matched_hostname or input_hostname or ip or ""
     asset_key = ip or matched_hostname or input_hostname or raw_target
+    asset_bucket = f"redirect:{input_host_val}->{asset_key}" if (is_redirect and asset_key) else asset_key
 
     if asset_key:
-        existing_asset = assets_by_key.get(asset_key)
+        existing_asset = assets_by_key.get(asset_bucket)
         if existing_asset is None:
-            assets_by_key[asset_key] = ParsedAssetRecord(
+            assets_by_key[asset_bucket] = ParsedAssetRecord(
                 raw_target=asset_key,
+                input_host=input_host_val,
+                matched_url=redacted_matched_url,
                 ip=ip,
                 hostnames=list(hostnames),
             )
@@ -172,15 +184,20 @@ def _process_event(
                     existing_asset.hostnames.append(hn)
             if ip and not existing_asset.ip:
                 existing_asset.ip = ip
+            if not existing_asset.input_host and input_host_val:
+                existing_asset.input_host = input_host_val
+            if not existing_asset.matched_url and redacted_matched_url:
+                existing_asset.matched_url = redacted_matched_url
 
     proto_raw = str(obj.get("type") or "http").strip().lower()
     protocol = "udp" if proto_raw == "dns" and port == 53 else "tcp"
     if port is not None and 1 <= port <= 65535 and asset_key:
-        svc_key = (asset_key, protocol, port)
+        svc_key = (asset_bucket, protocol, port)
         if svc_key not in services_by_key:
             svc_name = scheme or ("https" if port == 443 else ("http" if port == 80 else proto_raw or "unknown"))
             services_by_key[svc_key] = ParsedServiceRecord(
                 raw_target=raw_target,
+                input_host=input_host_val,
                 host=matched_hostname or input_hostname or (ip or ""),
                 ip=ip,
                 hostnames=list(hostnames),
@@ -190,7 +207,7 @@ def _process_event(
                 service_name=svc_name,
                 tunnel="ssl" if scheme == "https" else "",
                 cpe_raw=list(cpe_raw),
-                url=matched_at if matched_at.startswith(("http://", "https://")) else "",
+                url=redacted_matched_url if matched_at.startswith(("http://", "https://")) else "",
             )
 
     redacted_request = redact_evidence_text(obj.get("request") or "")

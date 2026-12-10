@@ -151,8 +151,13 @@ class TestMaigret:
         )
         out = parser("maigret")(raw, target="alice")
         assert "https://github.com/alice" in values(out, EntityType.SOCIAL_PROFILE)
-        assert all(r.predicate is EdgeType.REGISTERED_ON for r in out.relations)
-        assert len(out.relations) == 2
+        reg_rels = [r for r in out.relations if r.predicate is EdgeType.REGISTERED_ON]
+        svc_rels = [
+            r for r in out.relations
+            if r.predicate is EdgeType.ASSOCIATED_WITH and r.object_type is EntityType.SERVICE
+        ]
+        assert len(reg_rels) == 2
+        assert len(svc_rels) == 2
 
 
 class TestH8mail:

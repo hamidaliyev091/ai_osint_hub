@@ -163,6 +163,8 @@ NON_FUNCTIONAL_ATTRIBUTE_KEYS = frozenset({
     "epistemic_provenance", "ai_provider", "ai_model",
     "phash", "dhash", "mmh3", "sha256",
     "reputation_source", "reputation_tag", "malware_family",
+    "template_id", "matched_at", "matcher", "cwe", "cpe_23",
+    "service_name", "product", "version", "status_code", "tls_sha256", "severity",
 })
 
 
@@ -725,12 +727,15 @@ class PolicyAuditEvent(BaseModel):
     roe_id: str = ""
     roe_signer_key_id: str = ""
     roe_trust_status: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
     prev_hash: str
     entry_hash: str
 
     def hashable_payload(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json")
         payload.pop("entry_hash", None)
+        if not payload.get("details"):
+            payload.pop("details", None)
         return payload
 
 

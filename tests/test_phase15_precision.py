@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from hub.intake import MultiClueIntake, StructuredSeeds
-from hub.models import EntityType, is_functional_predicate
+from hub.models import EdgeType, EntityType, is_functional_predicate
 from hub.tools.parsers.maigret import parse as parse_maigret
 from hub.web import WORKBENCH_HTML
 from tests import support
@@ -94,8 +94,14 @@ class TestMaigretTargetFiltering:
         profiles = {entity.value for entity in out.entities
                     if entity.type is EntityType.SOCIAL_PROFILE}
         assert profiles == {"https://github.com/elv1n"}
-        assert all(relation.subject_value == "elv1n"
-                   for relation in out.relations)
+        reg_rels = [r for r in out.relations if r.predicate is EdgeType.REGISTERED_ON]
+        svc_rels = [r for r in out.relations if r.predicate is EdgeType.ASSOCIATED_WITH]
+        assert reg_rels and all(r.subject_value == "elv1n" for r in reg_rels)
+        assert len(svc_rels) == len(profiles)
+        assert all(
+            r.subject_value in profiles and r.object_type is EntityType.SERVICE
+            for r in svc_rels
+        )
 
     def test_json_rejects_generic_and_collateral_profiles(self):
         payload = {
@@ -120,7 +126,12 @@ class TestMaigretTargetFiltering:
         profiles = {entity.value for entity in out.entities
                     if entity.type is EntityType.SOCIAL_PROFILE}
         assert profiles == {"https://github.com/elv1n"}
-        assert [relation.subject_value for relation in out.relations] == ["elv1n"]
+        reg_rels = [r for r in out.relations if r.predicate is EdgeType.REGISTERED_ON]
+        svc_rels = [r for r in out.relations if r.predicate is EdgeType.ASSOCIATED_WITH]
+        assert [relation.subject_value for relation in reg_rels] == ["elv1n"]
+        assert len(svc_rels) == 1
+        assert svc_rels[0].subject_value == "https://github.com/elv1n"
+        assert svc_rels[0].object_type is EntityType.SERVICE
 
     def test_target_handle_with_dot_is_kept(self):
         payload = {"sites": {"GitHub": {
@@ -140,8 +151,14 @@ class TestMaigretTargetFiltering:
         profiles = {entity.value for entity in out.entities
                     if entity.type is EntityType.SOCIAL_PROFILE}
         assert {"https://github.com/alice", "https://twitter.com/alice"} <= profiles
-        assert all(relation.subject_value == "alice"
-                   for relation in out.relations)
+        reg_rels = [r for r in out.relations if r.predicate is EdgeType.REGISTERED_ON]
+        svc_rels = [r for r in out.relations if r.predicate is EdgeType.ASSOCIATED_WITH]
+        assert reg_rels and all(relation.subject_value == "alice" for relation in reg_rels)
+        assert len(svc_rels) == len(profiles)
+        assert all(
+            relation.subject_value in profiles and relation.object_type is EntityType.SERVICE
+            for relation in svc_rels
+        )
 
 
 # ════════════════════════════════════════════════════════════════════════
