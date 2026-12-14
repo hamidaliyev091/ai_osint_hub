@@ -227,13 +227,13 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             parsed_extended = True
             lowered = cleaned.lower()
             if "v=spf1" in lowered:
-                domain_attrs["spf_record"] = cleaned[:300]
+                domain_attrs["spf_record"] = cleaned[:1024]
                 for inc in _SPF_INCLUDE_RE.findall(cleaned):
                     inc_host = normalize_domain(inc)
                     if inc_host and inc_host not in spf_includes:
                         spf_includes.append(inc_host)
             if "v=dmarc1" in lowered:
-                domain_attrs["dmarc_record"] = cleaned[:300]
+                domain_attrs["dmarc_record"] = cleaned[:1024]
                 pm = _DMARC_POLICY_RE.search(cleaned)
                 if pm:
                     dmarc_policies.append(pm.group(1).lower())

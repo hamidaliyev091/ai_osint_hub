@@ -1042,7 +1042,12 @@ class InvestigationEngine:
         if investigation is None:
             raise EngineError(f"investigation not found: {paths.target_id}")
         target_id = investigation.target_id
-        if investigation.status != RunStatus.ACTIVE:
+        can_override_objectives_met = (
+            forced_pivot_id is not None
+            and investigation.status == RunStatus.COMPLETED
+            and investigation.stop_reason == "objectives_met"
+        )
+        if investigation.status != RunStatus.ACTIVE and not can_override_objectives_met:
             graph = GraphView(store, target_id, investigation.seed_entity_ids)
             return IterationOutcome(
                 target_id=target_id, stopped=True,
@@ -1088,11 +1093,11 @@ class InvestigationEngine:
                 raise EngineError(
                     f"unknown or stale pivot_id '{forced_pivot_id}'. "
                     f"Available: {[p.pivot_id for p in ranking.selected]}")
-        # An explicit caller override may bypass pivot-score staleness but never
-        # budget or objective stop conditions.
+        # An explicit caller override may bypass pivot-score staleness or an
+        # early objectives-met stop, but never hard resource/budget caps.
         if post_decision.should_stop and (
                 forced_pivot is None
-                or post_decision.reason not in {"min_pivot_threshold", "no_candidates"}):
+                or post_decision.reason not in {"min_pivot_threshold", "no_candidates", "objectives_met"}):
             return self._finalize(store, investigation, post_decision)
 
         ordered_candidates = self._ordered_above_threshold_candidates(ranking)
@@ -1327,11 +1332,31 @@ class InvestigationEngine:
                 reflection = None
         if refreshed.config.ai_reflection_auto and refreshed.config.reflection_enabled:
             await self._maybe_run_ai_reflection(store, target_id)
+        if refreshed.status != RunStatus.ACTIVE:
+            # Explicit operator override on a completed case: report the executed
+            # pivot but keep the case's terminal status/stop_reason untouched.
+            return IterationOutcome(
+                target_id=target_id,
+                stopped=True,
+                stop_reason=refreshed.stop_reason or refreshed.status.value,
+                stop_detail=decision_after.detail,
+                iteration=iteration_no,
+                record=record,
+                pivot=pivot,
+                next_pivots=ranking_after.selected,
+                reflection=reflection,
+                ledger_status=ledger_status,
+                error=error_message or None,
+                graph_summary=graph_after.summary(),
+                stats=store.stats(target_id),
+                objectives=[o.model_dump(mode="json") for o in refreshed.objectives],
+            )
         if decision_after.should_stop:
             finalized = self._finalize(store, refreshed, decision_after)
             finalized.record = record
             finalized.pivot = pivot
             finalized.ledger_status = ledger_status
+            finalized.error = error_message or None
             finalized.reflection = reflection
             finalized.stats = store.stats(target_id)
             return finalized

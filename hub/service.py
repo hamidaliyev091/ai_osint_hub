@@ -150,8 +150,20 @@ class InvestigationService:
 
     def step(self, target_id: str, *, pivot_id: Optional[str] = None) -> dict[str, Any]:
         engine = self.engine()
+        resolved_pivot_id = pivot_id
+        if pivot_id and pivot_id.startswith("act_"):
+            try:
+                preview = engine.preview(target_id)
+            except EngineError as exc:
+                return {"status": "error", "errors": [str(exc)]}
+            resolved_pivot_id = legacy_action_to_pivot(preview, pivot_id)
+            if resolved_pivot_id is None:
+                return {
+                    "status": "error",
+                    "errors": [f"unknown action id '{pivot_id}' for '{target_id}'"],
+                }
         try:
-            outcome = asyncio.run(engine.step(target_id, pivot_id=pivot_id))
+            outcome = asyncio.run(engine.step(target_id, pivot_id=resolved_pivot_id))
         except EngineError as exc:
             return {"status": "error", "errors": [str(exc)]}
         result = {"status": "stopped" if outcome.stopped else "active"}
@@ -1361,7 +1373,13 @@ class InvestigationService:
                         obj = entity_map[cl.object_id]
                         if cl.predicate == EdgeType.LOCATED_IN.value and obj.display_value not in locs:
                             locs.append(obj.display_value)
-                        elif cl.predicate == EdgeType.ASSOCIATED_WITH.value and obj.type == EntityType.ORGANIZATION and obj.display_value not in orgs:
+                        elif (
+                            cl.predicate in (EdgeType.ASSOCIATED_WITH.value, EdgeType.REGISTERED_BY.value)
+                            and obj.type == EntityType.ORGANIZATION
+                            and (obj.metadata or {}).get("org_role") != "tls_issuer"
+                            and not (obj.metadata or {}).get("third_party_role")
+                            and obj.display_value not in orgs
+                        ):
                             orgs.append(obj.display_value)
                 avatar_item = next(
                     (v for v in visual_items if "avatar" in str(v.get("source_label") or "").lower() and v.get("media_url")),

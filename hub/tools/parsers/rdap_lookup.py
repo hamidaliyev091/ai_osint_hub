@@ -30,6 +30,11 @@ MAX_EVIDENCE = 400
 MAX_ITEMS = 100
 
 _REGISTRANT_ROLES = {"registrar", "registrant"}
+_TARGET_OWNER_ROLES = {"registrant", "owner"}
+_THIRD_PARTY_ROLES = {
+    "registrar", "registry", "reseller", "sponsor",
+    "abuse", "noc", "technical", "administrative", "billing",
+}
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 _EVENT_KEYS = {"registration", "expiration", "changed", "transfer", "database_updated"}
 
@@ -144,6 +149,18 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                    metadata={"source": "rdap", "kind": kind or target_type.value},
                    attributes={"handle": handle, **event_attributes})
 
+    fallback_org = ""
+    for record in raw_entities[:MAX_ITEMS]:
+        if not isinstance(record, dict):
+            continue
+        r_roles = [str(role).strip().lower() for role in record.get("roles") or []
+                   if str(role).strip()]
+        r_org = _as_text(record.get("org"))
+        if r_org and ("registrar" in r_roles or not fallback_org):
+            fallback_org = r_org
+            if "registrar" in r_roles:
+                break
+
     for record in raw_entities[:MAX_ITEMS]:
         if not isinstance(record, dict):
             continue
@@ -153,9 +170,16 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         role_label = ",".join(roles) or "entity"
         if organisation:
             org_evidence = f"RDAP {role_label} organization: {organisation}"
+            role_set = set(roles)
+            org_meta: dict[str, object] = {
+                "rdap_roles": roles,
+                "rdap_handle": _as_text(record.get("handle")),
+            }
+            if role_set and (role_set & _THIRD_PARTY_ROLES) and not (role_set & _TARGET_OWNER_ROLES):
+                org_meta["pivotable"] = False
+                org_meta["third_party_role"] = role_label
             add_entity(EntityType.ORGANIZATION, organisation, 0.75, org_evidence,
-                       metadata={"rdap_roles": roles,
-                                 "rdap_handle": _as_text(record.get("handle"))},
+                       metadata=org_meta,
                        attributes={"roles": roles})
             if target_value:
                 predicate = (EdgeType.REGISTERED_BY
@@ -172,10 +196,15 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             email_evidence = f"RDAP {role_label} contact e-mail: {email}"
             add_entity(EntityType.EMAIL, email, 0.70, email_evidence,
                        metadata={"rdap_roles": roles})
-            if organisation:
-                add_relation(EntityType.ORGANIZATION, organisation,
+            email_owner = organisation or fallback_org
+            if email_owner:
+                add_relation(EntityType.ORGANIZATION, email_owner,
                              EdgeType.HAS_EMAIL, EntityType.EMAIL, email, 0.65,
-                             f"RDAP {role_label} contact {email} belongs to {organisation}")
+                             f"RDAP {role_label} contact {email} belongs to {email_owner}")
+            elif target_value:
+                add_relation(target_type, target_value,
+                             EdgeType.ASSOCIATED_WITH, EntityType.EMAIL, email, 0.60,
+                             f"RDAP {role_label} contact for {target_value}: {email}")
 
     for server in nameservers[:MAX_ITEMS]:
         nameserver = _as_text(server).lower().rstrip(".")

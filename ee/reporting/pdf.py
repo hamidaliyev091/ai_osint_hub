@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from typing import Any, Optional
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -31,9 +32,26 @@ from ee.reporting.branding import (
 __all__ = ["render_pdf"]
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_COLON_WORD_BREAK_RE = re.compile(r"\b(HAS_[A-Z_]+):(?=[A-Za-z_])")
+_TIGHT_COMMA_BREAK_RE = re.compile(r",(?=[A-Za-z])")
+
+
 def _p(text: Any, style: ParagraphStyle, max_len: int = 500) -> Paragraph:
     raw = str(text if text is not None else "")[:max_len]
     return Paragraph(_xml_escape(raw), style)
+
+
+def _format_cell_paragraph(text: Any, style: ParagraphStyle, max_len: int = 360) -> Paragraph:
+    """Format table cell text safely with clean SHA-256 and semantic wrapping."""
+    raw = str(text if text is not None else "")
+    stripped = raw.strip()
+    if _SHA256_RE.match(stripped):
+        return Paragraph(f"{_xml_escape(stripped[:32])}<br/>{_xml_escape(stripped[32:])}", style)
+    escaped = _xml_escape(raw[:max_len])
+    escaped = _COLON_WORD_BREAK_RE.sub(lambda m: f"{m.group(1)}:\u200b", escaped)
+    escaped = _TIGHT_COMMA_BREAK_RE.sub(",\u200b", escaped)
+    return Paragraph(escaped, style)
 
 
 def _styled_table(
@@ -47,7 +65,10 @@ def _styled_table(
 ) -> Table:
     data = [[_p(h, header_style, 80) for h in headers]]
     for row in rows:
-        data.append([cell if isinstance(cell, Paragraph) else _p(cell, cell_style, 360) for cell in row])
+        data.append([
+            cell if isinstance(cell, Paragraph) else _format_cell_paragraph(cell, cell_style, 360)
+            for cell in row
+        ])
     tbl = Table(data, colWidths=col_widths, repeatRows=1)
     tbl.setStyle(
         TableStyle([
@@ -125,15 +146,15 @@ def render_pdf(
     cell_style = ParagraphStyle(
         "EECell",
         parent=styles["Normal"],
-        fontSize=8,
-        leading=10.5,
+        fontSize=7.5,
+        leading=9.8,
         textColor=colors.HexColor("#0F172A"),
     )
     header_cell_style = ParagraphStyle(
         "EEHeaderCell",
         parent=styles["Normal"],
-        fontSize=8,
-        leading=10.5,
+        fontSize=7.5,
+        leading=9.8,
         textColor=colors.white,
     )
 
@@ -305,7 +326,7 @@ def render_pdf(
         story.append(_styled_table(
             ["Entity", "Predicate", "Object / Value", "Epistemic", "Citations"],
             claim_rows,
-            [usable_w * 0.24, usable_w * 0.18, usable_w * 0.24, usable_w * 0.16, usable_w * 0.18],
+            [usable_w * 0.21, usable_w * 0.19, usable_w * 0.22, usable_w * 0.17, usable_w * 0.21],
             header_bg=primary,
             cell_style=cell_style,
             header_style=header_cell_style,
@@ -358,7 +379,7 @@ def render_pdf(
         story.append(_styled_table(
             ["Artifact ID", "Tool", "Timestamp (UTC)", "Status", "Raw Output SHA-256"],
             art_rows,
-            [usable_w * 0.18, usable_w * 0.15, usable_w * 0.20, usable_w * 0.15, usable_w * 0.32],
+            [usable_w * 0.17, usable_w * 0.11, usable_w * 0.22, usable_w * 0.17, usable_w * 0.33],
             header_bg=primary,
             cell_style=cell_style,
             header_style=header_cell_style,

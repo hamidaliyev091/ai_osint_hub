@@ -93,9 +93,36 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
     valid_window = (f"notBefore={not_before}; notAfter={not_after}"
                     if not_before or not_after else "")
     organization = _organization(issuer, subject)
+    key_bits = data.get("key_bits")
+    key_type = str(data.get("key_type") or "").strip()
+    sig_algorithm = str(data.get("sig_algorithm") or "").strip()
+    fps = data.get("fingerprints") if isinstance(data.get("fingerprints"), dict) else {}
+    tls_sha256 = str(fps.get("sha256") or data.get("sha256") or "").strip().lower()
+    is_expired = (data.get("expired") is True) or (not verified and "expired" in verify_error.lower())
+
+    host_attrs: dict[str, object] = {"tls_verified": verified}
+    if version:
+        host_attrs["tls_version"] = version
+    if not_before:
+        host_attrs["tls_not_before"] = not_before
+    if not_after:
+        host_attrs["tls_not_after"] = not_after
+    if isinstance(key_bits, int) and key_bits > 0:
+        host_attrs["tls_key_bits"] = key_bits
+    if key_type:
+        host_attrs["tls_key_type"] = key_type
+    if sig_algorithm:
+        host_attrs["tls_sig_algorithm"] = sig_algorithm
+    if tls_sha256:
+        host_attrs["tls_sha256"] = tls_sha256
+    if is_expired or "expired" in data:
+        host_attrs["tls_expired"] = is_expired
+    if verify_error:
+        host_attrs["tls_verification_error"] = verify_error[:240]
 
     entities: list[EntityCandidate] = []
     relations: list[RelationCandidate] = []
+    san_entities_by_value: dict[str, EntityCandidate] = {}
     seen_sans: set[str] = set()
     raw_sans = data.get("subjectAltName")
     if isinstance(raw_sans, list):
@@ -123,17 +150,65 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             }
             if verify_error:
                 meta["verification_error"] = verify_error
-            entities.append(EntityCandidate(
+            attrs: dict[str, object] = {"tls_verified": verified}
+            if san_host == host:
+                attrs = dict(host_attrs)
+                if tls_sha256:
+                    meta["tls_sha256"] = tls_sha256
+                if sig_algorithm:
+                    meta["sig_algorithm"] = sig_algorithm
+                if isinstance(key_bits, int) and key_bits > 0:
+                    meta["key_bits"] = key_bits
+            cand = EntityCandidate(
                 type=EntityType.SUBDOMAIN,
                 value=san_host,
                 confidence=0.80 if verified else 0.70,
                 metadata=meta,
-                attributes={"tls_verified": verified},
+                attributes=attrs,
                 evidence=evidence[:MAX_EVIDENCE],
                 upstream_origin="active_tls",
-            ))
+            )
+            entities.append(cand)
+            san_entities_by_value[san_host] = cand
     else:
         warnings.append("missing 'subjectAltName' list in tls_cert output")
+
+    host_type = EntityType.DOMAIN
+    if host:
+        try:
+            host_type = infer_value_type(host)
+        except ValueError:
+            host_type = EntityType.DOMAIN
+        if host not in san_entities_by_value:
+            host_ev = (f"TLS certificate for {host}"
+                       + (f"; subject CN={subject.get('commonName')}" if subject.get("commonName") else "")
+                       + (f"; issuer O={organization}" if organization else "")
+                       + ("" if verified else "; verified=False")
+                       + (f"; {valid_window}" if valid_window else ""))
+            host_meta: dict[str, object] = {
+                "issuer": organization,
+                "verified": verified,
+                "version": version,
+                "not_before": not_before,
+                "not_after": not_after,
+            }
+            if verify_error:
+                host_meta["verification_error"] = verify_error
+            if tls_sha256:
+                host_meta["tls_sha256"] = tls_sha256
+            if sig_algorithm:
+                host_meta["sig_algorithm"] = sig_algorithm
+            if isinstance(key_bits, int) and key_bits > 0:
+                host_meta["key_bits"] = key_bits
+            entities.append(EntityCandidate(
+                type=host_type,
+                value=host,
+                confidence=0.80 if verified else 0.70,
+                metadata=host_meta,
+                attributes=dict(host_attrs),
+                evidence=host_ev[:MAX_EVIDENCE],
+                upstream_origin="active_tls",
+            ))
 
     if organization:
         org_evidence = (f"TLS certificate issuer O={organization}"
@@ -146,6 +221,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             "not_before": not_before,
             "not_after": not_after,
             "verified": verified,
+            "pivotable": False,
+            "org_role": "tls_issuer",
         }
         if verify_error:
             org_meta["verification_error"] = verify_error
@@ -159,12 +236,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             upstream_origin="active_tls",
         ))
         if host:
-            try:
-                subject_type = infer_value_type(host)
-            except ValueError:
-                subject_type = EntityType.DOMAIN
             relations.append(RelationCandidate(
-                subject_type=subject_type,
+                subject_type=host_type,
                 subject_value=host,
                 predicate=EdgeType.ASSOCIATED_WITH,
                 object_type=EntityType.ORGANIZATION,
@@ -175,6 +248,66 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             ))
     else:
         warnings.append("no issuer organization found in tls_cert output")
+
+    if host and is_expired:
+        vuln_val = f"Expired TLS certificate ({host})"
+        vuln_ev = (f"TLS certificate expired for {host}"
+                   + (f" (notAfter={not_after})" if not_after else "")
+                   + (f"; {verify_error}" if verify_error else ""))
+        entities.append(EntityCandidate(
+            type=EntityType.VULNERABILITY,
+            value=vuln_val,
+            confidence=0.90,
+            metadata={
+                "severity": "medium",
+                "category": "tls_expired",
+                "host": host,
+                "not_after": not_after,
+                "tls_sha256": tls_sha256,
+            },
+            attributes={
+                "severity": "medium",
+                "tls_expired": "true",
+                **({"not_after": not_after} if not_after else {}),
+                **({"tls_sha256": tls_sha256} if tls_sha256 else {}),
+            },
+            evidence=vuln_ev[:MAX_EVIDENCE],
+            upstream_origin="active_tls",
+        ))
+        relations.append(RelationCandidate(
+            subject_type=host_type,
+            subject_value=host,
+            predicate=EdgeType.HAS_VULNERABILITY,
+            object_type=EntityType.VULNERABILITY,
+            object_value=vuln_val,
+            confidence=0.90,
+            evidence=vuln_ev[:MAX_EVIDENCE],
+            upstream_origin="active_tls",
+        ))
+
+    sig_lower = sig_algorithm.lower()
+    if host and sig_lower and ("md5" in sig_lower or "sha1" in sig_lower):
+        weak_val = f"Weak TLS signature algorithm ({sig_algorithm}) on {host}"
+        weak_ev = f"TLS certificate uses weak signature algorithm {sig_algorithm} on {host}"
+        entities.append(EntityCandidate(
+            type=EntityType.VULNERABILITY,
+            value=weak_val,
+            confidence=0.90,
+            metadata={"severity": "medium", "category": "weak_tls_sig", "sig_algorithm": sig_algorithm},
+            attributes={"severity": "medium", "tls_sig_algorithm": sig_algorithm},
+            evidence=weak_ev[:MAX_EVIDENCE],
+            upstream_origin="active_tls",
+        ))
+        relations.append(RelationCandidate(
+            subject_type=host_type,
+            subject_value=host,
+            predicate=EdgeType.HAS_VULNERABILITY,
+            object_type=EntityType.VULNERABILITY,
+            object_value=weak_val,
+            confidence=0.90,
+            evidence=weak_ev[:MAX_EVIDENCE],
+            upstream_origin="active_tls",
+        ))
 
     if not entities:
         warnings.append("no TLS certificate entities parsed")

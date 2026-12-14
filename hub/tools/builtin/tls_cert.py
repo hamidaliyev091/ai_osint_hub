@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import socket
 import ssl
@@ -61,6 +62,49 @@ def _x509_name_to_dict(name: Any) -> dict[str, str]:
     return mapping
 
 
+def _normalize_key_type(public_key: Any) -> str:
+    name = type(public_key).__name__
+    for prefix, label in (
+        ("RSAPublicKey", "RSA"),
+        ("EllipticCurvePublicKey", "EC"),
+        ("Ed25519PublicKey", "Ed25519"),
+        ("Ed448PublicKey", "Ed448"),
+        ("DSAPublicKey", "DSA"),
+    ):
+        if prefix in name or name.startswith("_") and prefix.lower() in name.lower():
+            return label
+    return name.lstrip("_")
+
+
+def _extract_x509_metadata(der_bytes: bytes | None) -> dict[str, Any]:
+    """Extract key bits, signature algorithm, SHA-256 fingerprint, and expiry from DER bytes."""
+    if not der_bytes:
+        return {}
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+
+        cert = x509.load_der_x509_certificate(der_bytes)
+        pub = cert.public_key()
+        key_bits = getattr(pub, "key_size", None)
+        sig_oid = cert.signature_algorithm_oid
+        sig_alg = getattr(sig_oid, "_name", "") or getattr(sig_oid, "dotted_string", "")
+        na = getattr(cert, "not_valid_after_utc", None)
+        if na is None:
+            na = cert.not_valid_after.replace(tzinfo=timezone.utc)
+        out: dict[str, Any] = {
+            "key_type": _normalize_key_type(pub),
+            "sig_algorithm": str(sig_alg),
+            "fingerprints": {"sha256": cert.fingerprint(hashes.SHA256()).hex()},
+            "expired": na < datetime.now(timezone.utc),
+        }
+        if isinstance(key_bits, int) and key_bits > 0:
+            out["key_bits"] = key_bits
+        return out
+    except Exception:  # noqa: BLE001 - mock/broken DER payloads fail cleanly
+        return {}
+
+
 def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
     """Decode binary DER certificate without OpenSSL trust validation."""
     try:
@@ -78,12 +122,14 @@ def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
             pass
         nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
         na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+        meta = _extract_x509_metadata(der_bytes)
         return {
             "subject": _x509_name_to_dict(cert.subject),
             "issuer": _x509_name_to_dict(cert.issuer),
             "subjectAltName": sans,
             "notBefore": str(nb),
             "notAfter": str(na),
+            **meta,
         }
     except Exception:  # noqa: BLE001 - stdlib temp PEM decode fallback
         import os
@@ -122,7 +168,9 @@ def _peer_cert_payload(host: str, timeout_sec: int) -> dict[str, Any]:
         with socket.create_connection((host, 443), timeout=timeout_sec) as raw_socket:
             with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
                 certificate = tls_socket.getpeercert() or {}
+                der_bytes = tls_socket.getpeercert(binary_form=True)
                 version = tls_socket.version() or ""
+        x509_meta = _extract_x509_metadata(der_bytes)
         return {
             "host": host,
             "version": str(version),
@@ -133,6 +181,7 @@ def _peer_cert_payload(host: str, timeout_sec: int) -> dict[str, Any]:
                                for kind, value in certificate.get("subjectAltName", [])],
             "notBefore": str(certificate.get("notBefore", "")),
             "notAfter": str(certificate.get("notAfter", "")),
+            **x509_meta,
         }
     except ssl.SSLCertVerificationError as verify_exc:
         unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

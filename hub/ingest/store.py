@@ -42,8 +42,8 @@ LEDGER_SCHEMA_VERSION = "1.0.0"
 
 
 def default_ledger_path() -> Path:
-    """Default SQLite ledger path under ``$AI_OSINT_HUB_HOME/engagements.sqlite3``."""
-    return default_home() / "engagements.sqlite3"
+    """Default SQLite ledger path under ``$AI_OSINT_HUB_HOME/investigations/engagements.sqlite3``."""
+    return default_home() / "investigations" / "engagements.sqlite3"
 
 
 _SCHEMA = """

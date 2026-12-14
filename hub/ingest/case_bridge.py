@@ -123,9 +123,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _resolve_sniffed_format(raw_bytes: bytes, scanner_hint: Optional[str]) -> SniffedFormat:
+def _resolve_sniffed_format(
+    raw_bytes: bytes,
+    scanner_hint: Optional[str],
+    filename: str = "",
+) -> SniffedFormat:
     fmt = sniff_format(raw_bytes[:SNIFF_PREFIX_BYTES])
     hint = (scanner_hint or "").strip().lower()
+    ext = Path(filename).suffix.lower() if filename else ""
+    fname_lower = Path(filename).name.lower() if filename else ""
     if fmt == SniffedFormat.UNKNOWN_XML:
         raise UnsupportedFormatError("Unrecognized XML payload (expected Nmap XML)")
     if fmt == SniffedFormat.UNKNOWN:
@@ -133,6 +139,11 @@ def _resolve_sniffed_format(raw_bytes: bytes, scanner_hint: Optional[str]) -> Sn
             return SniffedFormat.NUCLEI_JSONL
         if hint == "bbot" and len(raw_bytes) == 0:
             return SniffedFormat.BBOT_JSONL
+        if not hint and ext in (".jsonl", ".ndjson"):
+            if "bbot" in fname_lower and len(raw_bytes) == 0:
+                return SniffedFormat.BBOT_JSONL
+            if len(raw_bytes.strip()) == 0:
+                return SniffedFormat.NUCLEI_JSONL
         raise UnsupportedFormatError("Unsupported or unrecognized scanner artifact content")
     if hint:
         if hint == "nmap" and fmt != SniffedFormat.NMAP_XML:
@@ -719,7 +730,6 @@ def ingest_scanner_into_case(
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> CaseIngestSummary:
     """Ingest a scanner output file into both ``engagements.sqlite3`` and the Case ERKG."""
-    _ = filename
     if len(raw_bytes) > max_bytes:
         raise ValueError(f"Upload stream exceeded {max_bytes} byte limit")
 
@@ -743,7 +753,13 @@ def ingest_scanner_into_case(
 
         # Phase A: hash, sniff, scrub raw custody bytes, validate RoE & pre-evaluate scope (ZERO DB writes)
         raw_upload_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        fmt = _resolve_sniffed_format(raw_bytes, scanner_hint)
+        fmt = _resolve_sniffed_format(raw_bytes, scanner_hint, filename=filename)
+        effective_hint = scanner_hint
+        if not effective_hint:
+            if fmt == SniffedFormat.NUCLEI_JSONL:
+                effective_hint = "nuclei"
+            elif fmt == SniffedFormat.BBOT_JSONL:
+                effective_hint = "bbot"
         redacted_bytes, redactions_applied = redact_raw_artifact_bytes(raw_bytes)
         stored_artifact_sha256 = hashlib.sha256(redacted_bytes).hexdigest()
 
@@ -849,7 +865,7 @@ def ingest_scanner_into_case(
         import_res = pipeline.ingest_bytes(
             linked_eng.id,
             raw_bytes,
-            scanner_hint=scanner_hint,
+            scanner_hint=effective_hint,
             max_bytes=max_bytes,
             scope_gate=gate,
         )

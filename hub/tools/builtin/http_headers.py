@@ -138,6 +138,7 @@ async def _collect_legacy_fake_httpx(
 ) -> BuiltinOutput:
     """Compatibility path when tests replace ``http_headers.httpx`` with a mock stub."""
     last_exc: Exception | None = None
+    https_error = ""
     for idx, url in enumerate(candidate_urls):
         has_fallback = idx + 1 < len(candidate_urls)
         body = bytearray()
@@ -159,7 +160,7 @@ async def _collect_legacy_fake_httpx(
                             if len(body) >= MAX_BODY_BYTES:
                                 break
                     status_code = int(response.status_code)
-            payload = {
+            payload: dict[str, object] = {
                 "url": url,
                 "status_code": status_code,
                 "headers": headers,
@@ -167,6 +168,9 @@ async def _collect_legacy_fake_httpx(
                 "content_type": content_type,
                 "title": _title_from_body(bytes(body), content_type),
             }
+            if https_error and url.startswith("http://"):
+                payload["https_fallback"] = True
+                payload["https_error"] = https_error
             return BuiltinOutput(stdout=json.dumps(payload, sort_keys=True), exit_code=0)
         except httpx.TimeoutException as exc:
             message = f"HTTP request timed out after {timeout_sec}s for {host}: {exc}"
@@ -176,6 +180,8 @@ async def _collect_legacy_fake_httpx(
             )
         except httpx.HTTPError as exc:
             last_exc = exc
+            if url.startswith("https://"):
+                https_error = f"{type(exc).__name__}: {exc}"
             if has_fallback:
                 continue
     message = f"HTTP request failed for {host}: {type(last_exc).__name__}: {last_exc}"
@@ -216,6 +222,7 @@ async def _collect_host(
         scope=scope,
     )
     async with client:
+        https_error = ""
         for idx, url in enumerate(urls):
             has_fallback = idx + 1 < len(urls)
             res = await fetch_safe(
@@ -230,7 +237,7 @@ async def _collect_host(
             if res.ok:
                 headers = res.headers
                 content_type = headers.get("content-type", "")
-                payload = {
+                payload: dict[str, object] = {
                     "url": res.url or url,
                     "status_code": res.status_code,
                     "headers": headers,
@@ -238,6 +245,9 @@ async def _collect_host(
                     "content_type": content_type,
                     "title": _title_from_body(res.body, content_type),
                 }
+                if https_error and str(payload["url"]).startswith("http://"):
+                    payload["https_fallback"] = True
+                    payload["https_error"] = https_error
                 return BuiltinOutput(stdout=json.dumps(payload, sort_keys=True), exit_code=0)
 
             last_res = res
@@ -257,6 +267,8 @@ async def _collect_host(
                     error_message=message,
                 )
             if is_connect_or_tls_error(res) and has_fallback:
+                if url.startswith("https://") and res.error:
+                    https_error = str(res.error)
                 continue
             break
 

@@ -337,8 +337,27 @@ def normalize_phone(value: str, *, default_region: Optional[str] = None) -> str:
 
 
 def normalize_person(value: str) -> str:
-    text = _clean_ws(_nfkc(value)).lower()
-    return text.strip(" .,;:'\"()[]-")
+    text = _clean_ws(_nfkc(value)).lower().strip(" .,;:'\"-")
+    while len(text) >= 2 and (
+        (text.startswith("(") and text.endswith(")"))
+        or (text.startswith("[") and text.endswith("]"))
+    ):
+        open_ch, close_ch = text[0], text[-1]
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(text):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            text = text[1:-1].strip(" .,;:'\"-")
+        else:
+            break
+    return text
 
 
 def normalize_organization(value: str) -> str:

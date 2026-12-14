@@ -304,6 +304,8 @@
     }
     var scanFile = byId("scan-import-file");
     if (scanFile) { scanFile.value = ""; }
+    var scanScanner = byId("scan-import-scanner");
+    if (scanScanner) { scanScanner.value = ""; }
     var scanStrict = byId("scan-import-strict");
     if (scanStrict) { scanStrict.checked = false; }
     var scanBtn = byId("btn-scan-import");
@@ -809,6 +811,8 @@
       return;
     }
     var file = fileInput.files[0];
+    var scannerEl = byId("scan-import-scanner");
+    var scannerHint = scannerEl ? String(scannerEl.value || "").trim() : "";
     var strictEl = byId("scan-import-strict");
     var strictScope = !!(strictEl && strictEl.checked);
     var btn = byId("btn-scan-import");
@@ -818,6 +822,7 @@
     var fd = new FormData();
     fd.append("file", file);
     fd.append("strict_scope", strictScope ? "true" : "false");
+    if (scannerHint) { fd.append("scanner", scannerHint); }
     var usedTok = getAuthToken();
 
     fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/ingest", {
@@ -842,10 +847,12 @@
       });
     }).then(function (data) {
       state.lastIngest = data;
+      var warnings = Array.isArray(data.warnings) ? data.warnings : [];
       var hasWarn = !!(
         data.truncated
         || (data.quarantined_out_of_scope || 0) > 0
         || (data.malformed_lines || 0) > 0
+        || warnings.length > 0
       );
       var mode = hasWarn ? "is-warn" : "is-ok";
       var prefix = data.idempotent_replay ? "Idempotent replay: " : "Imported ";
@@ -859,8 +866,12 @@
         "malformed=" + (data.malformed_lines || 0),
         "truncated=" + Boolean(data.truncated)
       ];
+      if (warnings.length > 0) {
+        details.push("warning=" + String(warnings[0]));
+      }
       renderScanImportBanner(mode, headline, details);
       fileInput.value = "";
+      if (scannerEl) { scannerEl.value = ""; }
       updateDownloads();
       refreshCases();
       return refreshState();
@@ -2516,6 +2527,12 @@
       scanBanner.className = "scan-import-banner";
       scanBanner.textContent = "";
     }
+    var scanFile = byId("scan-import-file");
+    if (scanFile) { scanFile.value = ""; }
+    var scanScanner = byId("scan-import-scanner");
+    if (scanScanner) { scanScanner.value = ""; }
+    var scanStrict = byId("scan-import-strict");
+    if (scanStrict) { scanStrict.checked = false; }
     var sel = byId("case-select");
     if (sel) { sel.value = tid; }
     renderCasesList();

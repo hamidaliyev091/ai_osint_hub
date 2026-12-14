@@ -153,3 +153,56 @@ All 9 friction points observed during the first live-fire run have been logged b
 - **Symptom:** `darkweb_ahmia` HTTP 504 logged `Error code: SPAWN_ERROR` instead of `NETWORK_ERROR`, and Markdown/HTML dossiers jumped from `7. Method & Epistemic Model` to `10. Visual Forensics & Image Correlation` when intermediate sections (8–9) were empty.
 - **Root Cause:** `hub/tools/builtin/darkweb_ahmia.py` mapped non-2xx upstream HTTP statuses and transport errors to `ErrorCode.SPAWN_ERROR` via `_unavailable` / `failure_output`, and `hub/reporting.py` hardcoded section numbers `8`, `9`, `10`, `11` on optional sections.
 - **Fix:** Mapped upstream HTTP non-2xx statuses and transport connection errors in `hub/tools/builtin/darkweb_ahmia.py` to `ErrorCode.NETWORK_ERROR` (preserving `TIMEOUT`, `RATE_LIMITED`, and missing-token `SPAWN_ERROR`), and dynamically numbered rendered sections sequentially (`1, 2, 3...`) in both `render_markdown` and `render_html` (`hub/reporting.py`).
+
+
+---
+
+## Pass 4 — Live-Fire Torture Test #2 (`v3.0.0a3` + External Scanner Ingestion Phase 0–5)
+
+- **Branch:** `fix/live-fire-pass4` (cut from `master` at `381d317`)
+- **Regression Suite:** `tests/test_v30_live_fire_polish4.py`
+
+### LF-20 — EE DOCX/PDF Section 4 Empty `Object / Value` Column & Awkward PDF Wrapping
+- **Symptom:** In both `EE DOCX` and `EE PDF` Section `4. Evidence-Cited Claims & Key Entities`, every single row rendered `—` / empty string under `Object / Value`, while `EE PDF` mid-token wraps split `HAS_ATTRIBUTE:changed`, UTC timestamps (`+00:/00`), and `[art_...]` artifact badges.
+- **Root Cause:** `ee/reporting/branding.py::extract_deliverable_sections` read `obj.get("value")` from `build_dossier()` claim objects, whereas `hub/reporting.py` emits `{"entity": {"type": ..., "value": ...}}` or `{"literal": ...}`; `ee/reporting/pdf.py` lacked `_format_cell_paragraph` break hints on 64-char SHA-256 / `predicate:attribute` strings and gave tight column widths to timestamps and `[art_...]` IDs.
+- **Fix:** Added `_format_claim_object()` in `ee/reporting/branding.py` to resolve both `entity` (`type:value`) and `literal` claim objects; added `_format_cell_paragraph()` (32+32 SHA-256 wrap, `\u200b` hints on `predicate:attr` / comma lists, unsplit UTC timestamps) and tuned Section 4/6 `col_widths` in `ee/reporting/pdf.py`.
+
+### LF-21 — `dns_lookup` DoH Timeout Dropped MX/SPF/DMARC/NS/SOA & 300-Char TXT Truncation
+- **Symptom:** Against `mozilla.org`, `dns_lookup` timed out talking to DoH endpoints (`cloudflare-dns.com` / `dns.google`) and logged `DNS resolved 0 record(s)` with empty MX/TXT/SPF/DMARC/NS/SOA even though system DNS (`nslookup` / `dnspython`) resolved all records immediately; long SPF/DMARC strings were also sliced at `[:300]`.
+- **Root Cause:** `hub/tools/builtin/dns_lookup.py` used only DoH with long socket timeouts and had no `dnspython` resolver fallback when DoH returned empty records, while `hub/tools/parsers/dns_lookup.py` sliced `spf_record` and `dmarc_record` at `[:300]`.
+- **Fix:** Tightened per-endpoint DoH timeouts and added `_query_dnspython_records` fallback in `hub/tools/builtin/dns_lookup.py` when DoH yields zero records; raised SPF/DMARC parser cap from `300` to `1024` chars in `hub/tools/parsers/dns_lookup.py`.
+
+### LF-22 — `tls_cert` Omitted Key Bits / Signature Algorithm / Fingerprints / Expiry & Masked Wildcard Targets
+- **Symptom:** Live `tls_cert` runs on `mozilla.org` and `expired.badssl.com` omitted `key_bits`, `key_type`, `sig_algorithm`, `fingerprints.sha256`, and `expired`; on `expired.badssl.com` (`*.badssl.com` SAN), `tls_verified=False` bound only to parent `domain:badssl.com` and emitted no `VULNERABILITY` entity.
+- **Root Cause:** `hub/tools/builtin/tls_cert.py` relied on `ssl.getpeercert()` without extracting X.509 key/signature/SHA-256 fields via `cryptography.x509`; `hub/tools/parsers/tls_cert.py` attached TLS attributes only when an exact SAN string matched `target`, ignored expiry `VULNERABILITY` emission, and did not declare `EntityType.VULNERABILITY` in `hub/tools/capabilities.py`.
+- **Fix:** Added `_extract_x509_metadata()` in `hub/tools/builtin/tls_cert.py`, declared `EntityType.VULNERABILITY` on `tls_cert` in `hub/tools/capabilities.py`, attached TLS telemetry + `tls_expired` directly onto the queried host entity, marked `issuer` orgs `pivotable=False, org_role="tls_issuer"`, emitted `Expired TLS certificate (<host>)` `VULNERABILITY` when `is_expired` is true, and gated weak-signature alerts strictly to `sig_algorithm` (`md5`/`sha1`, never fingerprint hex).
+
+### LF-23 — `http_headers` Masked HTTPS TLS Failure via Silent HTTP Fallback
+- **Symptom:** Running `http_headers` against `expired.badssl.com` caught TLS failure internally, fell back to `http://expired.badssl.com` (301 redirect), and returned `exit_code=0` with zero warnings or TLS error attribution.
+- **Root Cause:** `hub/tools/builtin/http_headers.py` swallowed the initial `https://` exception when the plain `http://` fallback succeeded, and `hub/tools/parsers/http_headers.py` had no warning/attribute mapping for `https_error`.
+- **Fix:** Preserved `https_fallback=True` and `https_error` in `hub/tools/builtin/http_headers.py` stdout JSON and persisted `tls_fallback_error` + `"HTTPS failed before HTTP fallback: ..."` parser warning in `hub/tools/parsers/http_headers.py`.
+
+### LF-24 — 0-Byte Nuclei JSONL Rejected in `#scan-import-panel` & Stale File Selection Across Cases
+- **Symptom:** Uploading an authentic 0-byte `live_scanme_nuclei.jsonl` (produced when no HTTP ports respond) via `#scan-import-panel` failed with HTTP 400 `"Import rejected: Unsupported or unrecognized scanner artifact content"`, and selected `#scan-import-file` / `#scan-import-strict` persisted across case switches; `warnings` arrays were not flagged as `is-warn`.
+- **Root Cause:** `hub/ingest/case_bridge.py` discarded `filename` (`_ = filename`), rejected `SniffedFormat.UNKNOWN` even for empty `.jsonl`/`.ndjson` files when `scanner_hint` was omitted, and did not pass an inferred `effective_hint` to `IngestionPipeline.ingest_bytes`; the Workbench UI had no scanner hint selector and only cleared the banner on case change.
+- **Fix:** Resolved empty `.jsonl`/`.ndjson` files (or explicit `scanner` hints) cleanly in `hub/ingest/case_bridge.py` and forwarded `effective_hint` to `pipeline.ingest_bytes`; added `#scan-import-scanner` selector, `warnings.length` `is-warn` handling, and file/hint/strict state reset across upload, case switch, and lock in `hub/static/workbench/{index.html,app.js,styles.css}`.
+
+### LF-25 — `EngagementStore` Default Ledger Path Mismatch (`engagements.sqlite3` vs `investigations/engagements.sqlite3`)
+- **Symptom:** `hub.ingest.store.default_ledger_path()` defaulted to `$AI_OSINT_HUB_HOME/engagements.sqlite3`, while `case_bridge.py`, `hub.cli ingest`, and `hub.api.engagements` read/wrote `$AI_OSINT_HUB_HOME/investigations/engagements.sqlite3`.
+- **Root Cause:** `default_ledger_path()` predated Phase 5 consolidation of case-linked storage under `investigations/`.
+- **Fix:** Aligned `default_ledger_path()` in `hub/ingest/store.py` to `default_home() / "investigations" / "engagements.sqlite3"`.
+
+### LF-26 — Post-`objectives_met` `step --action`, Non-Target RDAP/CA Organizations & Orphan Abuse Contacts
+- **Symptom:** On `mozilla.org`: (1) `step --action act_000` after `objectives_met` returned `action=null, stopped=True`; (2) `PivotScorer` proposed `cloud_buckets(target="markmonitor inc")` (the domain registrar); (3) RDAP `abusecomplaints@markmonitor.com` (`roles=["abuse"], org=""`) became a disconnected email node; (4) Overview hero listed TLS CA issuer `Google Trust Services` as a target organization.
+- **Root Cause:** `InvestigationEngine._step_internal` halted unconditionally when `status != ACTIVE` (blocking explicit operator `--action` overrides after `objectives_met`) and `service.step` did not resolve `act_NNN` IDs via `legacy_action_to_pivot`; `hub/tools/parsers/rdap_lookup.py` left registrar/abuse orgs pivotable and dropped edges for role-only orgless emails; `hub/service.py::overview()` pulled all `ASSOCIATED_WITH` orgs unfiltered.
+- **Fix:** Resolved `act_NNN` in `hub/service.py::step`, allowed explicit `forced_pivot_id` continuation past `objectives_met` (while preserving budget stops) in `hub/investigation/engine.py` where forced steps on a completed case report `stopped=True` and leave status/`stop_reason` untouched; marked third-party registrar/abuse orgs `pivotable=False` + `third_party_role` and linked orgless RDAP emails to registrar fallback or target in `hub/tools/parsers/rdap_lookup.py`; excluded `tls_issuer` and `third_party_role` orgs from target hero `organizations` in `hub/service.py::overview()`.
+
+### LF-27 — `normalize_organization` Stripped Trailing Closing Paren & Compact `Needs Key11` Badge Spacing
+- **Symptom:** `normalize_organization("Google LLC (Google Apps.)")` produced `"google llc (google apps"` (dangling unclosed parenthesis); in the `1280x800` Workbench sidebar, `.tool-stat-btn` rendered `Needs Key11` with zero visual separation between label and count.
+- **Root Cause:** `hub/erkg/resolution.py::normalize_person` used `.strip(" .,;:'\"()[]-")`, stripping both `.` and `)` off interior parentheticals; `hub/static/workbench/styles.css::.tool-stat-btn` lacked `gap` / numeric shrinking guards.
+- **Fix:** Updated `normalize_person()` in `hub/erkg/resolution.py` to strip outer punctuation cleanly and unwrap only whole-string balanced parentheses/brackets; added `gap: 8px`, `tabular-nums`, and ellipsis guards on `.tool-stat-btn` in `hub/static/workbench/styles.css`.
+
+### LF-28 — `AI_OSINT_HUB_HOME` isolation leaks into `~/.ai_osint_hub/` (OPEN — deferred for design decision)
+- **Symptom:** During Live-Fire #2, `~/.ai_osint_hub/toolchain_cache.json` was rewritten even with an isolated `AI_OSINT_HUB_HOME` (doctor and the full pytest run). `~/.ai_osint_hub/investigations/engagements.sqlite3` had its mtime bumped when pytest ran without an isolated home.
+- **Root Cause:** `hub/tools/locator.py::home_bin()` / `_disk_cache_path()` always resolve to `Path.home()/.ai_osint_hub` (honoring only `MANAGED_BIN_ENV`, not `AI_OSINT_HUB_HOME`). `hub/web.py:145` runs a module-level `app = create_app()`, which opens `<state_root>/engagements.sqlite3` at import time.
+- **Status:** Not fixed in this branch. Moving the managed bin/cache or making `app` lazy changes toolchain provisioning and `uvicorn hub.web:app` semantics, so it needs a maintainer decision. Workaround: always export `AI_OSINT_HUB_HOME` (and `MANAGED_BIN_ENV` if full isolation is needed) before running tests or the CLI.

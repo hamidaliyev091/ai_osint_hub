@@ -89,7 +89,7 @@ async def _query_doh_records(target: str, timeout_sec: float) -> dict[str, list[
     except ValueError:
         pass
 
-    timeout = httpx.Timeout(min(float(timeout_sec), 10.0), connect=4.0)
+    timeout = httpx.Timeout(min(float(timeout_sec), 6.0), connect=2.5)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         if is_ip and reverse_name:
             ptrs = await _query_doh_single(client, reverse_name, "PTR")
@@ -117,6 +117,76 @@ async def _query_doh_records(target: str, timeout_sec: float) -> dict[str, list[
 
 
 _DEFAULT_QUERY_DOH = _query_doh_records
+
+
+def _dnspython_rdata_text(rdata: Any, rrtype: str) -> str:
+    """Format a dnspython RDATA entry cleanly without extra escaping noise."""
+    if rrtype == "MX":
+        exchange = str(getattr(rdata, "exchange", "") or "").rstrip(".")
+        pref = getattr(rdata, "preference", None)
+        if exchange and pref is not None:
+            return f"{pref} {exchange}"
+    if rrtype in {"TXT", "DMARC"} and hasattr(rdata, "strings"):
+        chunks = []
+        for part in getattr(rdata, "strings", ()) or ():
+            if isinstance(part, (bytes, bytearray)):
+                chunks.append(part.decode("utf-8", errors="replace"))
+            else:
+                chunks.append(str(part))
+        return "".join(chunks)
+    return str(rdata.to_text() if hasattr(rdata, "to_text") else rdata).strip()
+
+
+def _query_dnspython_records(target: str, timeout_sec: float) -> dict[str, list[str]]:
+    """Fallback UDP/TCP DNS resolver using dnspython when public DoH endpoints fail."""
+    try:
+        import dns.resolver
+    except ImportError:
+        return {}
+
+    records: dict[str, list[str]] = {}
+    is_ip = False
+    reverse_name = ""
+    try:
+        ip_obj = ipaddress.ip_address(target)
+        is_ip = True
+        reverse_name = ip_obj.reverse_pointer
+    except ValueError:
+        pass
+
+    resolver = dns.resolver.Resolver()
+    resolver.timeout = min(float(timeout_sec), 3.0)
+    resolver.lifetime = min(float(timeout_sec), 5.0)
+
+    def _resolve_rr(name: str, rrtype: str, label: str) -> list[str]:
+        try:
+            answer = resolver.resolve(name, rrtype)
+        except Exception:  # noqa: BLE001 - missing RRtype / NXDOMAIN / timeout are non-fatal
+            return []
+        values: list[str] = []
+        for rdata in answer:
+            text = _dnspython_rdata_text(rdata, label)
+            if text:
+                values.append(text)
+        return values
+
+    if is_ip and reverse_name:
+        ptrs = _resolve_rr(reverse_name, "PTR", "PTR")
+        if ptrs:
+            records["PTR"] = ptrs
+        return records
+
+    for rrtype in _DOMAIN_RRTYPES:
+        vals = _resolve_rr(target, rrtype, rrtype)
+        if vals:
+            records[rrtype] = vals
+    dmarc_vals = _resolve_rr(f"_dmarc.{target}", "TXT", "DMARC")
+    if dmarc_vals:
+        records["DMARC"] = dmarc_vals
+    return records
+
+
+_DEFAULT_QUERY_DNSPYTHON = _query_dnspython_records
 
 
 async def collect(params: dict, *, timeout_sec: int, scope: ScopeConfig) -> BuiltinOutput:
@@ -168,6 +238,17 @@ async def collect(params: dict, *, timeout_sec: int, scope: ScopeConfig) -> Buil
             )
         except Exception:  # noqa: BLE001 - extended DoH records are additive
             records = {}
+        if not records and (
+            _query_doh_records is _DEFAULT_QUERY_DOH
+            or _query_dnspython_records is not _DEFAULT_QUERY_DNSPYTHON
+        ):
+            try:
+                records = await asyncio.wait_for(
+                    asyncio.to_thread(_query_dnspython_records, target, timeout_sec),
+                    timeout=timeout_sec,
+                )
+            except Exception:  # noqa: BLE001 - dnspython fallback is additive
+                records = {}
 
     if gai_exc is not None and not records:
         message = f"DNS resolution failed for {target}: {gai_exc}"

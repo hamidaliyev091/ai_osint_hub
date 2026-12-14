@@ -206,6 +206,25 @@ def load_branding(
     return cfg
 
 
+def _format_claim_object(obj: Any) -> str:
+    """Format a dossier claim ``object`` payload cleanly for EE table rendering."""
+    if isinstance(obj, dict):
+        ent = obj.get("entity")
+        if isinstance(ent, dict):
+            etype = str(ent.get("type") or "").strip()
+            evalue = str(ent.get("value") or "").strip()
+            return f"{etype}:{evalue}" if etype else evalue
+        if "literal" in obj:
+            literal = obj.get("literal")
+            if isinstance(literal, (list, dict)):
+                return json.dumps(literal, ensure_ascii=False)
+            return str(literal if literal is not None else "")
+        if obj.get("value") is not None:
+            return str(obj.get("value"))
+        return str(obj.get("entity_id") or "")
+    return str(obj if obj is not None else "")
+
+
 def extract_deliverable_sections(
     dossier: dict[str, Any],
     branding: BrandingConfig,
@@ -306,11 +325,11 @@ def extract_deliverable_sections(
             if not aids and cl.get("status") != "HYPOTHESIS":
                 continue
             obj = cl.get("object") or {}
-            obj_val = obj.get("value") if isinstance(obj, dict) else str(obj)
+            obj_val = _format_claim_object(obj)
             evidence_claims.append({
                 "entity": f"[{ent.get('type', '?')}] {ent.get('value', '')}",
                 "predicate": str(cl.get("predicate") or ""),
-                "object": str(obj_val if obj_val is not None else ""),
+                "object": obj_val,
                 "status": str(cl.get("status") or ""),
                 "confidence": round(float(cl.get("confidence") or 0.0), 2),
                 "artifacts": ", ".join(aids[:4]) or "hypothesis",

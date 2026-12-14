@@ -1041,7 +1041,12 @@ def _install_default_registry() -> None:
         tool_id="tls_cert", display_name="Builtin TLS Certificate Collector",
         description="Read the peer TLS certificate from an in-scope host: SANs, issuer, validity.",
         accepted_entity_types=[EntityType.DOMAIN, EntityType.SUBDOMAIN],
-        produced_entity_types=[EntityType.SUBDOMAIN, EntityType.ORGANIZATION],
+        produced_entity_types=[
+            EntityType.SUBDOMAIN,
+            EntityType.DOMAIN,
+            EntityType.ORGANIZATION,
+            EntityType.VULNERABILITY,
+        ],
         execution_mode=ExecutionMode.PASSIVE,
         touches_target=True,
         impact_level=ImpactLevel.DIRECT_PROBE,

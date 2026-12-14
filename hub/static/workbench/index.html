@@ -231,6 +231,12 @@
                 <span class="muted">Nmap XML · Nuclei JSON/JSONL · BBOT NDJSON</span>
               </div>
               <span class="spacer"></span>
+              <select id="scan-import-scanner" class="scan-import-select" aria-label="Scanner format hint">
+                <option value="">Auto-detect</option>
+                <option value="nmap">Nmap XML</option>
+                <option value="nuclei">Nuclei JSON/JSONL</option>
+                <option value="bbot">BBOT NDJSON</option>
+              </select>
               <input id="scan-import-file" type="file" accept=".xml,.jsonl,.json,.ndjson" aria-label="Select scanner output file">
               <label class="graph-toggle" for="scan-import-strict">
                 <input id="scan-import-strict" type="checkbox"> Strict RoE Scope

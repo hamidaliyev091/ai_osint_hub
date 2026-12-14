@@ -78,6 +78,9 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         server = str(headers.get("x-powered-by") or "").strip()
     content_type = str(data.get("content_type") or headers.get("content-type") or "").strip()
     title = str(data.get("title") or "").strip()
+    https_error = str(data.get("https_error") or "").strip()
+    if https_error:
+        warnings.append(f"HTTPS failed before HTTP fallback: {https_error[:160]}")
 
     evidence = _evidence_fragment(
         headers, ("server", "content-type", "x-powered-by", "strict-transport-security")
@@ -93,12 +96,22 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             host = (urlsplit(url).hostname or "").lower()
         except ValueError:
             host = ""
+        url_meta: dict[str, object] = {
+            "status_code": status_code,
+            "content_type": content_type,
+            "title": title,
+        }
+        url_attrs: dict[str, object] = {"status_code": status_code}
+        if https_error:
+            url_meta["https_fallback"] = True
+            url_meta["https_error"] = https_error[:240]
+            url_attrs["tls_fallback_error"] = https_error[:240]
         entities.append(EntityCandidate(
             type=EntityType.URL,
             value=url,
             confidence=0.90,
-            metadata={"status_code": status_code, "content_type": content_type, "title": title},
-            attributes={"status_code": status_code},
+            metadata=url_meta,
+            attributes=url_attrs,
             evidence=url_evidence[:MAX_EVIDENCE],
         ))
     if server:
