@@ -142,7 +142,26 @@ def create_app(
     return app
 
 
-app = create_app()
+_DEFAULT_APP: Optional[FastAPI] = None
+_DEFAULT_APP_HOME: Optional[str] = None
+
+
+def _get_default_app() -> FastAPI:
+    """Lazily build the default ASGI app so importing ``hub.web`` has zero disk side effects."""
+    global _DEFAULT_APP, _DEFAULT_APP_HOME
+    from hub.erkg.store import default_home
+
+    current_home = str(default_home())
+    if _DEFAULT_APP is None or _DEFAULT_APP_HOME != current_home:
+        _DEFAULT_APP = create_app()
+        _DEFAULT_APP_HOME = current_home
+    return _DEFAULT_APP
+
+
+def __getattr__(name: str) -> Any:
+    if name == "app":
+        return _get_default_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def run(host: str = "127.0.0.1", port: int = 8000) -> None:
@@ -177,7 +196,7 @@ __all__ = [
     "WORKBENCH_HTML",
     "_probe_stream_state",
     "_stream_deadline_seconds",
-    "app",
+    "app",  # noqa: F822 - lazily resolved via __getattr__
     "build_investigation_payload",
     "build_workbench_graph",
     "create_app",

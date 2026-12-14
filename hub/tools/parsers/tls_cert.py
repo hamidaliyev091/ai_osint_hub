@@ -50,13 +50,16 @@ def _as_mapping(value: object) -> dict[str, str]:
     return mapping
 
 
-def _organization(issuer: dict[str, str], subject: dict[str, str]) -> str:
-    for source in (issuer, subject):
-        for key in _ORG_KEYS:
-            value = source.get(key)
-            if value and str(value).strip():
-                return str(value).strip()
+def _extract_org(mapping: dict[str, str]) -> str:
+    for key in _ORG_KEYS:
+        value = mapping.get(key)
+        if value and str(value).strip():
+            return str(value).strip()
     return ""
+
+
+def _organization(issuer: dict[str, str], subject: dict[str, str]) -> str:
+    return _extract_org(issuer) or _extract_org(subject)
 
 
 def _clean_san(value: str) -> tuple[str, bool]:
@@ -92,8 +95,14 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
     not_after = str(data.get("notAfter") or "").strip()
     valid_window = (f"notBefore={not_before}; notAfter={not_after}"
                     if not_before or not_after else "")
-    organization = _organization(issuer, subject)
+    issuer_org = _extract_org(issuer)
+    subject_org = _extract_org(subject)
+    organization = issuer_org or subject_org
+    is_third_party_issuer = bool(
+        issuer_org and (not subject_org or issuer_org.lower() != subject_org.lower())
+    )
     key_bits = data.get("key_bits")
+    key_bits_int = key_bits if (isinstance(key_bits, int) and not isinstance(key_bits, bool) and key_bits > 0) else None
     key_type = str(data.get("key_type") or "").strip()
     sig_algorithm = str(data.get("sig_algorithm") or "").strip()
     fps = data.get("fingerprints") if isinstance(data.get("fingerprints"), dict) else {}
@@ -107,8 +116,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         host_attrs["tls_not_before"] = not_before
     if not_after:
         host_attrs["tls_not_after"] = not_after
-    if isinstance(key_bits, int) and key_bits > 0:
-        host_attrs["tls_key_bits"] = key_bits
+    if key_bits_int is not None:
+        host_attrs["tls_key_bits"] = key_bits_int
     if key_type:
         host_attrs["tls_key_type"] = key_type
     if sig_algorithm:
@@ -157,8 +166,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                     meta["tls_sha256"] = tls_sha256
                 if sig_algorithm:
                     meta["sig_algorithm"] = sig_algorithm
-                if isinstance(key_bits, int) and key_bits > 0:
-                    meta["key_bits"] = key_bits
+                if key_bits_int is not None:
+                    meta["key_bits"] = key_bits_int
             cand = EntityCandidate(
                 type=EntityType.SUBDOMAIN,
                 value=san_host,
@@ -198,8 +207,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 host_meta["tls_sha256"] = tls_sha256
             if sig_algorithm:
                 host_meta["sig_algorithm"] = sig_algorithm
-            if isinstance(key_bits, int) and key_bits > 0:
-                host_meta["key_bits"] = key_bits
+            if key_bits_int is not None:
+                host_meta["key_bits"] = key_bits_int
             entities.append(EntityCandidate(
                 type=host_type,
                 value=host,
@@ -221,9 +230,12 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             "not_before": not_before,
             "not_after": not_after,
             "verified": verified,
-            "pivotable": False,
-            "org_role": "tls_issuer",
         }
+        if is_third_party_issuer:
+            org_meta["pivotable"] = False
+            org_meta["org_role"] = "tls_issuer"
+        elif subject_org:
+            org_meta["org_role"] = "tls_self_signed_subject" if issuer_org else "tls_subject"
         if verify_error:
             org_meta["verification_error"] = verify_error
         entities.append(EntityCandidate(

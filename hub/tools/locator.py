@@ -100,7 +100,9 @@ def home_bin() -> Path:
     override = os.environ.get(MANAGED_BIN_ENV)
     if override:
         return Path(override).expanduser().resolve()
-    return (Path.home() / ".ai_osint_hub" / "bin").resolve()
+    from hub.erkg.store import default_home
+
+    return (default_home() / "bin").resolve()
 
 
 def managed_venv_bin() -> Path:
@@ -153,7 +155,11 @@ def ensure_managed_dirs() -> list[Path]:
 # ════════════════════════════════════════════════════════════════════════
 
 def _disk_cache_path() -> Path:
-    return home_bin().parent / "toolchain_cache.json"
+    if os.environ.get(MANAGED_BIN_ENV):
+        return home_bin().parent / "toolchain_cache.json"
+    from hub.erkg.store import default_home
+
+    return (default_home() / "toolchain_cache.json").resolve()
 
 
 def load_disk_cache(*, force: bool = False) -> dict[str, Any]:
@@ -523,6 +529,12 @@ def _resolve_host_path(tool_id: str, binary: str) -> Optional[ResolvedTool]:
         existing_dirs = [str(d) for d in win_candidates if d.is_dir()]
         if existing_dirs:
             path = shutil.which(binary, path=os.pathsep.join(existing_dirs))
+    if not path and not os.environ.get(MANAGED_BIN_ENV):
+        # Read-only lookup for host-provisioned binaries in ~/.ai_osint_hub/bin
+        # when AI_OSINT_HUB_HOME points to an isolated state dir (never writes).
+        default_user_bin = (Path.home() / ".ai_osint_hub" / "bin").resolve()
+        if default_user_bin != home_bin() and default_user_bin.is_dir():
+            path = shutil.which(binary, path=str(default_user_bin))
     if not path:
         return None
     suffix = Path(path).suffix.lower()

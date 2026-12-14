@@ -151,12 +151,15 @@ class IngestionPipeline:
         hasher = hashlib.sha256()
         prefix_buf = bytearray()
         total_bytes = 0
+        has_non_ws = False
 
         with tempfile.SpooledTemporaryFile(max_size=_SPOOL_THRESHOLD_BYTES, mode="w+b") as spool:
             while True:
                 chunk = stream.read(_CHUNK_BYTES)
                 if not chunk:
                     break
+                if not has_non_ws and chunk.strip():
+                    has_non_ws = True
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
                     raise StreamSizeLimitError(f"Upload stream exceeded {max_bytes} byte limit")
@@ -185,7 +188,7 @@ class IngestionPipeline:
             if fmt == SniffedFormat.UNKNOWN:
                 if hint == "nuclei":
                     fmt = SniffedFormat.NUCLEI_JSONL
-                elif hint == "bbot" and total_bytes == 0:
+                elif hint == "bbot" and not has_non_ws:
                     fmt = SniffedFormat.BBOT_JSONL
                 else:
                     raise UnsupportedFormatError(

@@ -364,6 +364,29 @@ def test_lf22_tls_metadata_expired_vuln_and_zero_false_weak_hash() -> None:
         for e in weak_parsed.entities
     )
 
+    # Self-signed cert where subject O == issuer O keeps target org pivotable (not tls_issuer),
+    # and malformed bool key_bits is ignored.
+    self_signed_stdout = json.dumps(
+        {
+            "host": "intranet.acme.example",
+            "version": "TLSv1.3",
+            "verified": False,
+            "expired": False,
+            "key_bits": True,
+            "sig_algorithm": "sha256WithRSAEncryption",
+            "subject": {"commonName": "intranet.acme.example", "organizationName": "Acme Internal Corp"},
+            "issuer": {"commonName": "intranet.acme.example", "organizationName": "Acme Internal Corp"},
+            "subjectAltName": [["DNS", "intranet.acme.example"]],
+        }
+    )
+    ss_parsed = tls_parser.parse(self_signed_stdout, "intranet.acme.example")
+    ss_org = next(e for e in ss_parsed.entities if e.type == EntityType.ORGANIZATION)
+    assert ss_org.value == "Acme Internal Corp"
+    assert ss_org.metadata.get("pivotable") is not False
+    assert ss_org.metadata.get("org_role") != "tls_issuer"
+    ss_host = next(e for e in ss_parsed.entities if e.value == "intranet.acme.example")
+    assert "tls_key_bits" not in ss_host.attributes
+
 
 def test_lf23_http_headers_https_fallback_warning(monkeypatch: pytest.MonkeyPatch) -> None:
     """LF-23: http_headers surfaces https_error when https:// fails before falling back to http://."""
@@ -447,6 +470,36 @@ def test_lf24_zero_byte_nuclei_ingest_and_ui_selector(tmp_path: Path, monkeypatc
         scanner_hint="nuclei",
     )
     assert res_replay["idempotent_replay"] is True
+
+    # Whitespace-only non-empty BBOT and Nuclei streams succeed cleanly with warnings
+    res_bbot_ws = svc.ingest_case_scan(
+        cid,
+        b"   \r\n\t ",
+        filename="live_scanme_bbot.ndjson",
+        scanner_hint=None,
+    )
+    assert res_bbot_ws["scanner"] == "bbot"
+    assert res_bbot_ws["parsed_records"] == 0
+    assert any("0 events" in w for w in res_bbot_ws["warnings"])
+
+    res_bbot_hint_ws = svc.ingest_case_scan(
+        cid,
+        b"\n  \n",
+        filename="empty_scan.txt",
+        scanner_hint="bbot",
+    )
+    assert res_bbot_hint_ws["scanner"] == "bbot"
+    assert res_bbot_hint_ws["parsed_records"] == 0
+
+    res_nuclei_ws = svc.ingest_case_scan(
+        cid,
+        b"  \n ",
+        filename="live_scanme_nuclei_ws.jsonl",
+        scanner_hint=None,
+    )
+    assert res_nuclei_ws["scanner"] == "nuclei"
+    assert res_nuclei_ws["parsed_records"] == 0
+    assert any("0 findings" in w for w in res_nuclei_ws["warnings"])
 
     with pytest.raises(UnsupportedFormatError):
         svc.ingest_case_scan(cid, b"garbage random bytes", filename="bad.jsonl", scanner_hint=None)
@@ -623,3 +676,65 @@ def test_lf27_org_paren_normalization_and_tool_stat_gap() -> None:
     root = Path(__file__).resolve().parents[1]
     css = (root / "hub" / "static" / "workbench" / "styles.css").read_text(encoding="utf-8")
     assert "gap: 8px;" in css
+
+
+def test_lf28_strict_ai_osint_hub_home_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LF-28: locator/doctor/hub.web honor AI_OSINT_HUB_HOME and never touch ~/.ai_osint_hub/."""
+    import importlib
+    import os
+    import subprocess
+    import sys
+
+    from fastapi import FastAPI
+
+    from hub.toolchain import doctor
+    from hub.tools import locator
+
+    fake_home = tmp_path / "mock_user_home"
+    fake_home.mkdir()
+    isolated_hub = tmp_path / "isolated_hub_home"
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(isolated_hub))
+    monkeypatch.delenv(locator.MANAGED_BIN_ENV, raising=False)
+    monkeypatch.setenv("AI_OSINT_HUB_DISK_CACHE", "1")
+    monkeypatch.setenv(locator.WSL_ENV, "0")
+
+    assert locator.home_bin() == (isolated_hub / "bin").resolve()
+    assert locator._disk_cache_path() == (isolated_hub / "toolchain_cache.json").resolve()
+
+    locator.reset_cache()
+    locator.save_disk_cache({"probe": {"checked_at": 1.0}})
+    assert (isolated_hub / "toolchain_cache.json").is_file()
+    assert not (fake_home / ".ai_osint_hub").exists()
+
+    report = doctor.run_doctor(smoke=False)
+    assert report["total"] >= 40
+    assert not (fake_home / ".ai_osint_hub").exists()
+    locator.reset_cache()
+
+    # Subprocess import of hub.web must create ZERO files under fake_home OR isolated_hub
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
+    env["AI_OSINT_HUB_HOME"] = str(tmp_path / "sub_hub_home")
+    env.pop(locator.MANAGED_BIN_ENV, None)
+    proc = subprocess.run(
+        [sys.executable, "-c", "import hub.web; assert 'app' in hub.web.__all__"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    assert not (fake_home / ".ai_osint_hub").exists()
+    assert not (tmp_path / "sub_hub_home").exists()
+
+    # Accessing lazy hub.web.app works for ASGI/uvicorn and stays inside isolated_hub
+    import hub.web as hub_web
+
+    importlib.reload(hub_web)
+    lazy_app = hub_web.app
+    assert isinstance(lazy_app, FastAPI)
+    assert (isolated_hub / "investigations" / "engagements.sqlite3").is_file()
+    assert not (fake_home / ".ai_osint_hub").exists()

@@ -374,6 +374,11 @@ def parse_bbot_stream(
             continue
 
     zero_warning = len(assets) == 0 and len(services) == 0 and len(findings) == 0
+    warnings = list(stats.warnings)
+    if zero_warning and not any("0 findings" in w or "0 events" in w for w in warnings):
+        warnings.append(
+            "BBOT output yielded 0 events; an empty BBOT stream does not prove scan completion"
+        )
     metadata = ParsedScanMetadata(
         scanner=ScannerKind.BBOT,
         scanner_version=scanner_version,
@@ -383,7 +388,7 @@ def parse_bbot_stream(
         banner_lines_skipped=stats.banner_lines_skipped,
         oversized_lines_skipped=stats.oversized_lines_skipped,
         zero_findings_warning=zero_warning,
-        warnings=list(stats.warnings),
+        warnings=warnings,
     )
     return metadata, assets, services, findings
 

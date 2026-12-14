@@ -135,15 +135,13 @@ def _resolve_sniffed_format(
     if fmt == SniffedFormat.UNKNOWN_XML:
         raise UnsupportedFormatError("Unrecognized XML payload (expected Nmap XML)")
     if fmt == SniffedFormat.UNKNOWN:
+        is_blank = len(raw_bytes.strip()) == 0
         if hint == "nuclei":
             return SniffedFormat.NUCLEI_JSONL
-        if hint == "bbot" and len(raw_bytes) == 0:
+        if hint == "bbot" and is_blank:
             return SniffedFormat.BBOT_JSONL
-        if not hint and ext in (".jsonl", ".ndjson"):
-            if "bbot" in fname_lower and len(raw_bytes) == 0:
-                return SniffedFormat.BBOT_JSONL
-            if len(raw_bytes.strip()) == 0:
-                return SniffedFormat.NUCLEI_JSONL
+        if not hint and ext in (".jsonl", ".ndjson") and is_blank:
+            return SniffedFormat.BBOT_JSONL if "bbot" in fname_lower else SniffedFormat.NUCLEI_JSONL
         raise UnsupportedFormatError("Unsupported or unrecognized scanner artifact content")
     if hint:
         if hint == "nmap" and fmt != SniffedFormat.NMAP_XML:
