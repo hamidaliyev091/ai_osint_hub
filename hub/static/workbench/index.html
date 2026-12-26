@@ -163,12 +163,12 @@
               <button id="run-diff-btn" class="secondary compact" type="button">Diff</button>
             </div>
             <div class="row" style="margin-top:8px">
-              <button id="export-bundle-btn" class="secondary compact" type="button" title="Export portable .osintcase.zip">Export .osintcase.zip</button>
+              <button id="export-bundle-btn" class="secondary compact" type="button">Export unsigned archive</button>
               <label class="graph-toggle" style="font-size:11px">
-                <input id="export-redact-pii" type="checkbox"> Redact PII
+                <input id="export-redact-pii" type="checkbox" checked> Redact PII in archive
               </label>
               <label class="graph-toggle" style="font-size:11px">
-                <input id="export-keep-stripped-media" type="checkbox"> Keep stripped media
+                <input id="export-keep-stripped-media" type="checkbox"> Include stripped media in redacted archive
               </label>
             </div>
             <div class="row" style="margin-top:6px">
@@ -220,7 +220,7 @@
                 <div class="checklist-item" data-step="1"><span class="mono">[ ]</span> 1. Load Interactive Demo Case or launch a new investigation</div>
                 <div class="checklist-item" data-step="2"><span class="mono">[ ]</span> 2. Inspect entities, accounts, or perceptual-hash avatar matches</div>
                 <div class="checklist-item" data-step="3"><span class="mono">[ ]</span> 3. Press Ctrl/Cmd+K to jump between entities, pivots, and contradictions</div>
-                <div class="checklist-item" data-step="4"><span class="mono">[ ]</span> 4. Export an evidence-cited Dossier (Markdown/HTML/PDF) or .osintcase.zip</div>
+                <div class="checklist-item" data-step="downloadStarted"><span class="mono">[ ]</span> 4. Start a report or unsigned archive download</div>
               </div>
             </div>
           </div>
@@ -340,10 +340,11 @@
 
       <div id="tab-dossier" class="tab-panel">
         <div class="dl-row">
+          <label class="graph-toggle"><input id="report-redact-pii" type="checkbox" checked> Redact PII in report and preview</label>
           <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
           <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
           <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
-          <button id="dossier-export-bundle" class="secondary compact" type="button">Export .osintcase.zip</button>
+          <button id="dossier-export-bundle" class="secondary compact" type="button">Export unsigned archive…</button>
           <span class="spacer"></span>
           <div class="seg-toggle" role="group" aria-label="Dossier view mode">
             <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
@@ -394,7 +395,7 @@
         <dl>
           <dt>SHA-256</dt><dd id="artifact-sha">—</dd>
           <dt>Source tool</dt><dd id="artifact-tool">—</dd>
-          <dt>Confidence</dt><dd id="artifact-confidence">—</dd>
+          <dt>Artifact confidence</dt><dd id="artifact-confidence">—</dd>
           <dt>Evidence snippet</dt><dd><pre id="artifact-snippet">Select a graph node, overview card, or visual asset to inspect its cited evidence artifact.</pre></dd>
         </dl>
         <div id="inspector-quarantine"></div>

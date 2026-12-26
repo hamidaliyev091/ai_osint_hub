@@ -26,7 +26,7 @@ from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.investigation.engine import EngineError, InvestigationEngine
 from hub.models import EpistemicStatus, utc_now
-from hub.reporting import EEUnavailableError, build_dossier, write_report
+from hub.reporting import EEUnavailableError, build_dossier, review_counts, write_report
 from hub.tools import capabilities as cap_registry
 
 REFLECTION_NOTE = (
@@ -945,7 +945,9 @@ class InvestigationService:
                 "filename": filename,
                 "media_url": media_url,
                 "source_url": source_url,
-                "analyst_links": build_analyst_reverse_links(source_url),
+                "analyst_links": (
+                    {} if meta.get("synthetic") is True else build_analyst_reverse_links(source_url)
+                ),
                 "source_label": str(meta.get("source_label") or meta.get("source_tool") or "media"),
                 "sha256": eff_sha,
                 "phash": eff_phash,
@@ -1333,14 +1335,17 @@ class InvestigationService:
                 if cl.object_id:
                     claims_by_obj.setdefault(cl.object_id, []).append(cl)
 
-            def _best_claim_info(eid: str) -> tuple[str, float, list[str], list[str]]:
+            def _best_claim_info(eid: str) -> dict[str, Any]:
                 related = claims_by_subj.get(eid, []) + claims_by_obj.get(eid, [])
-                if not related:
-                    return EpistemicStatus.SINGLE_SOURCE_LEAD.value, 0.5, [], []
-                best = max(related, key=lambda c: (status_rank(c.status), c.confidence))
-                sources = sorted({s for c in related for s in c.independent_sources})
-                art_ids = sorted({a for c in related for a in c.artifact_ids})
-                return best.status.value, round(best.confidence, 3), sources, art_ids
+                best = max(related, key=lambda c: (status_rank(c.status), c.confidence), default=None)
+                return {
+                    "claim_id": best.claim_id if best else None,
+                    "claim_predicate": best.predicate if best else None,
+                    "status": best.status.value if best else EpistemicStatus.SINGLE_SOURCE_LEAD.value,
+                    "confidence": round(best.confidence, 3) if best else 0.5,
+                    "source_tools": sorted(best.independent_sources) if best else [],
+                    "artifact_ids": list(best.artifact_ids) if best else [],
+                }
 
             seed_set = set(investigation.seed_entity_ids)
             persons = [e for e in entities if e.type == EntityType.PERSON]
@@ -1365,7 +1370,8 @@ class InvestigationService:
 
             subject: dict[str, Any] = {}
             if primary_ent is not None:
-                st, conf, srcs, _ = _best_claim_info(primary_ent.entity_id)
+                claim_info = _best_claim_info(primary_ent.entity_id)
+                related = claims_by_subj.get(primary_ent.entity_id, []) + claims_by_obj.get(primary_ent.entity_id, [])
                 locs: list[str] = []
                 orgs: list[str] = []
                 for cl in claims_by_subj.get(primary_ent.entity_id, []):
@@ -1390,12 +1396,12 @@ class InvestigationService:
                     "type": primary_ent.type.value,
                     "name": primary_ent.display_value,
                     "canonical_value": primary_ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **claim_info,
+                    "claim_source_tools": claim_info["source_tools"],
+                    "source_tools": sorted({source for claim in related for source in claim.independent_sources}),
                     "aliases": primary_ent.aliases[:10],
                     "locations": locs,
                     "organizations": orgs,
-                    "source_tools": srcs,
                     "avatar_url": avatar_item.get("media_url", "") if avatar_item else "",
                     "avatar_source_url": avatar_item.get("source_url", "") if avatar_item else "",
                 }
@@ -1415,18 +1421,15 @@ class InvestigationService:
                 seen_account_urls.add(key)
                 platform = str(meta.get("site") or meta.get("platform") or (ent.canonical_value.split("/", 1)[0] if "/" in ent.canonical_value else "social"))
                 handle = str(meta.get("username") or meta.get("handle") or (ent.canonical_value.split("/", 1)[-1] if "/" in ent.canonical_value else ""))
-                st, conf, srcs, art_ids = _best_claim_info(ent.entity_id)
+                claim_info = _best_claim_info(ent.entity_id)
                 accounts.append({
                     "entity_id": ent.entity_id,
                     "platform": platform,
                     "handle": handle,
                     "url": url,
                     "canonical_value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
-                    "source_tools": srcs,
-                    "artifact_ids": art_ids,
-                    "is_hypothesis": st == EpistemicStatus.HYPOTHESIS.value,
+                    **claim_info,
+                    "is_hypothesis": claim_info["status"] == EpistemicStatus.HYPOTHESIS.value,
                 })
             accounts.sort(key=lambda a: (-a["confidence"], a["platform"], a["handle"]))
 
@@ -1435,15 +1438,12 @@ class InvestigationService:
                 if ent.type != EntityType.EMAIL:
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 emails.append({
                     "entity_id": ent.entity_id,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "is_noreply": bool(meta.get("is_noreply")),
                     "provider_infrastructure": bool(meta.get("provider_infrastructure")),
-                    "source_tools": srcs,
                 })
             emails.sort(key=lambda e: (e["is_noreply"], -e["confidence"], e["value"]))
 
@@ -1451,7 +1451,6 @@ class InvestigationService:
             for ent in entities:
                 if ent.type != EntityType.PHONE:
                     continue
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 carrier = ""
                 phone_loc = ""
                 valid: Optional[bool] = None
@@ -1465,12 +1464,10 @@ class InvestigationService:
                 phones.append({
                     "entity_id": ent.entity_id,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "carrier": carrier,
                     "location": phone_loc,
                     "valid": valid,
-                    "source_tools": srcs,
                 })
 
             domains: list[dict[str, Any]] = []
@@ -1478,7 +1475,6 @@ class InvestigationService:
                 if ent.type not in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 ips = [
                     entity_map[cl.object_id].canonical_value
                     for cl in claims_by_subj.get(ent.entity_id, [])
@@ -1488,11 +1484,9 @@ class InvestigationService:
                     "entity_id": ent.entity_id,
                     "type": ent.type.value,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "provider_infrastructure": bool(meta.get("provider_infrastructure")),
                     "ips": sorted(set(ips)),
-                    "source_tools": srcs,
                 })
             domains.sort(key=lambda d: (d["provider_infrastructure"], -d["confidence"], d["value"]))
 
@@ -1501,7 +1495,6 @@ class InvestigationService:
                 if ent.type != EntityType.REPOSITORY:
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 repo_url = _canonical_repo_url(ent.canonical_value, meta)
                 repos.append({
                     "entity_id": ent.entity_id,
@@ -1510,9 +1503,7 @@ class InvestigationService:
                     "url": repo_url,
                     "language": str(meta.get("language") or ""),
                     "fork": bool(meta.get("fork")),
-                    "status": st,
-                    "confidence": conf,
-                    "source_tools": srcs,
+                    **_best_claim_info(ent.entity_id),
                 })
             repos.sort(key=lambda r: (-r["confidence"], r["full_name"]))
 
@@ -1526,6 +1517,7 @@ class InvestigationService:
                     "detail": f"Entity {subj_ent.display_value if subj_ent else con.subject_id}: {con.claim_a} vs {con.claim_b}",
                     "entity_id": con.subject_id,
                     "claim_id": con.claim_a,
+                    "resolved": con.resolved,
                 })
             for ent in entities:
                 if ent.type == EntityType.BREACH_RECORD:
@@ -1577,6 +1569,7 @@ class InvestigationService:
                 "repos": len(repos),
                 "visuals": len(visual_items),
                 "contradictions": len(contradictions),
+                **review_counts(claims, contradictions),
                 "alerts": len(alerts),
                 "artifacts": len(artifacts),
             }

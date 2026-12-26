@@ -286,6 +286,10 @@
   }
 
   function clearLockedWorkbenchViews() {
+    dossierRequest += 1;
+    byId("report-redact-pii").checked = true;
+    byId("export-redact-pii").checked = true;
+    byId("export-keep-stripped-media").checked = false;
     state.analytics = null;
     state.toolsData = null;
     state.findings = [];
@@ -474,6 +478,7 @@
   }
 
   function downloadAuthenticated(url, fallbackName) {
+    var caseId = state.targetId;
     var usedTok = getAuthToken();
     return fetch(url, { headers: authHeaders() }).then(function (resp) {
       if (resp.status === 401) {
@@ -490,6 +495,7 @@
         return { blob: blob, filename: filename };
       });
     }).then(function (item) {
+      if (!caseId || caseId !== state.targetId || usedTok !== getAuthToken()) { return; }
       var objUrl = window.URL.createObjectURL(item.blob);
       var link = document.createElement("a");
       link.setAttribute("href", objUrl);
@@ -497,6 +503,7 @@
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      markChecklistStep("downloadStarted");
       window.setTimeout(function () {
         try { window.URL.revokeObjectURL(objUrl); } catch (e) { /* ignore */ }
       }, 1500);
@@ -748,8 +755,8 @@
 
   function summarize(payload) {
     var stats = payload.stats || {};
-    return "entities " + (stats.entities || 0) + " · claims " + (stats.claims || 0) +
-      " · artifacts " + (stats.artifacts || 0) + " · contradictions " + (stats.contradictions || 0);
+    return "entities " + (stats.entities || 0) + " · stored claims " + (stats.claims || 0) +
+      " · artifacts " + (stats.artifacts || 0) + " · stored conflicts " + (stats.contradictions || 0);
   }
 
   function refreshState() {
@@ -948,11 +955,8 @@
     var meta = make("div", "hero-meta");
     var titleRow = make("div", "row");
     titleRow.appendChild(make("h2", "hero-name", subj.name || ov.target_id));
-    titleRow.appendChild(make("span", "badge " + String(subj.status || ""), subj.status || "LEAD"));
-    if (subj.confidence !== undefined && subj.confidence !== null) {
-      titleRow.appendChild(make("span", "muted mono", "conf " + Number(subj.confidence || 0).toFixed(2)));
-    }
     meta.appendChild(titleRow);
+    if (ov.run_status) { meta.appendChild(make("div", "muted", "Run status: " + ov.run_status)); }
     if (ov.raw_input) {
       meta.appendChild(make("div", "muted", String(ov.raw_input).slice(0, 220)));
     }
@@ -992,13 +996,15 @@
     [
       ["Entities", counts.entities || 0],
       ["Accounts", counts.accounts !== undefined ? counts.accounts : (ov.accounts || []).length],
-      ["Claims", counts.claims || 0],
+      ["Stored claims", counts.stored_claim_count],
+      ["Reportable claims", counts.reportable_claim_count],
       ["Artifacts", counts.artifacts || 0],
-      ["Contradictions", counts.contradictions || 0],
+      ["Open conflicts", counts.open_conflict_count],
+      ["Claims in open conflicts", counts.open_conflict_claim_count],
       ["Visuals", counts.visuals !== undefined ? counts.visuals : (ov.visuals_preview || []).length]
     ].forEach(function (pair) {
       var tile = make("div", "kpi-tile");
-      tile.appendChild(make("b", "mono", String(pair[1])));
+      tile.appendChild(make("b", "mono", pair[1] === undefined ? "—" : String(pair[1])));
       tile.appendChild(make("span", "", pair[0]));
       kpi.appendChild(tile);
     });
@@ -1012,15 +1018,15 @@
     var alerts = ov.alerts || [];
     if (alerts.length) {
       var alertSec = make("section", "ov-section");
-      alertSec.appendChild(make("h3", "", "Key Alerts & Contradictions (" + alerts.length + ")"));
+      alertSec.appendChild(make("h3", "", "Case alerts (" + alerts.length + ")"));
       var alertGrid = make("div", "cards-grid");
       alerts.slice(0, 6).forEach(function (al) {
-        var isWarn = (al.severity === "high" || al.severity === "warning");
+        var isWarn = !al.resolved && (al.severity === "high" || al.severity === "warning");
         var card = make("div", "alert-card" + (isWarn ? "" : " info"));
         var top = make("div", "row");
         top.appendChild(make("span", "badge " + (isWarn ? "CONTRADICTED" : "HYPOTHESIS"),
           String(al.kind || "alert").toUpperCase()));
-        top.appendChild(make("strong", "", String(al.title || "")));
+        top.appendChild(make("strong", "", String(al.title || "") + (al.resolved ? " (resolved)" : "")));
         card.appendChild(top);
         if (al.detail) {
           var det = make("div", "muted", String(al.detail));
@@ -1051,7 +1057,7 @@
 
     var accounts = ov.accounts || [];
     var accSec = make("section", "ov-section");
-    accSec.appendChild(make("h3", "", "Verified & Discovered Accounts (" + accounts.length + ")"));
+    accSec.appendChild(make("h3", "", "Discovered Accounts (" + accounts.length + ")"));
     if (!accounts.length) {
       accSec.appendChild(make("p", "muted", "No social accounts or usernames discovered yet."));
     } else {
@@ -1061,8 +1067,6 @@
         card.addEventListener("click", function () { inspectEntityById(acc.entity_id); });
         var top = make("div", "row");
         top.appendChild(make("span", "badge", String(acc.platform || acc.type || "account").toUpperCase()));
-        top.appendChild(make("span", "spacer"));
-        top.appendChild(make("span", "badge " + String(acc.status || ""), acc.status || ""));
         card.appendChild(top);
         card.appendChild(make("strong", "mono", acc.handle || acc.display_value || acc.value || acc.canonical_value || ""));
         var safeUrl = acc.url ? isSafeHref(acc.url) : null;
@@ -1091,8 +1095,6 @@
         card.addEventListener("click", function () { inspectEntityById(item.entity_id); });
         var top = make("div", "row");
         top.appendChild(make("span", "badge", String(item.type || title).toUpperCase()));
-        top.appendChild(make("span", "spacer"));
-        top.appendChild(make("span", "badge " + String(item.status || ""), item.status || ""));
         card.appendChild(top);
         card.appendChild(make("div", "mono", item.full_name || item.display_value || item.value || item.canonical_value || ""));
         if (item.language) {
@@ -1962,7 +1964,7 @@
         cBox.appendChild(make("div", "muted", "Contradictions (" + matched.length + ")"));
         matched.forEach(function (c) {
           var row = make("div", "claim-line");
-          row.appendChild(make("span", "badge CONTRADICTED", "CONTRADICTED"));
+          row.appendChild(make("span", c.resolved ? "badge" : "badge CONTRADICTED", c.resolved ? "Resolved" : "Open"));
           row.appendChild(make("span", "", " " + String(c.predicate || "")));
           cBox.appendChild(row);
         });
@@ -1994,6 +1996,10 @@
       line.appendChild(status);
       line.appendChild(make("span", "muted",
         " " + Number(claim.confidence || 0).toFixed(2)));
+      var citationIds = claim.artifact_ids || [];
+      if (citationIds.length) {
+        line.appendChild(make("div", "mono muted", "Citations: " + citationIds.join(", ")));
+      }
       container.appendChild(line);
     });
   }
@@ -2007,7 +2013,7 @@
     if (srcBtn) { srcBtn.disabled = false; }
     if (dstBtn) { dstBtn.disabled = !state.pathSourceId || state.pathSourceId === node.id; }
     var claims = node.claims || [];
-    renderInspector(node.type + ": " + node.value, node.status,
+    renderInspector(node.type + ": " + node.value, null,
       firstArtifact(claims, payload), claims, node.id, payload);
     markChecklistStep(2);
   }
@@ -2814,10 +2820,20 @@
     if (btnRaw) { btnRaw.classList.toggle("active", isRaw); }
   }
 
+  var dossierRequest = 0;
+  function reportUrl(format) {
+    return "/api/investigations/" + encodeURIComponent(state.targetId) +
+      "/report?format=" + format + "&redact_pii=" + byId("report-redact-pii").checked;
+  }
+
   function fetchDossier() {
     if (!state.targetId) { return Promise.resolve(); }
+    var request = ++dossierRequest;
+    var url = reportUrl("md");
     var usedTok = getAuthToken();
-    return fetch("/api/investigations/" + encodeURIComponent(state.targetId) + "/report?format=md", {
+    setText("dossier-text", "");
+    setText("dossier-rendered", "Loading report…");
+    return fetch(url, {
       headers: authHeaders()
     })
       .catch(function (err) {
@@ -2837,11 +2853,15 @@
         });
       })
       .then(function (text) {
+        if (request !== dossierRequest || url !== reportUrl("md") || usedTok !== getAuthToken()) { return; }
         setText("dossier-text", text);
         renderMarkdownSafe(text, byId("dossier-rendered"));
         clearError();
+        return true;
       })
       .catch(function (err) {
+        if (request !== dossierRequest || url !== reportUrl("md") || usedTok !== getAuthToken()) { return; }
+        setText("dossier-rendered", "Report unavailable. Reopen Dossier to retry.");
         if (isTransientNetworkError(err)) { return; }
         showError(err);
       });
@@ -2852,8 +2872,7 @@
       var link = byId("download-" + format);
       if (!link) { return; }
       if (!state.targetId) { link.setAttribute("href", "#"); return; }
-      link.setAttribute("href", "/api/investigations/" +
-        encodeURIComponent(state.targetId) + "/report?format=" + format);
+      link.setAttribute("href", reportUrl(format));
       link.setAttribute("download", "dossier-" + state.targetId + "." + format);
     });
   }
@@ -3149,22 +3168,16 @@
     var redactEl = byId("export-redact-pii");
     var redact = !!(redactEl && redactEl.checked);
     var keepMediaEl = byId("export-keep-stripped-media");
-    var keepMedia = !!(keepMediaEl && keepMediaEl.checked);
+    var keepMedia = redact && !!(keepMediaEl && keepMediaEl.checked);
+    var privacy = redact
+      ? "PII redaction enabled. " + (keepMedia ? "Stripped media included." : "Media omitted.")
+      : "PII redaction off. Original media may be included.";
+    if (!window.confirm("Download unsigned .osintcase.zip?\n" + privacy +
+        "\nReport settings are separate. Change archive options under Bundles & Case Diff.")) { return; }
     var url = "/api/investigations/" + encodeURIComponent(state.targetId) +
       "/bundle?redact_pii=" + (redact ? "true" : "false") +
       "&keep_stripped_media=" + (keepMedia ? "true" : "false");
-    if (getAuthToken()) {
-      downloadAuthenticated(url, state.targetId + ".osintcase.zip");
-      markChecklistStep(4);
-      return;
-    }
-    var link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", state.targetId + ".osintcase.zip");
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    markChecklistStep(4);
+    return downloadAuthenticated(url, state.targetId + ".osintcase.zip");
   }
 
   function arrayBufferToBase64(buffer) {
@@ -3301,13 +3314,13 @@
       { label: "Load Interactive Demo Case (Aurora Meridian)", category: "Action", run: function () { loadDemoCase(); } },
       { label: "Run Next Pivot", category: "Pivot", run: function () { runNextPivot(); } },
       { label: "Step Batch (3x Pivots)", category: "Pivot", run: function () { runBatchPivots(); } },
-      { label: "Export Case Bundle (.osintcase.zip)", category: "Bundle", run: function () { exportCaseBundle(); } },
+      { label: "Export unsigned archive (.osintcase.zip)", category: "Bundle", run: exportCaseBundle },
       { label: "Import Case Bundle (.osintcase.zip)", category: "Bundle", run: function () { var f = byId("bundle-file-input"); if (f) { f.click(); } } },
       { label: "Open Tools & Policy Matrix", category: "Tools", run: function () { openToolsModal(""); } },
       { label: "Open API Keys Vault", category: "Settings", run: function () { openApiKeys(); } },
       { label: "Open 10-Second MCP Setup", category: "MCP", run: function () { openMcpSetup(); } },
       { label: "Cycle Color Theme", category: "View", run: function () { cycleThemeMode(); } },
-      { label: "Print / Save Dossier PDF", category: "Dossier", run: function () { activateTab("dossier"); window.print(); } },
+      { label: "Print / Save Dossier PDF", category: "Dossier", run: function () { activateTab("dossier").then(function (ready) { if (ready) { window.print(); } }); } },
       { label: "Switch Tab: Overview", category: "Tab", run: function () { activateTab("overview"); } },
       { label: "Switch Tab: Visuals & Photos", category: "Tab", run: function () { activateTab("visuals"); } },
       { label: "Switch Tab: Graph", category: "Tab", run: function () { activateTab("graph"); } },
@@ -3392,7 +3405,7 @@
     }
     if (name === "overview") { fetchOverview(); }
     if (name === "visuals") { fetchVisuals(); }
-    if (name === "dossier") { fetchDossier(); markChecklistStep(4); }
+    if (name === "dossier") { return fetchDossier(); }
     if (name === "timeline") { fetchTimeline(); }
     if (name === "graph" && state.cy) { state.cy.resize(); state.cy.fit(undefined, 40); }
   }
@@ -3682,7 +3695,13 @@
     var dosModeRaw = byId("dossier-mode-raw");
     if (dosModeRaw) { dosModeRaw.addEventListener("click", function () { setDossierMode("raw"); }); }
     var dosPrint = byId("dossier-print-btn");
-    if (dosPrint) { dosPrint.addEventListener("click", function () { window.print(); }); }
+    if (dosPrint) { dosPrint.addEventListener("click", function () {
+      fetchDossier().then(function (ready) { if (ready) { window.print(); } });
+    }); }
+    byId("report-redact-pii").addEventListener("change", function () {
+      updateDownloads();
+      fetchDossier();
+    });
 
     var caseFilter = byId("case-filter");
     if (caseFilter) { caseFilter.addEventListener("input", renderCasesList); }
@@ -3817,10 +3836,8 @@
         dlLink.addEventListener("click", function (ev) {
           var href = dlLink.getAttribute("href") || "";
           if (!state.targetId || href === "#") { return; }
-          if (getAuthToken()) {
-            ev.preventDefault();
-            downloadAuthenticated(href, "dossier-" + state.targetId + "." + format);
-          }
+          ev.preventDefault();
+          downloadAuthenticated(reportUrl(format), "dossier-" + state.targetId + "." + format);
         });
       }
     });

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import socket
+import subprocess
 import sys
 import types
 import zipfile
@@ -40,7 +43,7 @@ from hub.models import (
     is_functional_predicate,
     utc_now,
 )
-from hub.reporting import build_dossier, render_html, render_markdown
+from hub.reporting import build_dossier, render_html, render_json, render_markdown
 from hub.service import InvestigationService
 from hub.toolchain.doctor import run_doctor
 from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
@@ -56,6 +59,92 @@ from hub.web import WORKBENCH_HTML, create_app
 from tests import support as support
 
 INV = "inv-v21-test"
+
+
+def test_aurora_review_counts_and_claim_citations(tmp_path):
+    svc = InvestigationService(state_root=tmp_path / "investigations")
+    svc.seed_demo()
+    overview = svc.overview(DEMO_TARGET_ID)
+    assert overview["run_status"] == "completed"
+
+    expected = {
+        "stored_claim_count": 38,
+        "reportable_claim_count": 37,
+        "open_conflict_count": 1,
+        "open_conflict_claim_count": 2,
+    }
+    assert {key: overview["counts"][key] for key in expected} == expected
+    assert overview["counts"]["claims"] == 38
+    assert overview["counts"]["contradictions"] == 1
+
+    store = svc._open_store(DEMO_TARGET_ID)
+    try:
+        dossier = build_dossier(store, DEMO_TARGET_ID)
+        summary = json.loads(render_json(dossier))["summary"]
+        assert {key: summary[key] for key in expected} == expected
+        assert (summary["total_claim_count"], summary["claim_count"], summary["contradiction_count"]) == (38, 37, 1)
+        markdown = render_markdown(dossier)
+        assert "| Stored claims | 38 |" in markdown
+        assert "| Reportable claims | 37 |" in markdown
+        assert "| Open conflicts | 1 |" in markdown
+        assert "| Claims in open conflicts | 2 |" in markdown
+        html = render_html(dossier)
+        assert "<b>38</b><span>Stored claims</span>" in html
+        assert "<b>37</b><span>Reportable claims</span>" in html
+        assert "<b>1</b><span>Open conflicts</span>" in html
+        assert "<b>2</b><span>Claims in open conflicts</span>" in html
+
+        accounts = [account for account in overview["accounts"] if account["claim_id"]]
+        assert accounts
+        claims = {claim.claim_id: claim for claim in store.list_claims(DEMO_TARGET_ID)}
+        subject = overview["subject"]
+        subject_claim = claims[subject["claim_id"]]
+        assert subject["status"] == subject_claim.status.value
+        assert subject["confidence"] == round(subject_claim.confidence, 3)
+        assert subject["claim_predicate"] == subject_claim.predicate
+        assert subject["artifact_ids"] == subject_claim.artifact_ids
+        assert subject["claim_source_tools"] == sorted(subject_claim.independent_sources)
+        subject_claims = [
+            claim for claim in claims.values() if subject["entity_id"] in (claim.subject_id, claim.object_id)
+        ]
+        assert subject["source_tools"] == sorted({
+            tool for claim in subject_claims for tool in claim.independent_sources
+        })
+        subject_artifacts = {
+            artifact_id for claim in subject_claims for artifact_id in claim.artifact_ids
+        }
+        assert subject_artifacts.difference(subject_claim.artifact_ids)
+        for account in accounts:
+            claim = claims[account["claim_id"]]
+            assert account["artifact_ids"] == claim.artifact_ids
+            assert account["status"] == claim.status.value
+
+        conflict, = store.list_contradictions(DEMO_TARGET_ID)
+        store.resolve_contradiction(
+            DEMO_TARGET_ID, conflict.contradiction_id, winning_claim_id=conflict.claim_a,
+        )
+        resolved_dossier = build_dossier(store, DEMO_TARGET_ID)
+    finally:
+        store.close()
+
+    resolved = svc.overview(DEMO_TARGET_ID)
+    assert resolved["counts"]["contradictions"] == 1
+    assert resolved["counts"]["open_conflict_count"] == 0
+    assert resolved["counts"]["open_conflict_claim_count"] == 0
+    assert [alert["resolved"] for alert in resolved["alerts"] if alert["kind"] == "contradiction"] == [True]
+    assert resolved_dossier["summary"]["contradiction_count"] == 1
+    assert resolved_dossier["summary"]["open_conflict_count"] == 0
+    assert resolved_dossier["summary"]["open_conflict_claim_count"] == 0
+    assert "| Open conflicts | 0 |" in render_markdown(resolved_dossier)
+
+
+def test_workbench_labels_review_counts_and_claim_citations():
+    for label in ("Run status", "Stored claims", "Reportable claims", "Open conflicts", "Claims in open conflicts"):
+        assert label in WORKBENCH_HTML
+    assert "subj.status" not in WORKBENCH_HTML
+    assert "subj.confidence" not in WORKBENCH_HTML
+    assert '"Citations: " + citationIds.join' in WORKBENCH_HTML
+    assert ">Artifact confidence<" in WORKBENCH_HTML
 
 
 def _png_bytes(color: tuple[int, int, int] = (37, 99, 235), *, software: str = "") -> bytes:
@@ -454,6 +543,46 @@ class TestSimplifiedLocalAI:
 
 
 class TestWorkbenchV21UIAndReporting:
+    def test_fresh_demo_review_stays_offline(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AI_OSINT_HUB_HOME", str(tmp_path))
+        attempts = []
+
+        def forbid(operation):
+            def record_attempt(*args, **kwargs):
+                attempts.append(operation)
+                raise AssertionError(f"Unexpected {operation} during synthetic demo review")
+
+            return record_attempt
+
+        for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+            monkeypatch.setattr(socket, name, forbid("DNS lookup"))
+        for name in ("connect", "connect_ex", "sendto"):
+            monkeypatch.setattr(socket.socket, name, forbid("network access"))
+        monkeypatch.setattr(subprocess, "Popen", forbid("process creation"))
+        monkeypatch.setattr(os, "system", forbid("process creation"))
+
+        svc = InvestigationService(state_root=tmp_path / "investigations")
+        assert svc.seed_demo(overwrite=False)["status"] == "ok"
+
+        overview = svc.overview(DEMO_TARGET_ID)
+        assert overview["status"] == "ok"
+        assert overview["counts"]["visuals"] >= 3
+
+        visuals = svc.visuals(DEMO_TARGET_ID)
+        assert visuals["status"] == "ok"
+        assert visuals["count"] >= 3
+        assert visuals["clusters"]
+        for item in visuals["items"]:
+            assert item["media_url"].startswith(f"/api/investigations/{DEMO_TARGET_ID}/media/")
+            assert item["source_url"]
+            assert item["analyst_links"] == {}
+
+        report_path = tmp_path / "aurora.md"
+        report = svc.report(DEMO_TARGET_ID, fmt="md", out=str(report_path))
+        assert report["status"] == "complete"
+        assert "Entity coverage" in report_path.read_text(encoding="utf-8")
+        assert attempts == []
+
     def test_ui_themes_autofill_css_and_demo_endpoints(self, tmp_path, monkeypatch):
         monkeypatch.setenv("AI_OSINT_HUB_HOME", str(tmp_path / "ui_home"))
         for marker in (

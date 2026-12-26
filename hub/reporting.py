@@ -25,6 +25,7 @@ from hub.erkg.store import ERKGStore
 from hub.models import (
     Claim,
     ClaimSource,
+    Contradiction,
     Entity,
     EntityType,
     EpistemicStatus,
@@ -190,6 +191,19 @@ def is_visible_finding_claim(predicate: str) -> bool:
     """True when a claim belongs in client-facing Findings and status summaries."""
     pred = str(predicate or "")
     return pred != "IDENTIFIED_AS" and not is_internal_intake_claim(pred)
+
+
+def review_counts(claims: list[Claim], contradictions: list[Contradiction]) -> dict[str, int]:
+    """Count stored claims, dossier findings, and open disagreements."""
+    open_conflicts = [item for item in contradictions if not item.resolved]
+    return {
+        "stored_claim_count": len(claims),
+        "reportable_claim_count": sum(is_visible_finding_claim(claim.predicate) for claim in claims),
+        "open_conflict_count": len(open_conflicts),
+        "open_conflict_claim_count": len({
+            claim_id for item in open_conflicts for claim_id in (item.claim_a, item.claim_b)
+        }),
+    }
 
 
 def _extract_roe_attestation(investigation: dict[str, Any]) -> Optional[dict[str, str]]:
@@ -621,6 +635,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "relationship_count": len(relationships),
             "artifact_count": len(artifacts),
             "contradiction_count": len(contradictions),
+            **review_counts(claims, contradictions),
             "vulnerability_count": len(vulnerabilities),
             "correlated_finding_count": len(correlated_findings),
             "visual_asset_count": len(visual_assets),
@@ -695,15 +710,17 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "| Field | Value |",
         "|---|---|",
         f"| Target | `{target_id}` |",
-        f"| Status | **{investigation['status']}** |",
+        f"| Run status | **{investigation['status']}** |",
         f"| Stop reason | `{investigation['stop_reason'] or 'n/a'}` |",
         f"| Generated | {dossier['generated_at']} |",
         f"| Iterations / tool calls | {investigation['iterations']} / "
         f"{investigation['tool_calls']} |",
-        f"| Entities / claims / edges | {summary['entity_count']} / "
-        f"{summary['claim_count']} / {summary['relationship_count']} |",
+        f"| Entities / edges | {summary['entity_count']} / {summary['relationship_count']} |",
+        f"| Stored claims | {summary['stored_claim_count']} |",
+        f"| Reportable claims | {summary['reportable_claim_count']} |",
         f"| Evidence artifacts | {summary['artifact_count']} |",
-        f"| Contradictions | {summary['contradiction_count']} |",
+        f"| Open conflicts | {summary['open_conflict_count']} |",
+        f"| Claims in open conflicts | {summary['open_conflict_claim_count']} |",
         f"| Scope (allowed domains) | {_md_value(scoped_domains)} |",
         "",
     ]
@@ -1295,10 +1312,12 @@ footer {{
     # Summary cards.
     counters = [
         ("Entities", summary.get("entity_count", 0)),
-        ("Claims", summary.get("claim_count", 0)),
+        ("Stored claims", summary.get("stored_claim_count", 0)),
+        ("Reportable claims", summary.get("reportable_claim_count", 0)),
         ("Relationships", summary.get("relationship_count", 0)),
         ("Evidence artifacts", summary.get("artifact_count", 0)),
-        ("Contradictions", summary.get("contradiction_count", 0)),
+        ("Open conflicts", summary.get("open_conflict_count", 0)),
+        ("Claims in open conflicts", summary.get("open_conflict_claim_count", 0)),
     ]
     parts.append(f'<h2>{next_sec()}. Executive Summary</h2><div class="grid">')
     for label, value in counters:
