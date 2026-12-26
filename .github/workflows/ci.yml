@@ -45,6 +45,54 @@ jobs:
         run: |
           python -m build --wheel
           python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; zf = zipfile.ZipFile(whl); names = zf.namelist(); assert not any(n == 'ee' or n.startswith('ee/') or '.dist-info/' not in n and n.startswith('ee_') for n in names), 'EE leaked into OSS wheel!'; rules = [n for n in names if n.startswith('hub/correlation/rules/') and n.endswith('.yaml')]; assert len(rules) == 10, rules; req = ['hub/static/vendor/cytoscape.min.js', 'hub/static/workbench/index.html', 'hub/static/workbench/styles.css', 'hub/static/workbench/app.js', 'hub/static/wordlists/common_web.txt']; missing = [r for r in req if not any(n.endswith(r) for n in names)]; assert not missing, missing; lic_files = [n for n in names if '.dist-info/licenses/' in n]; assert any(n.endswith('/LICENSE') for n in lic_files) and any(n.endswith('/NOTICE') for n in lic_files), lic_files; meta = next(n for n in names if n.endswith('.dist-info/METADATA')); meta_txt = zf.read(meta).decode('utf-8'); assert 'Apache-2.0' in meta_txt; print('Verified pure OSS wheel:', whl)"
+      - name: Verify isolated clean-wheel install outside checkout
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import venv
+
+          repo = pathlib.Path.cwd().resolve()
+          whls = sorted(glob.glob(str(repo / "dist" / "*.whl")))
+          assert len(whls) == 1, f"Expected 1 wheel in dist/, found {whls}"
+          whl_path = pathlib.Path(whls[0]).resolve()
+          with tempfile.TemporaryDirectory(prefix="ai-osint-hub-wheel-") as tmp:
+              tmp_path = pathlib.Path(tmp).resolve()
+              assert not tmp_path.is_relative_to(repo), f"Temp dir inside checkout: {tmp_path}"
+              venv_dir = tmp_path / "venv"
+              venv.EnvBuilder(with_pip=True).create(venv_dir)
+              scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              vpy = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+              vcli = scripts_dir / ("ai-osint-hub.exe" if os.name == "nt" else "ai-osint-hub")
+              env = os.environ.copy()
+              env.pop("PYTHONPATH", None)
+              env["AI_OSINT_HUB_HOME"] = str(tmp_path / "hub-home")
+              subprocess.run(
+                  [str(vpy), "-m", "pip", "install", "--no-cache-dir", str(whl_path)],
+                  cwd=str(tmp_path),
+                  env=env,
+                  check=True,
+              )
+              check_code = "\n".join([
+                  "import pathlib, hub",
+                  "p = pathlib.Path(hub.__file__).resolve()",
+                  "assert 'site-packages' in p.parts, f'hub.__file__ not in site-packages: {p}'",
+                  "print('hub.__file__:', p)",
+                  "try:",
+                  "    import ee",
+                  "except ModuleNotFoundError:",
+                  "    print('ee correctly absent')",
+                  "else:",
+                  "    raise AssertionError('ee should not be importable from clean OSS wheel')",
+              ])
+              subprocess.run([str(vpy), "-c", check_code], cwd=str(tmp_path), env=env, check=True)
+              subprocess.run([str(vcli), "--help"], cwd=str(tmp_path), env=env, check=True)
+              subprocess.run([str(vcli), "doctor", "--no-smoke"], cwd=str(tmp_path), env=env, check=True)
+          PY
       - name: Verify installed CLI and doctor inventory
         run: |
           ai-osint-hub --help

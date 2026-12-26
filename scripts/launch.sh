@@ -9,7 +9,7 @@ VENV_PYTHON="$VENV_DIR/bin/python"
 find_python() {
     for candidate in python3 python; do
         if command -v "$candidate" >/dev/null 2>&1; then
-            if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+            if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
                 command -v "$candidate"
                 return 0
             fi
@@ -25,7 +25,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
     elif SYS_PY="$(find_python)"; then
         "$SYS_PY" -m venv "$VENV_DIR"
     else
-        echo "ERROR: Neither 'uv' nor Python 3.10+ was found on PATH." >&2
+        echo "ERROR: Neither 'uv' nor Python 3.11+ was found on PATH." >&2
         echo "Install uv:     curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
         echo "Or install Python 3.11+ via your system package manager (brew/apt)." >&2
         exit 1
@@ -42,5 +42,5 @@ if ! "$VENV_PYTHON" -c "import hub" >/dev/null 2>&1; then
     fi
 fi
 
-echo "[ai-osint-hub] Launching v3.0.0a3 Web Workbench ..."
+echo "[ai-osint-hub] Launching v3.0.0a4 Web Workbench ..."
 exec "$VENV_PYTHON" -m hub.cli web --open "$@"

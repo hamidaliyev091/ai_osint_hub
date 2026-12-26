@@ -7,7 +7,7 @@
 [![CI](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml/badge.svg)](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hamidaliyev091/ai_osint_hub?color=2563eb)](https://github.com/hamidaliyev091/ai_osint_hub/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20core%20%2B%20commercial%20ee-blue)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.11%2B-0f766e)](pyproject.toml)
 [![Tools](https://img.shields.io/badge/collectors-42%20hardened%20tools-334155)](#42-tool-capability-matrix)
 [![AI Mode](https://img.shields.io/badge/AI%20default-zero--LLM%20deterministic-16a34a)](#optional-ai--visual-correlation)
 
@@ -19,7 +19,7 @@
 
 ## Why AI OSINT Hub?
 
-Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a3** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
+Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a4** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), external scanner ingestion (`hub/ingest/`), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
 
 - **Epistemic Rigor (`hub/models.py`, `hub/erkg/`)**: Every non-hypothesis claim cites at least one immutable `EvidenceArtifact` (SHA-256 raw hash) with closed 6-state status (`CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, `COLLECTION_FAILURE`). Seed intake never inflates independent collector corroboration.
 - **Explicit Operational Profiles (`PASSIVE` / `STANDARD` / `DEEP`)**:
@@ -119,10 +119,40 @@ Security controls live in code rather than prompt text ([SECURITY.md](SECURITY.m
 
 - **Zero-Shell Subprocess Runtime (`hub/tools/runtime.py`)**: All binaries run via `create_subprocess_exec(*argv)` (`shell=False`, `stdin=DEVNULL`) with scrubbed environment variables and process-tree kill on timeout.
 - **Code-Enforced Scope, Signed RoE & Profiles (`hub/security/{policy,roe}.py`)**: `PASSIVE` excludes all `touches_target=True` probes; `STANDARD` keeps active recon opt-in; `DEEP` authorizes active recon/vuln scans inside explicit scope (`allow_domains`/`allow_ips`/`allow_cidrs` or signed Ed25519 `RoEEnvelope` pinned via `AI_OSINT_HUB_ROE_TRUSTED_PUBKEY`) while blocking third-party platforms (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted; `INTRUSIVE_BLOCKED` capabilities (`hydra`) never auto-spawn; policy decisions log to a PII-safe digest hash chain.
-- **Web API & Vault Hardening (`hub/api/deps.py`, `hub/cli.py`, `hub/security/vault.py`)**: Non-loopback `serve`/`web` requires `AI_OSINT_HUB_API_TOKEN` (Bearer `hmac.compare_digest` + Web UI unlock modal) or `--unsafe-no-auth`; cross-origin mutating requests are rejected (`403` CSRF); `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`; streaming upload caps enforce 5 MB image and 50 MB/75 MB bundle limits; API credentials at rest use Fernet/PBKDF2 encryption.
+- **Web API & Vault Hardening (`hub/api/deps.py`, `hub/cli.py`, `hub/security/vault.py`)**: Exact HTTP Host allowlist (`localhost`, `127.0.0.1`, `[::1]`, plus optional `AI_OSINT_HUB_ALLOWED_HOSTS`), non-loopback `serve`/`web` requires `AI_OSINT_HUB_API_TOKEN` (Bearer `hmac.compare_digest` + Web UI unlock modal) or `--unsafe-no-auth`; cross-origin mutating requests are rejected (`403` CSRF); `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`; streaming upload caps enforce 5 MB image and 50 MB/75 MB bundle limits; API credentials at rest use AES-256-GCM v2 envelope encryption (`hub/security/vault.py`, with legacy v1 plaintext compatibility).
 - **SSRF, Proxy, XSS & Bundle Hardening (`hub/tools/builtin/_http.py`, `hub/reporting.py`, `hub/bundle.py`)**: Per-hop pre-connect IP pinning (`_PinnedIPBackend`, IPv4-first failover) blocks loopback/private/link-local targets including across redirects, with zero local DNS leaks under `socks5h://`; `repo_secrets` masks tokens pre-persistence and `doc_metadata` enforces a 25 MiB decompression cap + XXE rejection; standalone HTML dossiers emit strict CSP and zero `innerHTML`/`backdrop-filter`; ProofPack v3 `.osintcase.zip` verifies Ed25519 `manifest.sig` and defaults early failures to `chain_valid=False`.
 
 ---
+
+## External Scanner Ingestion & Engagement Ledger (`hub/ingest/`)
+
+AI OSINT Hub ingests external scanner outputs — **Nmap XML** (zero-dependency streaming `pyexpat`), **Nuclei v3 JSON/JSONL**, and **BBOT 2.x/3.0 NDJSON** — into a case-linked SQLite WAL engagement ledger (`$AI_OSINT_HUB_HOME/investigations/engagements.sqlite3`) and projects scope-checked findings into Case ERKG graphs with redacted raw artifact custody, pre-mutation RoE/scope enforcement (explicit domain allow rule required for ancillary hostnames), byte-level replay verification, and 3-tier deduplication:
+
+```bash
+python -m hub.cli ingest case <case_id> scan.xml --scanner nmap
+python -m hub.cli ingest scan <engagement_id> nuclei.jsonl --scanner nuclei
+python -m hub.cli ingest export <engagement_id> --format sarif --out findings.sarif
+```
+
+Empty or whitespace-only `.jsonl`/`.ndjson` files (such as zero-hit Nuclei/BBOT runs) are accepted cleanly in both the case bridge and Workbench UI with an explicit scanner hint.
+
+## Interface Capability Matrix
+
+| Capability | CLI | REST API | MCP (22 tools) | Workbench UI |
+|---|:---:|:---:|:---:|:---:|
+| Investigate / Step / Status / Graph | Yes | Yes | Yes | Yes |
+| Findings (10 YAML rules) / Report (MD/JSON/HTML) | Yes | Yes | Yes | Yes |
+| Branded PDF/DOCX (`ee/` + pinned vendor key) | Yes | Yes | — | Yes |
+| Tools / Doctor / Analytics / Timeline / Diff | Yes | Yes | Yes | Yes |
+| Visuals / Upload / Consent-Gated Reverse Image | Yes | Yes | Yes | Yes |
+| Cancel / Rename / Delete / Resolve Contradiction | Yes | Yes | Yes | Yes |
+| ProofPack v3 Bundle Verify (`verify-bundle`) | Yes | Yes | Yes | — |
+| ProofPack v3 / Archive Export & Bundle Import | Yes | Yes | — | Yes* |
+| External Scanner Case Import (`hub/ingest/`) | Yes | Yes | — | Yes |
+| Engagement Ledger (`/api/v1/engagements/*`, SARIF/MD/GW) | Yes | Yes | — | — |
+| RoE Keygen / Sign / Verify (`hub.cli roe`) | Yes | — | — | — |
+
+*\*The Workbench triggers unsigned `.osintcase.zip` archive downloads; Ed25519 `--sign-key` signing runs via CLI.*
 
 ## Optional AI & Visual Correlation
 

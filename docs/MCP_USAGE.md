@@ -1,4 +1,4 @@
-# MCP Server & MCP App Usage Guide (v3.0.0a3)
+# MCP Server & MCP App Usage Guide (v3.0.0a4)
 
 AI OSINT Hub exposes all investigation, red-team assessment, analytics, timeline, diff, visual forensics, dossier, and AI reflection operations over the **Model Context Protocol (MCP)** using cross-platform **stdio** transport (`python -m hub.mcp_server` or `ai-osint-hub mcp-config`).
 
@@ -33,9 +33,9 @@ ai-osint-hub mcp-config --client vscode
 
 ---
 
-## Exposed MCP Tools
+## Exposed MCP Tools (22 Tools)
 
-All app-callable tools declare `_meta.ui.visibility: ["model", "app"]`:
+All app-callable tools declare `_meta.ui.visibility: ["model", "app"]`. External scanner case-import (`hub/ingest/`) and engagement ledger exports (`SARIF`/`MD`/`Ghostwriter`) are exposed via CLI (`ai-osint-hub ingest ...`), REST (`/api/investigations/{target_id}/ingest`, `/api/v1/engagements/*`), and the Workbench UI — they are not MCP tools in `v3.0.0a4`.
 
 | MCP Tool | Key Parameters | Returns |
 |---|---|---|

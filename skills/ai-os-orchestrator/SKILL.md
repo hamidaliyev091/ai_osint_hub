@@ -6,7 +6,7 @@ author: hamid
 tags: osint, red-team, orchestration, autonomous, reconnaissance, erkg, visual-forensics, mcp
 ---
 
-# AI OS Orchestrator — Agent Operating Policy (v3.0.0a3)
+# AI OS Orchestrator — Agent Operating Policy (v3.0.0a4)
 
 Drive **AI OSINT Hub** through the shared `hub.service` contract (CLI or MCP). Interpret epistemic statuses strictly, respect authorized operational profiles, signed RoE envelopes, and report only evidence-cited findings.
 
@@ -47,10 +47,10 @@ investigate(raw_input="<target>", profile="standard|passive|deep",
 
 | Status | Meaning |
 |---|---|
-| `CONFIRMED` | >= 2 independent non-seed tools agree, confidence >= 0.90, all direct (`cite [artifact_id]`). |
-| `CORROBORATED` | >= 2 independent non-seed tools agree, confidence >= 0.85. |
-| `SINGLE_SOURCE_LEAD` | One tool or visual similarity lead — state as lead, never verified fact. |
-| `HYPOTHESIS` | Unverified planner permutation or AI hypothesis. |
+| `CONFIRMED` | Policy `2.0.0`: `>= 2` qualifying independent non-seed collectors (documented/`registry_default` reliability `>= 0.40`, known directness; `>= 1` direct `>= 0.60` or `>= 2` indirect `>= 0.80`), all collector origins direct, confidence `>= 0.90` (`cite [artifact_id]`). |
+| `CORROBORATED` | Policy `2.0.0`: `>= 2` qualifying independent non-seed collectors (documented/`registry_default` reliability `>= 0.40`, known directness; `>= 1` direct `>= 0.60` or `>= 2` indirect `>= 0.80`), confidence `>= 0.85` (or indirect evidence present). |
+| `SINGLE_SOURCE_LEAD` | One collector, seed-only, or ineligible collector origins (capped `<= 0.65`) or visual similarity lead — state as lead, never verified fact. |
+| `HYPOTHESIS` | Unverified planner permutation or `AI_INFERRED`-only claim (capped `<= 0.40`). |
 | `CONTRADICTED` | Conflicting functional claims; surface both sides unless operator-resolved. |
 | `COLLECTION_FAILURE` | Run failed/timed out/rate-limited; report as gap. |
 
