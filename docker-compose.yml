@@ -49,7 +49,6 @@ services:
       AI_OSINT_HUB_HOME: /data
       AI_OSINT_HUB_API_TOKEN: ${AI_OSINT_HUB_API_TOKEN:?Set AI_OSINT_HUB_API_TOKEN before starting container}
       AI_OSINT_HUB_EE_LICENSE: ${AI_OSINT_HUB_EE_LICENSE:-}
-      AI_OSINT_HUB_EE_PUBLIC_KEY: ${AI_OSINT_HUB_EE_PUBLIC_KEY:-}
       OLLAMA_HOST: "http://host.docker.internal:11434"
     extra_hosts:
       - "host.docker.internal:host-gateway"

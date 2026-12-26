@@ -120,7 +120,7 @@ def _enable_ee_license(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lic_path = tmp_path / "ee_lic.json"
     lic_path.write_text(signed.model_dump_json(indent=2), encoding="utf-8")
     monkeypatch.setenv("AI_OSINT_HUB_EE_LICENSE_FILE", str(lic_path))
-    monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+    monkeypatch.setattr("ee.licensing.DEFAULT_EE_PUBLIC_KEY_B64", pub_b64)
 
 
 def _self_signed_der(*, common_name: str, san_names: list[str], expired: bool) -> bytes:

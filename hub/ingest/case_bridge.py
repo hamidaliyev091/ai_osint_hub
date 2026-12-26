@@ -766,38 +766,58 @@ def ingest_scanner_into_case(
         if existing_eng is not None:
             existing_run = engagement_store.get_scan_run_by_sha256(existing_eng.id, raw_upload_sha256)
             if existing_run is not None:
+                _validate_case_roe(scope)
+                replay_tool = _canonical_source_tool(existing_run.scanner)
+                replay_id = short_id("art", case_id, replay_tool, stored_artifact_sha256)
                 existing_arts = erkg_store.list_artifacts(case_id)
                 matching_art = next(
-                    (a for a in existing_arts if a.raw_output_sha256 == stored_artifact_sha256),
+                    (a for a in existing_arts if a.artifact_id == replay_id
+                     and a.raw_output_sha256 == stored_artifact_sha256),
                     None,
                 )
-                if matching_art is not None:
-                    attack_paths = [
-                        f.model_dump(mode="json") for f in evaluate_correlation(erkg_store, case_id)
-                    ]
-                    return CaseIngestSummary(
-                        case_id=case_id,
-                        engagement_id=existing_eng.id,
-                        scan_run_id=existing_run.id,
-                        artifact_id=matching_art.artifact_id,
-                        raw_upload_sha256=raw_upload_sha256,
-                        stored_artifact_sha256=stored_artifact_sha256,
-                        redactions_applied=redactions_applied,
-                        idempotent_replay=True,
-                        scanner=existing_run.scanner.value,
-                        parsed_records=existing_run.parsed_records,
-                        in_scope_assets=len(engagement_store.list_assets(existing_eng.id)),
-                        in_scope_services=len(engagement_store.list_services(existing_eng.id)),
-                        in_scope_findings=len(engagement_store.list_findings(existing_eng.id)),
-                        quarantined_out_of_scope=existing_run.quarantined_out_of_scope,
-                        correlated_issues=len(engagement_store.list_correlated_issues(existing_eng.id)),
-                        attack_paths_triggered=len(attack_paths),
-                        attack_paths=attack_paths,
-                        truncated=existing_run.truncated,
-                        malformed_lines=existing_run.malformed_lines,
-                        strict_scope=strict_scope,
-                        warnings=list(existing_run.warnings),
-                    )
+                if matching_art is None:
+                    raise ValueError("Prior import has no matching case evidence. Review both stores before retrying.")
+                raw_dir = eng.paths(case_id).raw.resolve()
+                expected_name = (
+                    f"ingest_{existing_run.scanner.value}_{stored_artifact_sha256[:16]}"
+                    f".{_artifact_extension(fmt)}"
+                )
+                raw_path = (raw_dir / expected_name).resolve()
+                if matching_art.raw_output_path != f"raw/{expected_name}" or raw_path.parent != raw_dir:
+                    raise ValueError("Prior import evidence has an unexpected path. Review the case before retrying.")
+                try:
+                    with raw_path.open("rb") as saved:
+                        saved_digest = hashlib.file_digest(saved, "sha256").hexdigest()
+                except OSError as exc:
+                    raise ValueError("Prior import evidence cannot be read. Review the case before retrying.") from exc
+                if saved_digest != stored_artifact_sha256:
+                    raise ValueError("Prior import evidence differs from its recorded digest. Review the case before retrying.")
+                attack_paths = [
+                    f.model_dump(mode="json") for f in evaluate_correlation(erkg_store, case_id)
+                ]
+                return CaseIngestSummary(
+                    case_id=case_id,
+                    engagement_id=existing_eng.id,
+                    scan_run_id=existing_run.id,
+                    artifact_id=matching_art.artifact_id,
+                    raw_upload_sha256=raw_upload_sha256,
+                    stored_artifact_sha256=stored_artifact_sha256,
+                    redactions_applied=redactions_applied,
+                    idempotent_replay=True,
+                    scanner=existing_run.scanner.value,
+                    parsed_records=existing_run.parsed_records,
+                    in_scope_assets=len(engagement_store.list_assets(existing_eng.id)),
+                    in_scope_services=len(engagement_store.list_services(existing_eng.id)),
+                    in_scope_findings=len(engagement_store.list_findings(existing_eng.id)),
+                    quarantined_out_of_scope=existing_run.quarantined_out_of_scope,
+                    correlated_issues=len(engagement_store.list_correlated_issues(existing_eng.id)),
+                    attack_paths_triggered=len(attack_paths),
+                    attack_paths=attack_paths,
+                    truncated=existing_run.truncated,
+                    malformed_lines=existing_run.malformed_lines,
+                    strict_scope=strict_scope,
+                    warnings=list(existing_run.warnings),
+                )
 
         roe_id, roe_signer_key_id, roe_trust_status = _validate_case_roe(scope)
         pre_gate = ScopeGate.from_scope_config(scope, engagement_id=case_id)

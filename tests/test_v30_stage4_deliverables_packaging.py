@@ -248,6 +248,8 @@ class TestEELicensingAndBranding:
             licensing.require_feature("white_label_pdf")
 
         lic_path, pub_b64 = _make_signed_license_file(tmp_path)
+        monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+        assert licensing.verify_license(lic_path).valid is False
         ok_status = licensing.verify_license(lic_path, public_key=pub_b64)
         assert ok_status.valid is True
         assert ok_status.mode == "ee"
@@ -317,7 +319,7 @@ class TestEEWhiteLabelPdfDocxAndSurfaces:
         svc, tid, ids = _seed_consultancy_case(tmp_hub_home, monkeypatch)
         lic_path, pub_b64 = _make_signed_license_file(tmp_path)
         monkeypatch.setenv("AI_OSINT_HUB_EE_LICENSE", str(lic_path))
-        monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+        monkeypatch.setattr("ee.licensing.DEFAULT_EE_PUBLIC_KEY_B64", pub_b64)
 
         logo_b64 = base64.b64encode(_png_bytes(100, 36)).decode("ascii")
         branding_dict = {

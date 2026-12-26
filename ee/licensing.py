@@ -27,8 +27,7 @@ from hub.security.signing import (
     verify_bytes,
 )
 
-# Pinned default vendor public key (Ed25519 raw 32-byte base64; overridable via
-# AI_OSINT_HUB_EE_PUBLIC_KEY for enterprise air-gapped signing relays).
+# Pinned vendor public key (Ed25519 raw 32-byte base64).
 DEFAULT_EE_PUBLIC_KEY_B64 = "oi1PwJ7KHqREMXAxf5vSYAEbeXN0CTQWxrN0pKyucGM="
 
 EE_FEATURES: tuple[str, ...] = (
@@ -108,9 +107,6 @@ def resolve_ee_public_key(public_key: Optional[bytes | str | Path] = None) -> st
     """Resolve the pinned Ed25519 public key (never read from the license itself)."""
     if public_key is not None and str(public_key).strip():
         return public_key
-    env_key = os.environ.get("AI_OSINT_HUB_EE_PUBLIC_KEY", "").strip()
-    if env_key:
-        return env_key
     return DEFAULT_EE_PUBLIC_KEY_B64
 
 

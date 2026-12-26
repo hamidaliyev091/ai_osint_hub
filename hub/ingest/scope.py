@@ -235,15 +235,13 @@ class ScopeGate:
         return any(host == d or host.endswith("." + d) for d in domains)
 
     def is_hostname_permitted(self, hostname: str) -> bool:
-        """Return True iff *hostname* passes exclusion filters and (when set) domain allowlists."""
+        """Require an explicit domain allow rule before promoting a hostname."""
         dom = normalize_hostname(hostname)
         if not dom or normalize_ip(dom) is not None:
             return False
         if self._is_excluded(ips=[], domains=[dom], urls=[]):
             return False
-        if self._allow_domains:
-            return self._domain_in_set(dom, self._allow_domains)
-        return True
+        return self._domain_in_set(dom, self._allow_domains)
 
     def is_url_permitted(self, url: str) -> bool:
         """Return True iff the URL and its authority host pass ScopeGate exclusions & allowlists."""

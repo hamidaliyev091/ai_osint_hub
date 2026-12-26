@@ -141,7 +141,7 @@ def _enable_test_ee_license(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     lic_path = tmp_path / "ee_license.json"
     lic_path.write_text(signed.model_dump_json(indent=2), encoding="utf-8")
     monkeypatch.setenv("AI_OSINT_HUB_EE_LICENSE_FILE", str(lic_path))
-    monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+    monkeypatch.setattr("ee.licensing.DEFAULT_EE_PUBLIC_KEY_B64", pub_b64)
     return lic_path, pub_b64
 
 
@@ -332,6 +332,14 @@ class TestEngagementCaseLinkageAndRescanDiff:
         assert r_replay["idempotent_replay"] is True
         assert r_replay["engagement_id"] == r1["engagement_id"]
         assert r_replay["raw_upload_sha256"] == r1["raw_upload_sha256"]
+
+        raw_file, = svc.engine().paths(cid).raw.glob("ingest_nmap_*.xml")
+        saved = raw_file.read_bytes()
+        raw_file.write_bytes(b"synthetic fixture mismatch")
+        with pytest.raises(ValueError, match="differs from its recorded digest"):
+            svc.ingest_case_scan(cid, nmap_scan_1, filename="scan1.xml")
+        assert raw_file.read_bytes() == b"synthetic fixture mismatch"
+        raw_file.write_bytes(saved)
 
         erkg = svc._open_store(cid)
         try:

@@ -11,6 +11,11 @@ if str(REPO_ROOT) not in sys.path:
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
+@pytest.fixture(autouse=True)
+def allow_testclient_host(monkeypatch):
+    monkeypatch.setenv("AI_OSINT_HUB_ALLOWED_HOSTS", "testserver")
+
+
 @pytest.fixture(scope="session")
 def fixture_root() -> Path:
     return FIXTURES_DIR

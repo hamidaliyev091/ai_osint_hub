@@ -43,6 +43,8 @@ State lives under `$AI_OSINT_HUB_HOME` (default `~/.ai_osint_hub`), never in git
    - Apache-2.0 (`hub/`) never imports `ee/` at top level (`importlib.import_module("ee.reporting")` lazy dispatch only; `pyproject.toml` `include = ["hub*"]`, `license = "Apache-2.0"`).
    - Commercial Docker targets (`core`, `recon`, `ee`) exclude all NPSL/GPL/AGPL binaries (`nmap`, `whatweb`, `hydra`, `theHarvester`, `holehe`, `ghunt`); copyleft tools belong on BYO hosts or `Dockerfile.community-oss`. No `--unsafe-no-auth` default in `docker-compose.yml`.
 
+Release checks preserve an exact HTTP Host allowlist (loopback defaults and explicit additional hosts), the bundled EE vendor verification key at production entry points, and byte-level validation before acknowledging a case import replay. Ancillary imported hostnames require an explicit domain allow rule before projection.
+
 ## Quick Map
 
 ```
