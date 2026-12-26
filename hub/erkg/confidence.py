@@ -9,9 +9,8 @@ Rules (fixed by the architecture spec, fully deterministic):
     and all supporting sources direct (not inferred).
   * Any functional contradiction → CONTRADICTED with confidence 0.30.
 
-"Independent" means different ``source_tool`` ids. Re-running the same tool
-(impossible through the execution ledger, but possible through reruns) never
-counts as extra corroboration.
+"Independent" means different canonical upstream origins. Repeated evidence
+from the same origin never counts as extra corroboration.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ _UPSTREAM_ALIASES: dict[str, str] = {
     "web.archive.org": "upstream:web.archive.org",
     "otx": "upstream:otx.alienvault.com",
     "alienvault": "upstream:otx.alienvault.com",
+    "alienvault_otx": "upstream:otx.alienvault.com",
     "shodan": "upstream:shodan",
     "virustotal": "upstream:virustotal",
     "censys": "upstream:censys",
@@ -67,7 +67,7 @@ _TOOL_DEFAULT_UPSTREAMS: dict[str, str] = {
     "urlscan_lookup": "upstream:urlscan.io",
     "greynoise_lookup": "upstream:greynoise.io",
     "abuseipdb_lookup": "upstream:abuseipdb.com",
-    "otx_lookup": "upstream:alienvault_otx",
+    "otx_lookup": "upstream:otx.alienvault.com",
 }
 
 

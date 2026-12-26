@@ -16,11 +16,11 @@ from hub.erkg.confidence import (
 from hub.models import ClaimSource, EpistemicStatus
 
 
-def source(tool, reliability=None, artifact="art_x", direct=True):
+def source(tool, reliability=None, artifact="art_x", direct=True, upstream_origin=""):
     if reliability is None:
         reliability = reliability_for_tool(tool)
     return ClaimSource(source_tool=tool, reliability=reliability,
-                       artifact_id=artifact, direct=direct)
+                       artifact_id=artifact, direct=direct, upstream_origin=upstream_origin)
 
 
 class TestSingleSource:
@@ -45,6 +45,30 @@ class TestSingleSource:
 
 
 class TestCorroboration:
+    def test_otx_origins_count_once_and_preserve_citations(self):
+        sources = [
+            source("otx_lookup", 0.7, artifact="art_fallback"),
+            source("mirror", 0.9, artifact="art_otx", upstream_origin="otx"),
+            source("mirror", 0.8, artifact="art_alienvault", upstream_origin="alienvault"),
+            source("mirror", 0.8, artifact="art_hostname", upstream_origin="otx.alienvault.com"),
+            source("mirror", 0.8, artifact="art_legacy", upstream_origin=" Upstream:AlienVault_OTX "),
+        ]
+        original_citations = [citation.model_dump() for citation in sources]
+        expected = (EpistemicStatus.SINGLE_SOURCE_LEAD, 0.64)
+
+        assert assess(sources) == expected
+        assert assess(sources[::-1]) == expected
+        assert confidence_explanation(sources)["independent_sources"] == [
+            "upstream:otx.alienvault.com"
+        ]
+
+        independent = source("crtsh_lookup", 0.6, artifact="art_crtsh")
+        assert assess([*sources, independent])[0] == EpistemicStatus.CORROBORATED
+        assert confidence_explanation([*sources, independent])["independent_sources"] == [
+            "upstream:crt.sh", "upstream:otx.alienvault.com"
+        ]
+        assert [citation.model_dump() for citation in sources] == original_citations
+
     def test_two_independent_sources_floor_085(self):
         status, confidence = assess([source("holehe", 0.6), source("maigret", 0.6)])
         assert status in (EpistemicStatus.CORROBORATED, EpistemicStatus.CONFIRMED)
