@@ -619,6 +619,19 @@ class InvestigationService:
             "cancelled": bool(res.get("cancelled", True)),
         }
 
+    def reassess_case(self, target_id: str) -> dict[str, Any]:
+        """Compute a read-only before/after epistemic reassessment without mutating SQLite."""
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        try:
+            if store.get_investigation(target_id) is None:
+                return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            return {"status": "ok", **store.reassess_case(target_id)}
+        finally:
+            store.close()
+
     def findings(
         self,
         target_id: str,

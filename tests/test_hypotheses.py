@@ -21,6 +21,7 @@ from tests.mock_tools import make_capability
 @pytest.fixture()
 def registry(isolated_mock_registry):
     isolated_mock_registry(
+        make_capability("holehe", [EntityType.EMAIL], [EntityType.SERVICE], reliability=0.85),
         make_capability("mock_services", [EntityType.EMAIL], [EntityType.SERVICE]),
         make_capability("mock_breach", [EntityType.EMAIL], [EntityType.BREACH_RECORD]),
         make_capability("mock_username", [EntityType.USERNAME],

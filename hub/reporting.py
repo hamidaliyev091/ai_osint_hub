@@ -19,7 +19,12 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hub import __version__ as HUB_VERSION
-from hub.erkg.confidence import unique_sources
+from hub.erkg.confidence import (
+    ASSESSMENT_POLICY_VERSION,
+    confidence_explanation,
+    has_unknown_collector_provenance,
+    unique_sources,
+)
 from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.models import (
@@ -295,12 +300,27 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         if sources_list
         else list(claim.independent_sources)
     )
+    stored_status = claim.status.value
+    stored_confidence = round(claim.confidence, 3)
+    explanation = confidence_explanation(
+        sources_list,
+        contradicted=(claim.status == EpistemicStatus.CONTRADICTED),
+        hypothesis=(claim.status == EpistemicStatus.HYPOTHESIS),
+        hypothesis_confidence=claim.confidence,
+        collection_failure=(claim.status == EpistemicStatus.COLLECTION_FAILURE),
+    )
+    has_unknown_provenance = has_unknown_collector_provenance(sources_list)
+    differs_from_stored = (
+        explanation["status"] != stored_status
+        or round(float(explanation["confidence"]), 3) != stored_confidence
+    )
+    legacy_assessment = bool(differs_from_stored or has_unknown_provenance)
     return {
         "claim_id": claim.claim_id,
         "predicate": claim.predicate,
         "object": object_payload,
-        "status": claim.status.value,
-        "confidence": round(claim.confidence, 3),
+        "status": stored_status,
+        "confidence": stored_confidence,
         "independent_sources": claim.independent_sources,
         "independent_origins": independent_origins,
         "contributing_tools": contributing_tools,
@@ -317,6 +337,12 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         "direct": claim.direct,
         "first_seen": claim.first_seen,
         "updated_at": claim.updated_at,
+        "stored_policy_version": "legacy/unknown",
+        "assessment_policy_version": ASSESSMENT_POLICY_VERSION,
+        "legacy_assessment": legacy_assessment,
+        "assessment_has_unknown_provenance": has_unknown_provenance,
+        "assessment_differs_from_stored": differs_from_stored,
+        "assessment_explanation": explanation,
     }
 
 

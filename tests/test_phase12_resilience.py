@@ -75,9 +75,16 @@ class TestLocationSemantics:
         assert located
         # "seed" guides investigation but never counts as independent collector corroboration.
         assert located[0].status.value == "SINGLE_SOURCE_LEAD"
-        # Adding a second independent collector upgrades the claim cleanly.
+        # Unregistered "sherlock" has unknown reliability basis under policy v2.0.0 and
+        # must not corroborate "phoneinfoga".
         support.claim(store, person.entity_id, "LOCATED_IN",
                       object_id=az.entity_id, tools=("sherlock",))
+        located = [claim for claim in store.list_claims(support.DEFAULT_INV)
+                   if claim.predicate == "LOCATED_IN"]
+        assert located[0].status.value == "SINGLE_SOURCE_LEAD"
+        # Adding a second registered independent collector upgrades the claim cleanly.
+        support.claim(store, person.entity_id, "LOCATED_IN",
+                      object_id=az.entity_id, tools=("maigret",))
         located = [claim for claim in store.list_claims(support.DEFAULT_INV)
                    if claim.predicate == "LOCATED_IN"]
         assert located[0].status.value in {"CONFIRMED", "CORROBORATED"}
