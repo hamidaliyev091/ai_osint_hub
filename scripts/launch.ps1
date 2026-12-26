@@ -87,6 +87,6 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-Write-Host "[ai-osint-hub] Launching v3.0.0a4 Web Workbench ..."
+Write-Host "[ai-osint-hub] Launching v3.0.0a5.dev0 Web Workbench ..."
 & $VenvPython -m hub.cli web --open @args
 exit $LASTEXITCODE
