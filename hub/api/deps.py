@@ -203,6 +203,25 @@ class ResolveContradictionRequest(BaseModel):
     note: str = ""
 
 
+class ConflictExclusionRequest(BaseModel):
+    """Reporting-only exclusion request for an unresolved contradiction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contradiction_id: str = Field(..., min_length=1, max_length=200)
+    reason: str = Field(..., min_length=1, max_length=1000)
+
+
+class ApproveReviewRequest(BaseModel):
+    """Approve an exact current snapshot fingerprint for delivery preparation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_snapshot_fingerprint: str = Field(..., min_length=1, max_length=128)
+    audience: Optional[str] = None
+    redaction_profile: Optional[dict[str, Any]] = None
+
+
 class ReportExportRequest(BaseModel):
     """Branded/redacted report export payload (OSS md/json/html or EE pdf/docx)."""
 

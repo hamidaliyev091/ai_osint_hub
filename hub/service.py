@@ -389,7 +389,18 @@ class InvestigationService:
                branding: Any = None,
                redact_pii: bool = False,
                license_path: Optional[str] = None,
-               license_pubkey: Optional[str] = None) -> dict[str, Any]:
+               license_pubkey: Optional[str] = None,
+               excluded_conflicts: Any = None) -> dict[str, Any]:
+        from hub.review import ReviewDecisionsError, load_case_exclusions
+
+        effective_exclusions = excluded_conflicts
+        if effective_exclusions is None:
+            try:
+                case_dir = self.engine().paths(target_id).root
+                if case_dir.is_dir():
+                    effective_exclusions = load_case_exclusions(case_dir)
+            except (EngineError, ReviewDecisionsError) as exc:
+                return {"status": "error", "http_status": 409, "errors": [str(exc)]}
         try:
             store = self._open_store(target_id)
         except EngineError as exc:
@@ -407,6 +418,7 @@ class InvestigationService:
                     redact_pii=redact_pii,
                     license_path=license_path,
                     license_pubkey=license_pubkey,
+                    excluded_conflicts=effective_exclusions,
                 )
             except EEUnavailableError as exc:
                 return {
@@ -489,6 +501,156 @@ class InvestigationService:
             finally:
                 store.close()
         return {"status": "ok", "count": len(items), "investigations": items}
+
+    # ── 5b. review projections & single-revision freeze (Card 10) ──
+
+    def list_case_summaries(self) -> dict[str, Any]:
+        """Read-only inbox summaries without DB schema migrations or overview calls."""
+        from hub.review import list_case_summaries as _list_case_summaries
+
+        return _list_case_summaries(self.engine().state_root())
+
+    def case_review(
+        self,
+        target_id: str,
+        *,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Compute read-only ReviewSnapshot and per-claim ClaimReviewDetail payloads."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            case_review as _case_review,
+        )
+
+        try:
+            return _case_review(
+                self.engine().state_root(),
+                target_id,
+                audience=audience,  # type: ignore[arg-type]
+                redaction_profile=redaction_profile,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def exclude_conflict(
+        self,
+        target_id: str,
+        contradiction_id: str,
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Record a reporting-only exclusion covering both claims of an open conflict."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            exclude_conflict as _exclude_conflict,
+        )
+
+        try:
+            return _exclude_conflict(
+                self.engine().state_root(),
+                target_id,
+                contradiction_id,
+                reason=reason,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def clear_conflict_exclusion(
+        self,
+        target_id: str,
+        contradiction_id: str,
+    ) -> dict[str, Any]:
+        """Remove a reporting-only exclusion without mutating ERKG state."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            clear_conflict_exclusion as _clear_conflict_exclusion,
+        )
+
+        try:
+            return _clear_conflict_exclusion(
+                self.engine().state_root(),
+                target_id,
+                contradiction_id,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def approve_review_snapshot(
+        self,
+        target_id: str,
+        *,
+        expected_snapshot_fingerprint: str,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Approve the exact current snapshot fingerprint for delivery preparation."""
+        from hub.review import (
+            FreezeBlockedError,
+            ReviewError,
+            ReviewNotFoundError,
+            StaleSnapshotError,
+            approve_review_snapshot as _approve_review_snapshot,
+        )
+
+        try:
+            return _approve_review_snapshot(
+                self.engine().state_root(),
+                target_id,
+                expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+                audience=audience,  # type: ignore[arg-type]
+                redaction_profile=redaction_profile,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (FreezeBlockedError, StaleSnapshotError) as exc:
+            return {"status": "error", "http_status": 409, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def freeze_case_for_delivery(
+        self,
+        target_id: str,
+        *,
+        fmt: str = "md",
+        expected_snapshot_fingerprint: Optional[str] = None,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+        strict: bool = True,
+        sign_key: bytes | str | Path | None = None,
+        signer_key_id: Optional[str] = None,
+        branding: Any = None,
+        license_path: Optional[str] = None,
+        license_pubkey: Optional[str] = None,
+        trusted_pubkey: bytes | str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Freeze one revision and produce report + optional archive from it."""
+        from hub.review import freeze_case_for_delivery as _freeze_case_for_delivery
+
+        return _freeze_case_for_delivery(
+            self.engine().state_root(),
+            target_id,
+            fmt=fmt,
+            expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+            audience=audience,  # type: ignore[arg-type]
+            redaction_profile=redaction_profile,
+            strict=strict,
+            sign_key=sign_key,
+            signer_key_id=signer_key_id,
+            branding=branding,
+            license_path=license_path,
+            license_pubkey=license_pubkey,
+            trusted_pubkey=trusted_pubkey,
+        )
 
     # ── 6. analytics / timeline / diff / AI ───────────────────────
 
