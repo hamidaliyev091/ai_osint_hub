@@ -632,6 +632,9 @@ class InvestigationService:
         license_path: Optional[str] = None,
         license_pubkey: Optional[str] = None,
         trusted_pubkey: bytes | str | Path | None = None,
+        roe_trusted_pubkeys: Any = None,
+        delivery_id: Optional[str] = None,
+        opaque_filenames: bool = False,
     ) -> dict[str, Any]:
         """Freeze one revision and produce report + optional archive from it."""
         from hub.review import freeze_case_for_delivery as _freeze_case_for_delivery
@@ -650,7 +653,87 @@ class InvestigationService:
             license_path=license_path,
             license_pubkey=license_pubkey,
             trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            delivery_id=delivery_id,
+            opaque_filenames=opaque_filenames,
         )
+
+    def prepare_delivery(
+        self,
+        target_id: str,
+        *,
+        out_dir: Path | str | None = None,
+        fmt: str = "md",
+        audience: str = "client_redacted",
+        report_redact_pii: bool = True,
+        include_archive: bool = False,
+        archive_redact_pii: bool = True,
+        keep_stripped_media: bool = False,
+        expected_snapshot_fingerprint: Optional[str] = None,
+        strict: bool = True,
+        sign_key: bytes | str | Path | None = None,
+        signer_key_id: Optional[str] = None,
+        trusted_pubkey: bytes | str | Path | None = None,
+        roe_trusted_pubkeys: Any = None,
+        branding: Any = None,
+        license_path: Optional[str] = None,
+        license_pubkey: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Freeze one revision and produce opaque-named deliverables + optional signed receipt."""
+        from hub.receipt import prepare_delivery as _prepare_delivery
+
+        return _prepare_delivery(
+            self.engine().state_root(),
+            target_id,
+            out_dir=out_dir,
+            fmt=fmt,
+            audience=audience,  # type: ignore[arg-type]
+            report_redact_pii=report_redact_pii,
+            include_archive=include_archive,
+            archive_redact_pii=archive_redact_pii,
+            keep_stripped_media=keep_stripped_media,
+            expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+            strict=strict,
+            sign_key=sign_key,
+            signer_key_id=signer_key_id,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            branding=branding,
+            license_path=license_path,
+            license_pubkey=license_pubkey,
+        )
+
+    def verify_delivery(
+        self,
+        delivery_dir: str | Path,
+        *,
+        trusted_pubkey: bytes | str | Path | list[Any] | None = None,
+        roe_trusted_pubkeys: Any = None,
+    ) -> dict[str, Any]:
+        """Offline-verify a delivery package directory (zero EE, DB, or network)."""
+        from hub.receipt import verify_delivery_package
+
+        return verify_delivery_package(
+            delivery_dir,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+        ).model_dump(mode="json")
+
+    def verify_delivery_files(
+        self,
+        files: dict[str, bytes],
+        *,
+        trusted_pubkey: bytes | str | Path | list[Any] | None = None,
+        roe_trusted_pubkeys: Any = None,
+    ) -> dict[str, Any]:
+        """Offline-verify an in-memory ``{basename: bytes}`` delivery package."""
+        from hub.receipt import verify_delivery_files as _verify_delivery_files
+
+        return _verify_delivery_files(
+            files,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+        ).model_dump(mode="json")
 
     # ── 6. analytics / timeline / diff / AI ───────────────────────
 

@@ -607,6 +607,129 @@ def cmd_verify_bundle(service: InvestigationService, args) -> int:
     return 0 if report.get("valid") else 1
 
 
+def cmd_prepare_delivery(service: InvestigationService, args) -> int:
+    from hub.receipt import LIMITATION_STATEMENT
+    from hub.reporting import EEUnavailableError
+    from hub.review import (
+        FreezeBlockedError,
+        ReviewDecisionsError,
+        ReviewError,
+        ReviewNotFoundError,
+        StaleSnapshotError,
+    )
+
+    sign_key_val: Optional[Path] = None
+    if args.sign_key:
+        candidate = Path(args.sign_key).expanduser()
+        if not candidate.is_file():
+            msg = f"Signing key file not found: {args.sign_key}"
+            if args.json:
+                _print_json({"status": "error", "errors": [msg]})
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
+        sign_key_val = candidate
+
+    try:
+        result = service.prepare_delivery(
+            args.target_id,
+            out_dir=args.out,
+            fmt=args.format,
+            audience=args.audience,
+            report_redact_pii=bool(args.redact_pii),
+            include_archive=bool(args.include_archive),
+            archive_redact_pii=bool(args.archive_redact_pii),
+            keep_stripped_media=bool(args.keep_stripped_media),
+            expected_snapshot_fingerprint=args.expected_snapshot_fingerprint,
+            strict=not bool(args.allow_draft),
+            sign_key=sign_key_val,
+            signer_key_id=args.signer_key_id,
+            trusted_pubkey=args.trusted_pubkey,
+            roe_trusted_pubkeys=args.roe_pubkey,
+        )
+    except (
+        ReviewNotFoundError,
+        ReviewDecisionsError,
+        StaleSnapshotError,
+        FreezeBlockedError,
+        ReviewError,
+        EEUnavailableError,
+        ValueError,
+        OSError,
+    ) as exc:
+        if args.json:
+            _print_json({"status": "error", "errors": [str(exc)]})
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    payload = {
+        "status": result["status"],
+        "delivery_id": result["delivery_id"],
+        "draft": result["draft"],
+        "receipt_issued": result["receipt_issued"],
+        "trust_status": result["trust_status"],
+        "signer_key_id": result["signer_key_id"],
+        "receipt_filename": result["receipt_filename"],
+        "signature_filename": result["signature_filename"],
+        "written_paths": result["written_paths"],
+        "verification": result["verification"],
+        "limitation_statement": result.get("limitation_statement", LIMITATION_STATEMENT),
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        mode = "SIGNED" if result["receipt_issued"] else "UNSIGNED/DRAFT"
+        print(
+            f"Prepared {mode} delivery {result['delivery_id']} "
+            f"(trust_status={result['trust_status']}, files={len(result['written_paths'])})"
+        )
+        for p in result["written_paths"]:
+            print(f"  wrote: {p}")
+        print(f"  note: {payload['limitation_statement']}")
+    return 0
+
+
+def cmd_verify_delivery(service: InvestigationService, args) -> int:
+    try:
+        report = service.verify_delivery(
+            args.delivery_dir,
+            trusted_pubkey=getattr(args, "trusted_pubkey", None),
+            roe_trusted_pubkeys=getattr(args, "roe_pubkey", None),
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        err = {
+            "valid": False,
+            "overall_status": "invalid",
+            "signature_status": "missing_receipt",
+            "errors": [str(exc)],
+        }
+        if args.json:
+            _print_json(err)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json(report)
+    else:
+        badge = "VALID" if report.get("valid") else "INVALID"
+        print(
+            f"{badge} Delivery {report.get('delivery_id') or '-'} "
+            f"status={report.get('overall_status')} sig={report.get('signature_status')} "
+            f"report={((report.get('report_result') or {}).get('status'))} "
+            f"archive={((report.get('archive_result') or {}).get('status'))}"
+        )
+        for notice in report.get("notices") or []:
+            print(f"  notice: {notice}")
+        for warn in report.get("warnings") or []:
+            print(f"  warning: {warn}")
+        for err in report.get("errors") or []:
+            print(f"  error: {err}")
+        print(f"  note: {report.get('limitation_statement', '')}")
+    return 0 if report.get("valid") else 1
+
+
 def cmd_roe(_service: InvestigationService, args) -> int:
     from hub.security.roe import (
         is_within_roe_window,
@@ -1427,6 +1550,56 @@ def build_parser() -> argparse.ArgumentParser:
                             help="fail verification if the bundle is unsigned")
     verify_cmd.add_argument("--json", action="store_true")
     verify_cmd.set_defaults(handler=cmd_verify_bundle)
+
+    prep_deliv = subparsers.add_parser(
+        "prepare-delivery",
+        help="freeze one case revision and emit opaque-named deliverables + optional signed receipt",
+    )
+    prep_deliv.add_argument("target_id")
+    prep_deliv.add_argument("--out", required=True, help="output directory for delivery package")
+    prep_deliv.add_argument(
+        "--format",
+        choices=("md", "json", "html", "pdf", "docx"),
+        default="md",
+        help="report format (default: md)",
+    )
+    prep_deliv.add_argument(
+        "--audience",
+        choices=("client_redacted", "internal_review"),
+        default="client_redacted",
+    )
+    prep_deliv.add_argument("--include-archive", action="store_true", default=False)
+    prep_deliv.add_argument(
+        "--redact-pii",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="redact PII/secrets in delivered report (default: true)",
+    )
+    prep_deliv.add_argument(
+        "--archive-redact-pii",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="redact PII/secrets in delivered archive when --include-archive is set (default: true)",
+    )
+    prep_deliv.add_argument("--keep-stripped-media", action="store_true", default=False)
+    prep_deliv.add_argument("--expected-snapshot-fingerprint", default=None)
+    prep_deliv.add_argument("--sign-key", default=None, help="Ed25519 private key PEM file path")
+    prep_deliv.add_argument("--signer-key-id", default=None)
+    prep_deliv.add_argument("--trusted-pubkey", action="append", default=None)
+    prep_deliv.add_argument("--roe-pubkey", action="append", default=None)
+    prep_deliv.add_argument("--allow-draft", action="store_true", default=False)
+    prep_deliv.add_argument("--json", action="store_true")
+    prep_deliv.set_defaults(handler=cmd_prepare_delivery)
+
+    ver_deliv = subparsers.add_parser(
+        "verify-delivery",
+        help="offline-verify a delivery package directory and detached Ed25519 receipt",
+    )
+    ver_deliv.add_argument("delivery_dir")
+    ver_deliv.add_argument("--trusted-pubkey", action="append", default=None)
+    ver_deliv.add_argument("--roe-pubkey", action="append", default=None)
+    ver_deliv.add_argument("--json", action="store_true")
+    ver_deliv.set_defaults(handler=cmd_verify_delivery)
 
     roe_cmd = subparsers.add_parser(
         "roe", help="manage Ed25519 signing keys and signed Rules of Engagement envelopes")

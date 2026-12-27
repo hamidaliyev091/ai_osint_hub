@@ -54,6 +54,7 @@ _CONTROL_FILES = frozenset({
     "erkg.sqlite3-wal",
     "erkg.sqlite3-shm",
     REVIEW_DECISIONS_FILENAME,
+    "latest_receipt_ref.json",
 })
 _SECRET_KEY_NAMES = frozenset({"vault.key"})
 _SECRET_KEY_EXTENSIONS = frozenset({".key", ".pem"})
@@ -1453,6 +1454,8 @@ def _compute_review_snapshot(
     next_action = _NEXT_ACTIONS[review_state]
     if review_state == "needs_review" and len(open_non_excluded) != 1:
         next_action = f"Review {len(open_non_excluded)} open disagreements"
+    from hub.receipt import load_latest_receipt_ref
+
     summary = CaseSummaryProjection(
         target_id=target_id,
         display_title=display_title,
@@ -1463,7 +1466,7 @@ def _compute_review_snapshot(
         stored_claim_count=counts["stored_claim_count"],
         reportable_claim_count=counts["reportable_claim_count"],
         next_action=next_action,
-        latest_receipt_ref=None,
+        latest_receipt_ref=load_latest_receipt_ref(case_dir),
         error_detail="; ".join(integrity_issues[:3]) if integrity_issues else None,
     )
     return snapshot, claim_details, summary
@@ -1842,6 +1845,9 @@ def freeze_case_for_delivery(
     license_path: Optional[str] = None,
     license_pubkey: Optional[str] = None,
     trusted_pubkey: bytes | str | Path | None = None,
+    roe_trusted_pubkeys: Any = None,
+    delivery_id: Optional[str] = None,
+    opaque_filenames: bool = False,
 ) -> dict[str, Any]:
     """Freeze one SQLite + file revision and generate report + optional archive from it."""
     case_dir = _safe_case_dir(inv_root, target_id)
@@ -1922,8 +1928,16 @@ def freeze_case_for_delivery(
         report_bytes = report_result.get("content_bytes")
         if report_bytes is None:
             report_bytes = str(report_result.get("content") or "").encode("utf-8")
-        safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in target_id) or "case"
-        report_filename = f"{safe_id}-report.{report_result['format']}"
+        if opaque_filenames:
+            from hub.receipt import generate_delivery_id
+            import re as _re
+
+            prefix = str(delivery_id or "").strip() or generate_delivery_id()
+            if not _re.fullmatch(r"dlv_[0-9a-f]{16}", prefix):
+                raise ReviewError(f"invalid opaque delivery_id: {delivery_id!r}")
+        else:
+            prefix = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in target_id) or "case"
+        report_filename = f"{prefix}-report.{report_result['format']}"
         files: list[dict[str, Any]] = [{
             "role": "report",
             "filename": report_filename,
@@ -1957,7 +1971,7 @@ def freeze_case_for_delivery(
                 signer_key_id=signer_key_id,
             )
             archive_digest = _sha256_bytes(archive_bytes)
-            archive_filename = f"{safe_id}.osintcase.zip"
+            archive_filename = f"{prefix}.osintcase.zip"
             files.append({
                 "role": "archive",
                 "filename": archive_filename,
@@ -1965,7 +1979,11 @@ def freeze_case_for_delivery(
                 "bytes": len(archive_bytes),
                 "format": "osintcase.zip",
             })
-            vrep = verify_case_bundle(archive_bytes, trusted_pubkey=trusted_pubkey)
+            vrep = verify_case_bundle(
+                archive_bytes,
+                trusted_pubkey=trusted_pubkey,
+                roe_trusted_pubkeys=roe_trusted_pubkeys,
+            )
             out_signer_key_id = vrep.signer_key_id or ""
             trust_status = vrep.trust_status
             verification_result = {
@@ -1974,6 +1992,25 @@ def freeze_case_for_delivery(
                 "report_verified": False,
                 "bundle_verification": vrep.model_dump(mode="json"),
             }
+
+        _, staged_claim_details, _ = _compute_review_snapshot(
+            staged_case,
+            target_id,
+            audience_override=live_snap.audience,
+            redaction_override=eff_profile,
+            include_claim_details=True,
+            path_remap_root=case_dir,
+        )
+        staged_legacy_count = sum(1 for c in staged_claim_details if c.legacy_assessment)
+        staged_meta_only_count = sum(
+            1 for a in staged_snap.artifact_references if a.availability == "metadata_only"
+        )
+        staged_truncated_count = sum(
+            1 for a in staged_snap.artifact_references if a.transformation == "truncated"
+        )
+        staged_excluded_conflict_count = sum(
+            1 for d in staged_snap.conflict_dispositions if d.get("excluded") and not d.get("resolved")
+        )
 
     delivery = DeliveryResultProjection(
         snapshot_fingerprint=staged_snap.snapshot_fingerprint,
@@ -2000,6 +2037,10 @@ def freeze_case_for_delivery(
         },
         "archive_bytes": archive_bytes,
         "archive_manifest": archive_manifest,
+        "legacy_assessment_count": staged_legacy_count,
+        "metadata_only_artifact_count": staged_meta_only_count,
+        "truncated_artifact_count": staged_truncated_count,
+        "excluded_conflict_count": staged_excluded_conflict_count,
     }
 
 
