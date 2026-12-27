@@ -1,0 +1,3 @@
+# Preserve exact raw bytes for cryptographic delivery receipt fixtures across
+# Windows (core.autocrlf=true), macOS, and Linux checkouts.
+tests/fixtures/receipts/** -text -whitespace
