@@ -69,6 +69,7 @@ ReviewState = Literal[
     "ready_to_prepare",
     "review_changes",
 ]
+LatestReceiptRefStatus = Literal["absent", "current", "stale", "corrupt"]
 AvailabilityKind = Literal[
     "exact_match",
     "missing_file",
@@ -232,6 +233,9 @@ class ReviewSnapshot(BaseModel):
     approved_snapshot_fingerprint: Optional[str] = None
     approved_at: Optional[str] = None
     stale_reasons: list[str] = Field(default_factory=list)
+    latest_receipt_ref: Optional[dict[str, Any]] = None
+    latest_receipt_ref_status: LatestReceiptRefStatus = "absent"
+    latest_receipt_ref_warning: Optional[str] = None
 
 
 class CaseSummaryProjection(BaseModel):
@@ -249,6 +253,8 @@ class CaseSummaryProjection(BaseModel):
     reportable_claim_count: int = Field(default=0, ge=0)
     next_action: str
     latest_receipt_ref: Optional[dict[str, Any]] = None
+    latest_receipt_ref_status: LatestReceiptRefStatus = "absent"
+    latest_receipt_ref_warning: Optional[str] = None
     error_detail: Optional[str] = None
 
 
@@ -951,6 +957,7 @@ def _compute_review_snapshot(
     decisions, decisions_err = load_review_decisions(case_dir, strict=False)
     audience: Audience = audience_override or decisions["audience"]  # type: ignore[assignment]
     profile = redaction_override or RedactionProfile.model_validate(decisions["redaction_profile"])
+    from hub.receipt import inspect_latest_receipt_ref
 
     try:
         data = _load_case_data_ro(case_dir, target_id)
@@ -960,6 +967,15 @@ def _compute_review_snapshot(
         issues = [f"unreadable_database: {err}"]
         if decisions_err:
             issues.append(decisions_err)
+        receipt_ref, receipt_ref_status, receipt_ref_warning = inspect_latest_receipt_ref(
+            case_dir,
+            current_snapshot_fingerprint=None,
+        )
+        early_limitations = ["Case database could not be opened read-only."]
+        if receipt_ref_status == "corrupt":
+            early_limitations.append(
+                "Latest delivery receipt reference (latest_receipt_ref.json) is corrupted or unreadable; issue a new signed delivery to regenerate it."
+            )
         snap = ReviewSnapshot(
             target_id=target_id,
             case_revision_fingerprint=empty_fp,
@@ -971,8 +987,11 @@ def _compute_review_snapshot(
             audience=audience,
             redaction_profile=profile,
             report_affecting_content_hash=empty_fp,
-            limitations=["Case database could not be opened read-only."],
+            limitations=early_limitations,
             approved=False,
+            latest_receipt_ref=receipt_ref,
+            latest_receipt_ref_status=receipt_ref_status,
+            latest_receipt_ref_warning=receipt_ref_warning,
         )
         summary = CaseSummaryProjection(
             target_id=target_id,
@@ -981,6 +1000,9 @@ def _compute_review_snapshot(
             run_status="unknown",
             review_state="check_case",
             next_action=_NEXT_ACTIONS["check_case"],
+            latest_receipt_ref=receipt_ref,
+            latest_receipt_ref_status=receipt_ref_status,
+            latest_receipt_ref_warning=receipt_ref_warning,
             error_detail=err,
         )
         return snap, [], summary
@@ -991,6 +1013,15 @@ def _compute_review_snapshot(
     if data.get("missing_investigation"):
         err = "; ".join(integrity_issues) or "missing investigation row"
         empty_fp = _sha256_canonical({"target_id": target_id, "error": err})
+        receipt_ref, receipt_ref_status, receipt_ref_warning = inspect_latest_receipt_ref(
+            case_dir,
+            current_snapshot_fingerprint=None,
+        )
+        early_limitations = ["Investigation metadata row is missing from erkg.sqlite3."]
+        if receipt_ref_status == "corrupt":
+            early_limitations.append(
+                "Latest delivery receipt reference (latest_receipt_ref.json) is corrupted or unreadable; issue a new signed delivery to regenerate it."
+            )
         snap = ReviewSnapshot(
             target_id=target_id,
             case_revision_fingerprint=empty_fp,
@@ -1002,8 +1033,11 @@ def _compute_review_snapshot(
             audience=audience,
             redaction_profile=profile,
             report_affecting_content_hash=empty_fp,
-            limitations=["Investigation metadata row is missing from erkg.sqlite3."],
+            limitations=early_limitations,
             approved=False,
+            latest_receipt_ref=receipt_ref,
+            latest_receipt_ref_status=receipt_ref_status,
+            latest_receipt_ref_warning=receipt_ref_warning,
         )
         summary = CaseSummaryProjection(
             target_id=target_id,
@@ -1012,6 +1046,9 @@ def _compute_review_snapshot(
             run_status="unknown",
             review_state="check_case",
             next_action=_NEXT_ACTIONS["check_case"],
+            latest_receipt_ref=receipt_ref,
+            latest_receipt_ref_status=receipt_ref_status,
+            latest_receipt_ref_warning=receipt_ref_warning,
             error_detail=err,
         )
         return snap, [], summary
@@ -1382,6 +1419,19 @@ def _compute_review_snapshot(
     if not isinstance(scope_dict.get("roe"), dict):
         limitations.append("Authorization document (RoE) absent.")
 
+    receipt_ref, receipt_ref_status, receipt_ref_warning = inspect_latest_receipt_ref(
+        case_dir,
+        current_snapshot_fingerprint=snapshot_fingerprint,
+    )
+    if receipt_ref_status == "corrupt":
+        limitations.append(
+            "Latest delivery receipt reference (latest_receipt_ref.json) is corrupted or unreadable; issue a new signed delivery to regenerate it."
+        )
+    elif receipt_ref_status == "stale":
+        limitations.append(
+            "Latest delivery receipt reference (latest_receipt_ref.json) points to a different snapshot than the current case state."
+        )
+
     # Approval & Decision 2 precedence.
     approval = decisions.get("approval")
     approved_fp = approval.get("approved_snapshot_fingerprint") if isinstance(approval, dict) else None
@@ -1443,6 +1493,9 @@ def _compute_review_snapshot(
         approved_snapshot_fingerprint=approved_fp,
         approved_at=approved_at,
         stale_reasons=stale_reasons,
+        latest_receipt_ref=receipt_ref,
+        latest_receipt_ref_status=receipt_ref_status,
+        latest_receipt_ref_warning=receipt_ref_warning,
     )
 
     counts = {
@@ -1454,7 +1507,6 @@ def _compute_review_snapshot(
     next_action = _NEXT_ACTIONS[review_state]
     if review_state == "needs_review" and len(open_non_excluded) != 1:
         next_action = f"Review {len(open_non_excluded)} open disagreements"
-    from hub.receipt import load_latest_receipt_ref
 
     summary = CaseSummaryProjection(
         target_id=target_id,
@@ -1466,7 +1518,9 @@ def _compute_review_snapshot(
         stored_claim_count=counts["stored_claim_count"],
         reportable_claim_count=counts["reportable_claim_count"],
         next_action=next_action,
-        latest_receipt_ref=load_latest_receipt_ref(case_dir),
+        latest_receipt_ref=receipt_ref,
+        latest_receipt_ref_status=receipt_ref_status,
+        latest_receipt_ref_warning=receipt_ref_warning,
         error_detail="; ".join(integrity_issues[:3]) if integrity_issues else None,
     )
     return snapshot, claim_details, summary
@@ -1478,6 +1532,8 @@ def _compute_review_snapshot(
 
 def list_case_summaries(inv_root: Path) -> dict[str, Any]:
     """Read-only summary inbox across all case directories under ``inv_root``."""
+    from hub.receipt import inspect_latest_receipt_ref
+
     root = inv_root.resolve()
     summaries: list[CaseSummaryProjection] = []
     if root.exists():
@@ -1498,6 +1554,10 @@ def list_case_summaries(inv_root: Path) -> dict[str, Any]:
                 or (entry / "raw").exists()
                 or (entry / "media").exists()
             ):
+                receipt_ref, receipt_ref_status, receipt_ref_warning = inspect_latest_receipt_ref(
+                    entry,
+                    current_snapshot_fingerprint=None,
+                )
                 summaries.append(CaseSummaryProjection(
                     target_id=target_id,
                     display_title=f"Case {target_id}",
@@ -1505,6 +1565,9 @@ def list_case_summaries(inv_root: Path) -> dict[str, Any]:
                     run_status="unknown",
                     review_state="check_case",
                     next_action=_NEXT_ACTIONS["check_case"],
+                    latest_receipt_ref=receipt_ref,
+                    latest_receipt_ref_status=receipt_ref_status,
+                    latest_receipt_ref_warning=receipt_ref_warning,
                     error_detail="missing erkg.sqlite3",
                 ))
 
@@ -1853,6 +1916,9 @@ def freeze_case_for_delivery(
     case_dir = _safe_case_dir(inv_root, target_id)
     if not (case_dir / "erkg.sqlite3").exists():
         raise ReviewNotFoundError(f"investigation not found: {target_id}")
+    # Always fail closed if review_decisions.json exists and is corrupt (even for drafts),
+    # matching svc.report() so draft preparation cannot silently drop conflict exclusions.
+    load_review_decisions(case_dir, strict=True)
     profile = (
         redaction_profile
         if isinstance(redaction_profile, RedactionProfile)
@@ -1884,6 +1950,7 @@ def freeze_case_for_delivery(
         staged_root = Path(tmp_dir)
         staged_case = staged_root / target_id
         _stage_case_revision(case_dir, staged_case)
+        load_review_decisions(staged_case, strict=True)
 
         staged_snap, _, _ = _compute_review_snapshot(
             staged_case,
@@ -2049,6 +2116,7 @@ __all__ = [
     "REVIEW_DECISIONS_VERSION",
     "Audience",
     "ReviewState",
+    "LatestReceiptRefStatus",
     "ReviewError",
     "ReviewNotFoundError",
     "ReviewDecisionsError",

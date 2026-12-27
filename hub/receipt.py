@@ -69,6 +69,7 @@ _REPORT_EXTENSIONS = frozenset({".md", ".json", ".html", ".htm", ".pdf", ".docx"
 ReceiptAudience = Literal["client_redacted", "internal_review"]
 MediaPolicy = Literal["omitted", "stripped", "original"]
 FileRole = Literal["report", "archive"]
+LatestReceiptRefStatus = Literal["absent", "current", "stale", "corrupt"]
 OverallStatus = Literal[
     "missing_receipt",
     "unsupported_version",
@@ -1423,30 +1424,85 @@ def prepare_delivery(
     }
 
 
-def load_latest_receipt_ref(case_dir: Path) -> Optional[dict[str, Any]]:
-    """Read non-identifying ``latest_receipt_ref.json`` safely (never mutates DB)."""
+def inspect_latest_receipt_ref(
+    case_dir: Path,
+    *,
+    current_snapshot_fingerprint: Optional[str] = None,
+) -> tuple[Optional[dict[str, Any]], LatestReceiptRefStatus, Optional[str]]:
+    """Inspect non-identifying ``latest_receipt_ref.json`` with explicit status.
+
+    Returns ``(ref, status, warning)`` where ``status`` is one of
+    ``absent | current | stale | corrupt``. Never mutates the DB or files.
+    """
     path = case_dir / LATEST_RECEIPT_REF_FILENAME
-    if not path.is_file() or path.is_symlink():
-        return None
+    if not path.exists() and not path.is_symlink():
+        return None, "absent", None
+    if path.is_symlink() or not path.is_file():
+        return (
+            None,
+            "corrupt",
+            "invalid_latest_receipt_ref: latest_receipt_ref.json is not a regular file",
+        )
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return None
+            raise ValueError("root must be a JSON object")
         did = str(raw.get("delivery_id") or "")
         if not _DELIVERY_ID_RE.fullmatch(did):
-            return None
-        return {
-            "delivery_id": did,
-            "snapshot_fingerprint": str(raw.get("snapshot_fingerprint") or ""),
-            "issued_at_utc": str(raw.get("issued_at_utc") or ""),
-            "receipt_version": str(raw.get("receipt_version") or ""),
-            "signer_key_id": str(raw.get("signer_key_id") or ""),
-            "overall_status": str(raw.get("overall_status") or ""),
-            "archive_included": bool(raw.get("archive_included", False)),
-            "report_format": str(raw.get("report_format") or ""),
-        }
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
+            raise ValueError("invalid delivery_id")
+        snap_fp = str(raw.get("snapshot_fingerprint") or "")
+        if not _SHA256_HEX_RE.fullmatch(snap_fp):
+            raise ValueError("invalid snapshot_fingerprint")
+    except OSError as exc:
+        return (
+            None,
+            "corrupt",
+            f"invalid_latest_receipt_ref: unreadable file ({type(exc).__name__})",
+        )
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        return None, "corrupt", f"invalid_latest_receipt_ref: {exc}"
+
+    ref: dict[str, Any] = {
+        "delivery_id": did,
+        "snapshot_fingerprint": snap_fp,
+        "issued_at_utc": str(raw.get("issued_at_utc") or ""),
+        "receipt_version": str(raw.get("receipt_version") or ""),
+        "signer_key_id": str(raw.get("signer_key_id") or ""),
+        "overall_status": str(raw.get("overall_status") or ""),
+        "archive_included": bool(raw.get("archive_included", False)),
+        "report_format": str(raw.get("report_format") or ""),
+    }
+    if current_snapshot_fingerprint is not None:
+        matches = snap_fp == current_snapshot_fingerprint
+        ref["matches_live_snapshot"] = matches
+        ref["status"] = "current" if matches else "stale"
+        if matches:
+            return ref, "current", None
+        return (
+            ref,
+            "stale",
+            "latest_receipt_ref_snapshot_mismatch: latest receipt refers to a different snapshot than the current case state",
+        )
+    ref["matches_live_snapshot"] = None
+    ref["status"] = "stale"
+    return (
+        ref,
+        "stale",
+        "latest_receipt_ref_unverified: current case snapshot unavailable for comparison",
+    )
+
+
+def load_latest_receipt_ref(
+    case_dir: Path,
+    *,
+    current_snapshot_fingerprint: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Read non-identifying ``latest_receipt_ref.json`` safely (never mutates DB)."""
+    ref, _, _ = inspect_latest_receipt_ref(
+        case_dir,
+        current_snapshot_fingerprint=current_snapshot_fingerprint,
+    )
+    return ref
 
 
 __all__ = [
@@ -1454,6 +1510,7 @@ __all__ = [
     "DELIVERY_RECEIPT_VERSION",
     "SUPPORTED_RECEIPT_VERSIONS",
     "LATEST_RECEIPT_REF_FILENAME",
+    "LatestReceiptRefStatus",
     "LIMITATION_STATEMENT",
     "NOTICE_NO_AUDIT_EVENTS",
     "NOTICE_NO_AUTH_DOCUMENT",
@@ -1470,5 +1527,6 @@ __all__ = [
     "verify_delivery_package",
     "verify_delivery_files",
     "prepare_delivery",
+    "inspect_latest_receipt_ref",
     "load_latest_receipt_ref",
 ]

@@ -926,9 +926,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             }
             attribute_text = ""
             if attributes:
+                attr_items = list(attributes.items())
                 attribute_text = " — " + ", ".join(
                     f"`{_md_value(key)}={_md_value(value, 60)}`"
-                    for key, value in list(attributes.items())[:6])
+                    for key, value in attr_items[:6])
+                if len(attr_items) > 6:
+                    attribute_text += f" (+{len(attr_items) - 6} more)"
             lines.append(f"- **`{_md_value(entity['value'])}`** "
                          f"(`{entity['entity_id']}`){attribute_text}")
             visible_claims = [
@@ -936,7 +939,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                 for claim in entity.get("claims", [])
                 if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
-            for claim in visible_claims[:25]:
+            for claim in visible_claims:
                 if "entity" in claim["object"] and claim["object"].get("entity"):
                     object_text = (f"{claim['object']['entity']['type']}:"
                                    f"{_md_value(claim['object']['entity']['value'])}")
@@ -949,9 +952,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"**{claim['status']}** (confidence {claim['confidence']:.2f}; "
                     f"sources: {', '.join(claim['independent_sources']) or 'none'}) "
                     f"{_cite(claim['artifact_ids'])}")
-            remaining = len(visible_claims) - 25
-            if remaining > 1:
-                lines.append(f"  - _… {remaining} more claim(s) in JSON dossier_")
+        if len(group) > 50:
+            rem = len(group) - 50
+            lines.append(
+                f"- _… {rem} more {entity_type.replace('_', ' ')} "
+                f"entit{'y' if rem == 1 else 'ies'} in JSON dossier_"
+            )
         lines.append("")
 
     # ── 3. Relationships ──
@@ -1158,7 +1164,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             "|---|---|---|---|---|",
         ]
         for vuln in vulnerabilities:
-            targets = ", ".join(_md_value(t, 60) for t in (vuln.get("affected_targets") or [])[:5]) or _md_value(vuln.get("matched_at") or "—", 60)
+            raw_targets = vuln.get("affected_targets") or []
+            if raw_targets:
+                targets = ", ".join(_md_value(t, 60) for t in raw_targets[:5])
+                if len(raw_targets) > 5:
+                    targets += f" (+{len(raw_targets) - 5} more)"
+            else:
+                targets = _md_value(vuln.get("matched_at") or "—", 60)
             lines.append(
                 f"| `{_md_value(vuln.get('value'), 80)}` | {_md_value(vuln.get('severity', 'info'), 20)} "
                 f"| {vuln.get('status')} | {targets} | {_cite(vuln.get('artifact_ids') or [])} |"
@@ -1183,6 +1195,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"| `{_md_value(asset.get('phash') or '—', 20)}` "
                     f"| {gps_txt} | {sig_txt} | {_cite(asset.get('artifact_ids') or [])} |"
                 )
+            if len(visual_assets) > 50:
+                lines.append(f"\n_… {len(visual_assets) - 50} more visual asset(s) in JSON dossier._")
             lines.append("")
         if visual_corr:
             lines += [
@@ -1197,6 +1211,10 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"- `{_md_value(corr.get('cluster_id'), 40)}` ({match_types}): "
                     f"{len(corr.get('entity_ids') or [])} asset(s) — "
                     f"max score={corr.get('max_score', 0.0)}"
+                )
+            if len(visual_corr) > 30:
+                lines.append(
+                    f"- _… {len(visual_corr) - 30} more visual similarity cluster(s) in JSON dossier_"
                 )
             lines.append("")
 
@@ -1528,9 +1546,12 @@ footer {{
             }
             attr_text = ""
             if attributes:
+                attr_items = list(attributes.items())
                 attr_text = " — " + ", ".join(
                     f"<code>{_h(k, 60)}={_h(v, 80)}</code>"
-                    for k, v in list(attributes.items())[:6])
+                    for k, v in attr_items[:6])
+                if len(attr_items) > 6:
+                    attr_text += f' <span class="muted">(+{len(attr_items) - 6} more)</span>'
             parts.append(f"<div><b>{_h(entity.get('value'))}</b>"
                          f"{attr_text}</div>")
             visible_claims = [
@@ -1538,7 +1559,7 @@ footer {{
                 for claim in (entity.get("claims") or [])
                 if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
-            for claim in visible_claims[:40]:
+            for claim in visible_claims:
                 obj = claim.get("object") or {}
                 if isinstance(obj.get("entity"), dict):
                     object_text = (f"{_h(obj['entity'].get('type'))}:"
@@ -1547,9 +1568,12 @@ footer {{
                     object_text = f"<code>{_h(obj.get('literal'), 120)}</code>"
                 else:
                     object_text = _h(obj.get("entity_id", "?"))
+                claim_ev = claim.get("evidence") or []
                 artifacts = ", ".join(
                     f"<code>{_h(a.get('artifact_id'))}</code>"
-                    for a in (claim.get("evidence") or [])[:4])
+                    for a in claim_ev[:4])
+                if len(claim_ev) > 4:
+                    artifacts += f" (+{len(claim_ev) - 4} more)"
                 parts.append(
                     f'<div class="claim">↳ <code>{_h(claim.get("predicate"))}</code> '
                     f'→ {object_text} <span class="badge {_h(claim.get("status"))}">'
@@ -1557,6 +1581,12 @@ footer {{
                     f'<span class="muted">conf {_h(claim.get("confidence"))} · '
                     f'sources {_h(", ".join(claim.get("independent_sources") or []))}</span> '
                     f'<span class="artifact">{artifacts}</span></div>')
+        if len(group) > 100:
+            rem = len(group) - 100
+            parts.append(
+                f'<p class="muted">… {rem} more {_h(entity_type.replace("_", " "))} '
+                f'entit{"y" if rem == 1 else "ies"} in JSON dossier.</p>'
+            )
 
     # Relationships.
     parts.append(f"<h2>{next_sec()}. Relationship Map</h2>")
@@ -1569,8 +1599,10 @@ footer {{
         for relationship in relationships[:250]:
             subject = relationship.get("subject") or {}
             obj = relationship.get("object") or {}
-            cites = ", ".join(f"<code>{_h(a)}</code>"
-                              for a in (relationship.get("artifact_ids") or [])[:3])
+            rel_aids = relationship.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(a)}</code>" for a in rel_aids[:3])
+            if len(rel_aids) > 3:
+                cites += f" (+{len(rel_aids) - 3} more)"
             parts.append(
                 f"<tr><td>{_h(subject.get('value'), 120)}</td>"
                 f"<td><code>{_h(relationship.get('predicate'))}</code></td>"
@@ -1580,6 +1612,10 @@ footer {{
                 f"<td>{_h(relationship.get('confidence'))}</td>"
                 f"<td>{cites}</td></tr>")
         parts.append("</table>")
+        if len(relationships) > 250:
+            parts.append(
+                f'<p class="muted">… {len(relationships) - 250} more edge(s) in JSON dossier.</p>'
+            )
 
     # Contradictions.
     parts.append(f"<h2>{next_sec()}. Contradictions</h2>")
@@ -1597,8 +1633,10 @@ footer {{
             value = obj.get("literal")
             if value is None and isinstance(obj.get("entity"), dict):
                 value = obj["entity"].get("value")
-            cites = ", ".join(f"<code>{_h(a)}</code>"
-                              for a in (claim.get("artifact_ids") or [])[:3])
+            claim_aids = claim.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(a)}</code>" for a in claim_aids[:3])
+            if len(claim_aids) > 3:
+                cites += f" (+{len(claim_aids) - 3} more)"
             parts.append(
                 f'<div class="claim">{_h(label)}: <code>{_h(value, 160)}</code> '
                 f'<span class="badge CONTRADICTED">CONTRADICTED</span> '
@@ -1631,7 +1669,10 @@ footer {{
                 value = obj.get("literal")
                 if value is None and isinstance(obj.get("entity"), dict):
                     value = obj["entity"].get("value")
-                cites = ", ".join(f"<code>{_h(a)}</code>" for a in (claim.get("artifact_ids") or [])[:3])
+                claim_aids = claim.get("artifact_ids") or []
+                cites = ", ".join(f"<code>{_h(a)}</code>" for a in claim_aids[:3])
+                if len(claim_aids) > 3:
+                    cites += f" (+{len(claim_aids) - 3} more)"
                 parts.append(
                     f'<div class="claim">{_h(label)} (<code>{_h(claim.get("claim_id"))}</code>): '
                     f'<code>{_h(value, 160)}</code> <span class="badge CONTRADICTED">CONTRADICTED</span> '
@@ -1700,6 +1741,10 @@ footer {{
                 f'<td><div class="snippet">{_h(artifact.get("raw_evidence_snippet"), 300)}'
                 f"</div></td></tr>")
         parts.append("</table>")
+        if len(artifacts) > 300:
+            parts.append(
+                f'<p class="muted">… {len(artifacts) - 300} more artifact(s) in JSON dossier.</p>'
+            )
 
     parts.append(
         f"<h2>{next_sec()}. Method &amp; Epistemic Model</h2>"
@@ -1727,11 +1772,13 @@ footer {{
         )
         for insight in ai_insights:
             prov = insight.get("epistemic_provenance") or "AI_INFERRED"
+            valid_cites = [aid for aid in (insight.get("cited_artifact_ids") or []) if aid]
             cites = ", ".join(
                 f"<code>{_h(aid)}</code>"
-                for aid in (insight.get("cited_artifact_ids") or [])[:12]
-                if aid
+                for aid in valid_cites[:12]
             )
+            if len(valid_cites) > 12:
+                cites += f" (+{len(valid_cites) - 12} more)"
             parts.append('<div class="ai-item">')
             parts.append(
                 f'<div><span class="badge AI_INFERRED">{_h(prov, 40)}</span> '
@@ -1754,8 +1801,17 @@ footer {{
         parts.append(f"<h2>{next_sec()}. Security &amp; Vulnerability Findings</h2>")
         parts.append("<table><tr><th>Finding</th><th>Severity</th><th>Status</th><th>Targets</th><th>Evidence</th></tr>")
         for vuln in vulnerabilities:
-            targets = ", ".join(_h(t, 80) for t in (vuln.get("affected_targets") or [])[:5]) or _h(vuln.get("matched_at") or "—", 80)
-            cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (vuln.get("artifact_ids") or [])[:8])
+            raw_targets = vuln.get("affected_targets") or []
+            if raw_targets:
+                targets = ", ".join(_h(t, 80) for t in raw_targets[:5])
+                if len(raw_targets) > 5:
+                    targets += f" (+{len(raw_targets) - 5} more)"
+            else:
+                targets = _h(vuln.get("matched_at") or "—", 80)
+            vuln_aids = vuln.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in vuln_aids[:8])
+            if len(vuln_aids) > 8:
+                cites += f" (+{len(vuln_aids) - 8} more)"
             parts.append(
                 f"<tr><td><code>{_h(vuln.get('value'), 120)}</code></td>"
                 f"<td>{_h(vuln.get('severity', 'info'), 24)}</td>"
@@ -1773,7 +1829,10 @@ footer {{
             for asset in visual_assets[:50]:
                 gps_txt = _h(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 60)
                 sig_txt = _h(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 120)
-                cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (asset.get("artifact_ids") or [])[:6])
+                asset_aids = asset.get("artifact_ids") or []
+                cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in asset_aids[:6])
+                if len(asset_aids) > 6:
+                    cites += f" (+{len(asset_aids) - 6} more)"
                 parts.append(
                     f"<tr><td><code>{_h(asset.get('filename') or asset.get('entity_id'), 80)}</code></td>"
                     f"<td><code>{_h(str(asset.get('sha256', ''))[:16])}…</code></td>"
@@ -1781,6 +1840,10 @@ footer {{
                     f"<td>{gps_txt}</td><td>{sig_txt}</td><td>{cites}</td></tr>"
                 )
             parts.append("</table>")
+            if len(visual_assets) > 50:
+                parts.append(
+                    f'<p class="muted">… {len(visual_assets) - 50} more visual asset(s) in JSON dossier.</p>'
+                )
         if visual_corr:
             parts.append('<p class="muted">Visual similarity correlations (pHash / CLIP cosine) are investigative leads requiring analyst verification.</p><ul>')
             for corr in visual_corr[:30]:
@@ -1791,6 +1854,10 @@ footer {{
                     f"max score={_h(corr.get('max_score', 0.0))}</li>"
                 )
             parts.append("</ul>")
+            if len(visual_corr) > 30:
+                parts.append(
+                    f'<p class="muted">… {len(visual_corr) - 30} more visual similarity cluster(s) in JSON dossier.</p>'
+                )
 
     correlated = dossier.get("correlated_findings") or []
     if correlated:
@@ -1800,9 +1867,12 @@ footer {{
             "<th>Status</th><th>Summary</th><th>Evidence</th></tr>"
         )
         for cf in correlated:
+            cf_aids = cf.get("cited_artifact_ids") or []
             cites = ", ".join(
-                f"<code>{_h(aid)}</code>" for aid in (cf.get("cited_artifact_ids") or [])[:8]
+                f"<code>{_h(aid)}</code>" for aid in cf_aids[:8]
             )
+            if len(cf_aids) > 8:
+                cites += f" (+{len(cf_aids) - 8} more)"
             parts.append(
                 f"<tr><td><code>{_h(cf.get('rule_id'), 50)}</code></td>"
                 f"<td>{_h(cf.get('title'), 100)}</td>"

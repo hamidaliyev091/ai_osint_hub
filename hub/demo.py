@@ -633,6 +633,7 @@ def seed_demo_case(
             store.create_investigation(
                 InvestigationState(
                     target_id=DEMO_TARGET_ID,
+                    title=DEMO_TITLE,
                     raw_input=config.raw_input,
                     created_at=_BASE_TS,
                     updated_at="2026-11-20T09:03:45+00:00",
