@@ -60,6 +60,11 @@
     if (cls) { node.setAttribute("class", cls); }
     return node;
   }
+  function selectOption(text, value) {
+    var option = make("option", "", text);
+    option.value = value;
+    return option;
+  }
   function readList(id) {
     var input = byId(id);
     if (!input) { return []; }
@@ -141,12 +146,13 @@
     return wrapped;
   }
   function showError(err) {
-    var node = byId("ui-message");
+    var node = byId(byId("new-investigation-modal").hidden ? "workbench-error" : "ui-message");
     if (!node) { return; }
     node.classList.add("error");
     node.textContent = (err && err.message) ? err.message : String(err);
   }
   function clearError() {
+    setText("workbench-error", "");
     var node = byId("ui-message");
     if (node) { node.classList.remove("error"); node.textContent = ""; }
   }
@@ -158,21 +164,24 @@
     return status === "completed" || status === "terminated" || status === "failed" || status === "cancelled";
   }
   function settleCompleted(terminalStatus, stopReason) {
+    var tid = state.targetId;
     var resolved = terminalStatus || payloadStatus() || "completed";
     setStatus(resolved, resolved === "completed", stopReason);
     refreshState().then(function () {
-      fetchDossier();
-      fetchTimeline();
+      if (tid !== state.targetId || byId("workspace-view").hidden) { return; }
       updateDownloads();
       refreshCases();
     }).catch(function (err) { showError(err); });
   }
   function waitForCompletionAfterTimeout() {
     setStatus("waiting");
+    var tid = state.targetId;
     var attempts = 0;
     function tick() {
+      if (tid !== state.targetId || byId("workspace-view").hidden) { return; }
       attempts += 1;
       refreshState().then(function () {
+        if (tid !== state.targetId || byId("workspace-view").hidden) { return; }
         var inv = (state.payload && state.payload.investigation) || {};
         var status = payloadStatus();
         if (isTerminalStatus(status)) {
@@ -228,10 +237,9 @@
   }
 
   function syncAuthControls() {
-    var lockBtn = byId("auth-lock-btn");
-    if (lockBtn) {
-      lockBtn.hidden = !getAuthToken();
-    }
+    var signedIn = !!getAuthToken();
+    byId("auth-lock-btn").hidden = !signedIn;
+    byId("open-auth-token").hidden = signedIn;
   }
 
   function openAuthTokenModal(errorMessage) {
@@ -258,14 +266,12 @@
 
   function handleAuthRequired(message, usedToken) {
     var currentTok = getAuthToken();
-    if (usedToken && currentTok && usedToken === currentTok) {
-      clearAuthToken();
-    } else if (!usedToken && currentTok && state.authLocked) {
-      clearAuthToken();
-    }
+    if (currentTok && usedToken !== currentTok) { return; }
+    if (currentTok) { clearAuthToken(); }
     state.authRequired = true;
     var firstLock = !state.authLocked;
     state.authLocked = true;
+    if (firstLock) { clearLockedWorkbenchViews(); }
     syncScanImportVisibility();
     setStatus("locked");
     setText("tools-summary-badge", "locked");
@@ -285,13 +291,13 @@
     }
   }
 
-  function clearLockedWorkbenchViews() {
+  function clearCaseViews() {
     dossierRequest += 1;
-    byId("report-redact-pii").checked = true;
-    byId("export-redact-pii").checked = true;
-    byId("export-keep-stripped-media").checked = false;
+    var message = state.authLocked ? "Session locked." : state.targetId ? "Loading case…" : "No case selected.";
+    state.payload = null;
+    state.overview = null;
+    state.visuals = null;
     state.analytics = null;
-    state.toolsData = null;
     state.findings = [];
     state.lastIngest = null;
     state.selectedNode = null;
@@ -299,6 +305,8 @@
     state.graphView.shortestPathNodes = {};
     state.graphView.shortestPathEdges = {};
     state.graphView.hidden = {};
+    state.graphView.cluster = "";
+    setText("stats-line", "");
     syncScanImportVisibility();
     var scanBanner = byId("scan-import-banner");
     if (scanBanner) {
@@ -329,43 +337,41 @@
     if (firstRun) { firstRun.hidden = false; }
     renderOverview(null);
     var ovContent = byId("overview-content");
-    if (ovContent) { ovContent.textContent = ""; }
+    byId("overview-empty").hidden = !!state.targetId;
+    ovContent.hidden = !state.targetId;
+    ovContent.textContent = state.targetId ? message : "";
     var visGrid = byId("visuals-grid");
     if (visGrid) {
       visGrid.textContent = "";
-      visGrid.appendChild(make("p", "muted", "Unlock Workbench to inspect visual assets."));
+      visGrid.appendChild(make("p", "muted", message));
     }
     var visClusters = byId("visuals-clusters");
     if (visClusters) { visClusters.textContent = ""; }
-    setText("media-results", "Session locked.");
-    var dosRendered = byId("dossier-rendered");
-    if (dosRendered) {
-      dosRendered.textContent = "";
-      dosRendered.appendChild(make("p", "muted", "Session locked."));
-    }
-    setText("dossier-text", "Session locked.");
+    setText("media-results", state.authLocked ? message : "");
+    setText("dossier-rendered", message);
+    setText("dossier-text", message);
     var tlList = byId("timeline-list");
     if (tlList) {
       tlList.textContent = "";
-      tlList.appendChild(make("li", "muted", "Session locked."));
+      tlList.appendChild(make("li", "muted", message));
     }
     setText("timeline-summary", "");
-    setText("diff-results", "Session locked.");
+    setText("diff-results", state.authLocked ? message : "");
     var telEl = byId("telemetry");
     if (telEl) {
       telEl.textContent = "";
-      telEl.appendChild(make("p", "muted", "Session locked."));
+      telEl.appendChild(make("p", "muted", message));
     }
     var aiList = byId("ai-insights-list");
     if (aiList) { aiList.textContent = ""; }
     setText("epistemic-badge", "—");
-    setText("inspector-title", "locked");
+    setText("inspector-title", state.authLocked ? "locked" : "select a node, card, or image");
     setText("artifact-sha", "—");
     setText("artifact-tool", "—");
     setText("artifact-confidence", "—");
-    setText("artifact-snippet", "Session locked.");
+    setText("artifact-snippet", state.authLocked ? message : "Select an item to inspect its cited evidence.");
     setText("path-status-line", "");
-    ["inspector-quarantine", "inspector-contradictions", "inspector-claims", "tools-health-list"].forEach(function (cid) {
+    ["inspector-quarantine", "inspector-contradictions", "inspector-claims"].forEach(function (cid) {
       var node = byId(cid);
       if (node) { node.textContent = ""; }
     });
@@ -373,14 +379,27 @@
       var btn = byId(bid);
       if (btn) { btn.disabled = true; }
     });
-    ["case-select", "diff-target-select", "cluster-filter"].forEach(function (sid, idx) {
-      var sel = byId(sid);
-      if (!sel) { return; }
-      sel.textContent = "";
-      var opt = make("option", "", idx === 2 ? "All clusters" : (idx === 0 ? "— current / new —" : "Diff against case…"));
-      opt.value = "";
-      sel.appendChild(opt);
-    });
+    byId("cluster-filter").replaceChildren(selectOption("All clusters", ""));
+  }
+
+  function clearLockedWorkbenchViews() {
+    casesRequest += 1;
+    state.casesList = [];
+    state.targetId = null;
+    state.toolsData = null;
+    inboxFilter = "all";
+    byId("inbox-view").removeAttribute("aria-busy");
+    byId("report-redact-pii").checked = true;
+    byId("export-redact-pii").checked = true;
+    byId("export-keep-stripped-media").checked = false;
+    byId("case-select").replaceChildren(selectOption("— current / new —", ""));
+    byId("diff-target-select").replaceChildren(selectOption("Diff against case…", ""));
+    setText("target-label", "no active case");
+    setText("tools-health-list", "");
+    syncCaseSearch("");
+    updateDownloads();
+    clearCaseViews();
+    showInbox();
     ["tools-count-ready", "tools-count-blocked", "tools-count-keys", "tools-count-missing"].forEach(function (tid) {
       setText(tid, "0");
     });
@@ -389,21 +408,6 @@
 
   function lockWorkbenchSession() {
     clearAuthToken();
-    if (state.source) {
-      try { state.source.close(); } catch (err) { /* ignore */ }
-      state.source = null;
-    }
-    state.casesList = [];
-    state.targetId = null;
-    state.payload = null;
-    state.overview = null;
-    state.visuals = null;
-    state.authLocked = true;
-    setText("target-label", "no active case");
-    setText("stats-line", "");
-    renderCasesList();
-    updateDownloads();
-    clearLockedWorkbenchViews();
     handleAuthRequired("Session locked. Enter your Bearer API token to unlock.");
   }
 
@@ -438,16 +442,12 @@
       if (banner) { banner.hidden = true; }
       clearError();
       setStatus("unlocked");
-      return Promise.all([
-        refreshCases(),
-        refreshToolsHealth(),
-        refreshAiStatus(false)
-      ]).then(function () {
-        if (state.targetId) {
-          refreshState();
-          connectStream();
-        }
-      });
+      if (!byId("workspace-view").hidden) {
+        refreshToolsHealth();
+        refreshAiStatus(false);
+        if (state.targetId) { refreshState(); }
+      }
+      return refreshCases();
     }).catch(function (err) {
       openAuthTokenModal((err && err.message) ? err.message : String(err));
     }).finally(function () {
@@ -615,18 +615,11 @@
     }).then(function (data) {
       if (!data || !data.target_id) { throw new Error("no target_id returned"); }
       closeNewInvestigationModal();
-      state.targetId = data.target_id;
-      state.selectedNode = null;
-      state.pathSourceId = null;
-      state.graphView.shortestPathNodes = {};
-      state.graphView.shortestPathEdges = {};
-      setText("target-label", data.target_id);
+      var pending = selectCaseById(data.target_id);
       setStatus(data.status === "started" ? "running" : String(data.status || ""));
-      activateTab("overview");
       if (data.status === "started") { connectStream(); }
-      updateDownloads();
       refreshCases();
-      return refreshState();
+      return pending;
     }).catch(function (err) { setStatus("error"); showError(err); });
   }
 
@@ -760,12 +753,14 @@
   }
 
   function refreshState() {
-    if (!state.targetId) {
+    var tid = state.targetId;
+    if (!tid || byId("workspace-view").hidden) {
       syncScanImportVisibility();
       return Promise.resolve();
     }
     syncScanImportVisibility();
-    return api("/api/investigations/" + encodeURIComponent(state.targetId)).then(function (payload) {
+    return api("/api/investigations/" + encodeURIComponent(tid)).then(function (payload) {
+      if (tid !== state.targetId || byId("workspace-view").hidden) { return; }
       state.payload = payload;
       syncStatusFromInvestigation(payload.investigation);
       renderGraph(payload);
@@ -781,12 +776,13 @@
       fetchTimeline();
       clearError();
     }).catch(function (err) {
+      if (tid !== state.targetId || byId("workspace-view").hidden) { return; }
       if (isTransientNetworkError(err)) {
-        if (state.targetId) {
-          window.setTimeout(function () { refreshState(); }, 1200);
-        }
+        window.setTimeout(function () { if (tid === state.targetId) { refreshState(); } }, 1200);
         return;
       }
+      setStatus("error");
+      setText("overview-content", "Case unavailable. Return to the inbox to refresh the case list.");
       showError(err);
     });
   }
@@ -894,14 +890,19 @@
     });
   }
 
+  function fetchCasePart(part, render) {
+    var tid = state.targetId;
+    if (!tid || byId("workspace-view").hidden) { return Promise.resolve(); }
+    return api("/api/investigations/" + encodeURIComponent(tid) + "/" + part).then(function (data) {
+      if (tid === state.targetId) { render(data); }
+    });
+  }
+
   function fetchFindings() {
-    if (!state.targetId) { return Promise.resolve(); }
-    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/findings")
-      .then(function (data) {
-        state.findings = (data && data.findings) || [];
-        renderAttackPaths();
-      })
-      .catch(function () { /* non-blocking findings fetch */ });
+    return fetchCasePart("findings", function (data) {
+      state.findings = (data && data.findings) || [];
+      renderAttackPaths();
+    }).catch(function () { /* non-blocking findings fetch */ });
   }
 
   function inspectEntityById(entityId) {
@@ -916,13 +917,15 @@
   }
 
   function fetchOverview() {
-    if (!state.targetId) { return Promise.resolve(); }
-    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/overview")
-      .then(function (data) {
-        state.overview = data;
-        renderOverview(data);
-      })
-      .catch(function () { /* non-blocking overview */ });
+    var tid = state.targetId;
+    return fetchCasePart("overview", function (data) {
+      state.overview = data;
+      renderOverview(data);
+    }).catch(function () {
+      if (tid === state.targetId && !state.overview) {
+        setText("overview-content", "Overview unavailable. Select Overview to retry.");
+      }
+    });
   }
 
   function renderOverview(ov) {
@@ -1169,13 +1172,10 @@
   }
 
   function fetchVisuals() {
-    if (!state.targetId) { return Promise.resolve(); }
-    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/visuals")
-      .then(function (data) {
-        state.visuals = data;
-        renderVisuals(data);
-      })
-      .catch(function () { /* non-blocking visuals */ });
+    return fetchCasePart("visuals", function (data) {
+      state.visuals = data;
+      renderVisuals(data);
+    }).catch(function () { /* non-blocking visuals */ });
   }
 
   function renderVisuals(vis) {
@@ -1699,14 +1699,14 @@
   }
 
   function cytoscapeStyles() {
-    var cyBg = themeToken("--bg", "#f8fafc");
-    var cyText = themeToken("--text", "#0f172a");
-    var cyMuted = themeToken("--muted", "#64748b");
-    var cyEdge = themeToken("--cy-edge", "#94a3b8");
+    var cyBg = themeToken("--bg", "#f4f6f6");
+    var cyText = themeToken("--text", "#172729");
+    var cyMuted = themeToken("--muted", "#526467");
+    var cyEdge = themeToken("--cy-edge", cyMuted);
     var cyLabelBg = themeToken("--cy-label-bg", "#ffffff");
-    var cyAccent = themeToken("--accent", "#2563eb");
-    var cyCrimson = themeToken("--crimson", "#b91c1c");
-    var cyOchre = themeToken("--ochre", "#b45309");
+    var cyAccent = themeToken("--accent", "#00675d");
+    var cyCrimson = themeToken("--crimson", "#9d342c");
+    var cyOchre = themeToken("--ochre", "#854808");
     return [
       {
         selector: "node",
@@ -1719,7 +1719,7 @@
           "color": cyText,
           "font-size": "11px",
           "font-weight": "600",
-          "font-family": "Inter, Segoe UI, sans-serif",
+          "font-family": "Segoe UI, system-ui, sans-serif",
           "text-valign": "bottom",
           "text-margin-y": 6,
           "text-background-color": cyLabelBg,
@@ -2144,14 +2144,12 @@
   }
 
   function fetchAnalytics() {
-    if (!state.targetId) { return Promise.resolve(); }
-    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/analytics")
-      .then(function (data) {
-        state.analytics = data;
-        updateClusterSelect();
-        renderAnalyticsSummary();
-        if (state.payload) { renderGraph(state.payload); }
-      }).catch(function () { /* non-blocking advisory analytics */ });
+    return fetchCasePart("analytics", function (data) {
+      state.analytics = data;
+      updateClusterSelect();
+      renderAnalyticsSummary();
+      if (state.payload) { renderGraph(state.payload); }
+    }).catch(function () { /* non-blocking advisory analytics */ });
   }
 
   function findShortestPath() {
@@ -2188,29 +2186,27 @@
   }
 
   function fetchTimeline() {
-    if (!state.targetId) { return Promise.resolve(); }
-    return api("/api/investigations/" + encodeURIComponent(state.targetId) + "/timeline")
-      .then(function (data) {
-        var list = byId("timeline-list");
-        if (!list) { return; }
-        list.textContent = "";
-        var events = (data && data.events) || [];
-        setText("timeline-summary", events.length + " event(s)");
-        if (!events.length) {
-          list.appendChild(make("li", "muted", "No timeline events recorded yet."));
-          return;
+    return fetchCasePart("timeline", function (data) {
+      var list = byId("timeline-list");
+      if (!list) { return; }
+      list.textContent = "";
+      var events = (data && data.events) || [];
+      setText("timeline-summary", events.length + " event(s)");
+      if (!events.length) {
+        list.appendChild(make("li", "muted", "No timeline events recorded yet."));
+        return;
+      }
+      events.forEach(function (ev) {
+        var li = make("li");
+        li.appendChild(make("span", "timeline-ts muted", String(ev.timestamp_utc || "") + " "));
+        li.appendChild(make("span", "badge", String(ev.event_type || ev.kind || "event")));
+        li.appendChild(make("strong", "", " " + String(ev.title || "")));
+        if (ev.detail) {
+          li.appendChild(make("div", "muted", String(ev.detail).slice(0, 180)));
         }
-        events.forEach(function (ev) {
-          var li = make("li");
-          li.appendChild(make("span", "timeline-ts muted", String(ev.timestamp_utc || "") + " "));
-          li.appendChild(make("span", "badge", String(ev.event_type || ev.kind || "event")));
-          li.appendChild(make("strong", "", " " + String(ev.title || "")));
-          if (ev.detail) {
-            li.appendChild(make("div", "muted", String(ev.detail).slice(0, 180)));
-          }
-          list.appendChild(li);
-        });
-      }).catch(function () { /* ignore transient timeline errors */ });
+        list.appendChild(li);
+      });
+    }).catch(function () { /* ignore transient timeline errors */ });
   }
 
   function runCaseDiff() {
@@ -2348,14 +2344,14 @@
       var hw = data.hardware_profile || {};
       var modelVal = data.model || models[provider] || models.ollama || "";
       var visionVal = data.vision_model || models.ollama_vision || "";
-      var baseVal = data.base_url || endpoints[provider] || "";
+      var baseUrl = data.base_url || endpoints[provider] || "";
       var numCtxVal = data.num_ctx || hw.ollama_num_ctx || 8192;
-      var keepAliveVal = data.keep_alive || hw.ollama_keep_alive || "2m";
+      var keepAlive = data.keep_alive || hw.ollama_keep_alive || "2m";
       if (modelVal && byId("ai-model")) { byId("ai-model").value = modelVal; }
       if (visionVal && byId("ai-vision-model")) { byId("ai-vision-model").value = visionVal; }
-      if (baseVal && byId("ai-base-url")) { byId("ai-base-url").value = baseVal; }
+      if (baseUrl && byId("ai-base-url")) { byId("ai-base-url").value = baseUrl; }
       if (byId("ai-num-ctx")) { byId("ai-num-ctx").value = String(numCtxVal); }
-      if (byId("ai-keep-alive")) { byId("ai-keep-alive").value = String(keepAliveVal); }
+      if (byId("ai-keep-alive")) { byId("ai-keep-alive").value = String(keepAlive); }
       var reachable = !!(data.active || data.available);
       setText("ai-config-message", enabled ? (provider + (reachable ? " active" : " ready")) : "deterministic only");
       renderAiLabStatus(data);
@@ -2487,6 +2483,11 @@
     var modal = byId("tools-modal");
     if (!modal) { return; }
     modal.hidden = false;
+    if (!state.toolsData) {
+      setText("tools-health-list", "Loading tools…");
+      refreshToolsHealth();
+      return;
+    }
     renderToolsModal(filterStatus || "");
   }
 
@@ -2496,7 +2497,8 @@
   }
 
   function refreshToolsHealth() {
-    api("/api/tools").then(function (data) {
+    return api("/api/tools").then(function (data) {
+      if (state.authLocked) { return; }
       state.toolsData = data;
       setText("tools-summary-badge", (data.available || 0) + "/" + (data.total || 0));
       setText("tools-count-ready", String(data.ready !== undefined ? data.ready : (data.available || 0)));
@@ -2504,7 +2506,7 @@
       setText("tools-count-keys", String(data.needs_key || 0));
       setText("tools-count-missing", String(data.missing || 0));
       renderToolsModal("");
-    }).catch(function () { /* ignore */ });
+    }).catch(function () { setText("tools-health-list", "Tools unavailable. Reopen Tools to retry."); });
   }
 
   function runDoctorCheck() {
@@ -2519,91 +2521,258 @@
     }).catch(function (err) { showError(err); });
   }
 
-  function selectCaseById(tid) {
-    if (!tid) { return; }
-    state.targetId = tid;
-    state.selectedNode = null;
-    state.pathSourceId = null;
-    state.findings = [];
-    setText("target-label", tid);
-    syncScanImportVisibility();
-    var scanBanner = byId("scan-import-banner");
-    if (scanBanner) {
-      scanBanner.hidden = true;
-      scanBanner.className = "scan-import-banner";
-      scanBanner.textContent = "";
+  var reviewStates = {
+    needs_review: { label: "Needs review", group: "review" },
+    review_changes: { label: "Review changes", group: "review" },
+    review_report: { label: "Review report", group: "review" },
+    ready_to_prepare: { label: "Ready to prepare", group: "ready" },
+    check_case: { label: "Check case", group: "attention" },
+    in_progress: { label: "In progress", group: "attention" }
+  };
+  var inboxFilter = "all";
+  var casesRequest = 0;
+  var inboxDate = new Intl.DateTimeFormat("en-GB", {
+    day: "numeric", month: "short", year: "numeric", timeZone: "UTC"
+  });
+  var inboxTime = new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit", minute: "2-digit", timeZone: "UTC"
+  });
+
+  function caseTitle(item) {
+    return item.display_title || ("Case " + item.target_id);
+  }
+
+  function reviewMeta(item) {
+    return Object.prototype.hasOwnProperty.call(reviewStates, item.review_state)
+      ? reviewStates[item.review_state] : reviewStates.check_case;
+  }
+
+  function syncBreadcrumb() {
+    var crumb = byId("case-breadcrumb");
+    var item = state.casesList.find(function (row) { return row.target_id === state.targetId; });
+    crumb.hidden = byId("workspace-view").hidden || !state.targetId;
+    crumb.textContent = crumb.hidden ? "" : (item ? caseTitle(item) : state.targetId);
+    crumb.title = crumb.textContent;
+  }
+
+  function showWorkspace() {
+    var entering = byId("workspace-view").hidden;
+    byId("inbox-view").hidden = true;
+    byId("workspace-view").hidden = false;
+    byId("workbench").classList.add("in-workspace");
+    byId("nav-cases").removeAttribute("aria-current");
+    syncBreadcrumb();
+    if (entering) {
+      if (!state.toolsData) { refreshToolsHealth(); }
+      refreshAiStatus(false);
+      window.scrollTo(0, 0);
+      byId("back-to-inbox").focus({ preventScroll: true });
     }
-    var scanFile = byId("scan-import-file");
-    if (scanFile) { scanFile.value = ""; }
-    var scanScanner = byId("scan-import-scanner");
-    if (scanScanner) { scanScanner.value = ""; }
-    var scanStrict = byId("scan-import-strict");
-    if (scanStrict) { scanStrict.checked = false; }
-    var sel = byId("case-select");
-    if (sel) { sel.value = tid; }
+  }
+
+  function showInbox() {
+    if (state.source) { state.source.close(); state.source = null; }
+    byId("workspace-view").hidden = true;
+    byId("inbox-view").hidden = false;
+    byId("workbench").classList.remove("in-workspace");
+    byId("nav-cases").setAttribute("aria-current", "page");
+    syncBreadcrumb();
+    clearError();
+    window.scrollTo(0, 0);
+    byId("inbox-heading").focus({ preventScroll: true });
+    if (!state.authLocked) { return refreshCases(); }
+  }
+
+  function openCaseFromInbox(targetId, suggestedState) {
+    // All review states land on Overview until Review and Delivery have their own tabs.
+    selectCaseById(targetId);
+    if (suggestedState === "check_case") {
+      setText("overview-content", "This case needs an integrity check.");
+    }
+  }
+
+  function selectCaseById(tid) {
+    if (!tid || state.authLocked) { return; }
+    if (state.source) { state.source.close(); state.source = null; }
+    clearError();
+    state.targetId = tid;
+    clearCaseViews();
+    setText("target-label", tid);
+    setStatus("loading");
+    showWorkspace();
+    setActiveTab("overview");
+    byId("case-select").value = tid;
     renderCasesList();
     updateDownloads();
-    if (window.innerWidth <= 960 && byId("workbench")) {
-      byId("workbench").classList.add("rail-left-collapsed");
-    }
-    refreshState();
+    if (window.innerWidth <= 960) { byId("workbench").classList.add("rail-left-collapsed"); }
+    return refreshState();
+  }
+
+  function matchesCase(item, query) {
+    return !query || caseTitle(item).toLowerCase().includes(query) || item.target_id.toLowerCase().includes(query);
   }
 
   function renderCasesList() {
-    var box = byId("case-list");
-    if (!box) { return; }
-    var filterEl = byId("case-filter");
-    var q = filterEl ? String(filterEl.value || "").trim().toLowerCase() : "";
-    var items = (state.casesList || []).filter(function (item) {
-      if (!q) { return true; }
-      return String(item.target_id || "").toLowerCase().indexOf(q) !== -1
-        || String(item.raw_input || "").toLowerCase().indexOf(q) !== -1;
-    });
-    box.textContent = "";
-    if (!items.length) {
-      box.appendChild(make("div", "muted", q ? "No matching cases." : "No cases yet."));
-      return;
-    }
-    items.forEach(function (item) {
+    var query = byId("case-filter").value.trim().toLowerCase();
+    var list = document.createDocumentFragment();
+    state.casesList.forEach(function (item) {
+      if (!matchesCase(item, query)) { return; }
       var btn = make("button", "case-item" + (item.target_id === state.targetId ? " active" : ""));
       btn.type = "button";
-      var top = make("div", "row");
-      top.appendChild(make("span", "case-item-title", item.title ? (item.title + " (" + item.target_id + ")") : item.target_id));
-      top.appendChild(make("span", "spacer"));
-      var meta = canonicalStatusMeta(item.status, item.stop_reason);
-      var badge = make("span", "badge " + meta.badgeClass, meta.label);
-      if (meta.title) { badge.setAttribute("title", meta.title); }
-      top.appendChild(badge);
-      btn.appendChild(top);
-      if (item.raw_input) {
-        btn.appendChild(make("div", "case-item-sub", String(item.raw_input)));
-      }
+      var meta = canonicalStatusMeta(item.run_status);
+      btn.append(make("span", "case-item-title", caseTitle(item)),
+        make("span", "case-item-sub mono", item.target_id),
+        make("span", "badge " + meta.badgeClass, meta.label));
       btn.addEventListener("click", function () { selectCaseById(item.target_id); });
-      box.appendChild(btn);
+      list.appendChild(btn);
     });
+    if (!list.childElementCount) {
+      list.appendChild(make("div", "muted", query ? "No matching cases." : "No cases yet."));
+    }
+    byId("case-list").replaceChildren(list);
+  }
+
+  function inboxTimestamp(iso) {
+    var date = new Date(iso);
+    if (!iso || !Number.isFinite(date.getTime())) { return make("span", "muted", "Unavailable"); }
+    var time = make("time", "", inboxDate.format(date));
+    time.dateTime = iso;
+    time.title = iso;
+    time.appendChild(make("span", "inbox-clock", inboxTime.format(date) + " UTC"));
+    return time;
+  }
+
+  function inboxRow(item, meta) {
+    var row = make("tr", "inbox-row");
+    var title = caseTitle(item);
+    var identity = make("th");
+    identity.scope = "row";
+    identity.append(make("span", "inbox-title", title), make("span", "mono inbox-id", item.target_id));
+
+    var status = make("td");
+    var line = make("div", "inbox-status");
+    var count = item.open_conflict_count;
+    var conflicts = make("span", "inbox-conflicts");
+    conflicts.append(make("span", "mono", count), count === 1 ? " open conflict" : " open conflicts");
+    var tone = meta === reviewStates.check_case ? "check_case" : meta.group;
+    line.append(make("span", "review-badge " + tone, meta.label), conflicts);
+    var claims = make("span", "inbox-claims");
+    claims.append(make("span", "mono", item.reportable_claim_count), " reportable · ",
+      make("span", "mono", item.stored_claim_count), " stored");
+    status.append(line, claims);
+
+    var updated = make("td", "inbox-updated");
+    updated.appendChild(inboxTimestamp(item.last_meaningful_update));
+    var action = make("td");
+    var label = item.next_action || "Open case";
+    var button = make("button", "inbox-action", label);
+    button.type = "button";
+    button.setAttribute("aria-label", label + " — " + title);
+    action.appendChild(button);
+    row.append(identity, status, updated, action);
+    // Native button activation bubbles here for both keyboard and pointer input.
+    row.addEventListener("click", function () { openCaseFromInbox(item.target_id, item.review_state); });
+    return row;
+  }
+
+  function inboxSubtitle(counts, checks) {
+    if (!counts.all) { return "Your investigations will appear here."; }
+    if (counts.review) {
+      return counts.review === 1 ? "1 case needs review." : counts.review + " cases need review.";
+    }
+    if (checks) { return checks === 1 ? "1 case needs an integrity check." : checks + " cases need an integrity check."; }
+    if (counts.ready) {
+      return counts.ready === 1 ? "1 case is ready to prepare." : counts.ready + " cases are ready to prepare.";
+    }
+    return counts.all === 1 ? "1 case is in progress." : counts.all + " cases are in progress.";
+  }
+
+  function renderInbox() {
+    var query = byId("inbox-search").value.trim().toLowerCase();
+    var counts = { all: 0, review: 0, ready: 0, attention: 0 };
+    var checks = 0;
+    var next = null;
+    var rows = document.createDocumentFragment();
+    state.casesList.forEach(function (item) {
+      if (!matchesCase(item, query)) { return; }
+      var meta = reviewMeta(item);
+      counts.all += 1;
+      counts[meta.group] += 1;
+      if (meta === reviewStates.check_case) { checks += 1; }
+      if (inboxFilter !== "all" && inboxFilter !== meta.group) { return; }
+      if (!next && meta.group === "review") { next = item; }
+      rows.appendChild(inboxRow(item, meta));
+    });
+    document.querySelectorAll(".inbox-filters button").forEach(function (button) {
+      var key = button.dataset.filter;
+      button.setAttribute("aria-pressed", String(key === inboxFilter));
+      button.querySelector(".mono").textContent = counts[key];
+    });
+    var total = state.casesList.length;
+    var visible = rows.childElementCount;
+    byId("inbox-rows").replaceChildren(rows);
+    byId("inbox-toolbar").hidden = !total;
+    byId("inbox-table").hidden = !visible;
+    byId("inbox-empty").hidden = !!total || state.authLocked;
+    byId("inbox-no-match").hidden = !total || !!visible;
+    byId("inbox-refresh").hidden = state.authLocked;
+    var resume = byId("inbox-resume");
+    resume.hidden = !next;
+    resume.onclick = next ? function () { openCaseFromInbox(next.target_id, next.review_state); } : null;
+    var caption = (visible === total ? "" : "Showing " + visible + " of ") + total + (total === 1 ? " case" : " cases");
+    setText("inbox-caption", state.authLocked ? "" : caption);
+    setText("inbox-subtitle", state.authLocked ? "Unlock the workbench to view cases."
+      : query ? "Search results for case titles and IDs." : inboxSubtitle(counts, checks));
+  }
+
+  function syncCaseSearch(value) {
+    byId("inbox-search").value = value;
+    byId("case-filter").value = value;
+    renderInbox();
+    renderCasesList();
+  }
+
+  function resetInboxFilters() {
+    inboxFilter = "all";
+    syncCaseSearch("");
+    byId("inbox-search").focus();
   }
 
   function refreshCases() {
-    return api("/api/investigations").then(function (data) {
-      var items = (data && data.investigations) || [];
-      state.casesList = items;
+    if (state.authLocked) { return Promise.resolve(); }
+    var request = ++casesRequest;
+    byId("inbox-view").setAttribute("aria-busy", "true");
+    byId("inbox-refresh").disabled = true;
+    return api("/api/investigations/summaries").then(function (data) {
+      if (request !== casesRequest || state.authLocked) { return; }
+      if (!data || !Array.isArray(data.cases)) { throw new Error("Missing case summaries"); }
+      state.casesList = data.cases;
+      renderInbox();
       renderCasesList();
+      syncBreadcrumb();
       ["case-select", "diff-target-select"].forEach(function (selId, idx) {
         var sel = byId(selId);
-        if (!sel) { return; }
-        var cur = idx === 0 ? (state.targetId || sel.value) : sel.value;
-        sel.textContent = "";
-        var def = make("option", "", idx === 0 ? "— current / new —" : "Diff against case…");
-        def.value = "";
-        sel.appendChild(def);
-        items.forEach(function (item) {
-          var opt = make("option", "", item.target_id + " (" + item.status + ")");
-          opt.value = item.target_id;
-          if (item.target_id === cur) { opt.selected = true; }
-          sel.appendChild(opt);
+        var cur = idx === 0 ? state.targetId : sel.value;
+        var options = document.createDocumentFragment();
+        options.appendChild(selectOption(idx === 0 ? "— current / new —" : "Diff against case…", ""));
+        state.casesList.forEach(function (item) {
+          var opt = selectOption(caseTitle(item) + " · " + item.target_id, item.target_id);
+          opt.selected = item.target_id === cur;
+          options.appendChild(opt);
         });
+        sel.replaceChildren(options);
       });
-    }).catch(function () { /* ignore */ });
+    }).catch(function () {
+      if (request !== casesRequest || state.authLocked) { return; }
+      byId("inbox-empty").hidden = true;
+      byId("inbox-refresh").hidden = false;
+      setText("inbox-subtitle", "Unable to refresh cases. Try again.");
+      setText("inbox-caption", state.casesList.length ? "Showing the last available results." : "Cases unavailable");
+    }).finally(function () {
+      if (request !== casesRequest) { return; }
+      byId("inbox-view").removeAttribute("aria-busy");
+      byId("inbox-refresh").disabled = false;
+    });
   }
 
   function isSafeHref(rawUrl) {
@@ -3139,21 +3308,13 @@
     return api("/api/demo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ overwrite: true })
+      body: JSON.stringify({ overwrite: false })
     }).then(function (data) {
       if (!data || !data.target_id) { throw new Error("demo returned no target_id"); }
-      state.targetId = data.target_id;
-      state.selectedNode = null;
-      state.pathSourceId = null;
-      state.graphView.shortestPathNodes = {};
-      state.graphView.shortestPathEdges = {};
-      setText("target-label", data.target_id);
+      var pending = selectCaseById(data.target_id);
       setStatus("COMPLETED", true);
       markChecklistStep(1);
-      updateDownloads();
-      return refreshCases().then(function () {
-        return refreshState();
-      });
+      return Promise.all([refreshCases(), pending]);
     }).catch(function (err) {
       setStatus("error");
       showError(err);
@@ -3210,13 +3371,10 @@
       }).then(function (data) {
         var tid = (data && (data.target_id || (data.manifest && data.manifest.target_id))) || null;
         if (!tid) { throw new Error("imported bundle did not return target_id"); }
-        state.targetId = tid;
-        state.selectedNode = null;
-        setText("target-label", tid);
+        var pending = selectCaseById(tid);
         setStatus("COMPLETED", true);
         markChecklistStep(1);
-        updateDownloads();
-        return refreshCases().then(function () { return refreshState(); });
+        return Promise.all([refreshCases(), pending]);
       }).catch(function (err) {
         setStatus("error");
         showError(err);
@@ -3339,7 +3497,8 @@
           if (state.cy) {
             var el = state.cy.getElementById(node.id);
             if (el && el.length) {
-              state.cy.animate({ center: { eles: el } }, { duration: 150 });
+              if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { state.cy.center(el); }
+              else { state.cy.animate({ center: { eles: el } }, { duration: 150 }); }
             }
           }
         }
@@ -3393,16 +3552,23 @@
     if (modal) { modal.hidden = true; }
   }
 
-  function activateTab(name) {
+  function setActiveTab(name) {
     var tabs = document.querySelectorAll(".tab");
     for (var index = 0; index < tabs.length; index += 1) {
-      tabs[index].classList.toggle("active", tabs[index].getAttribute("data-tab") === name);
+      var active = tabs[index].getAttribute("data-tab") === name;
+      tabs[index].classList.toggle("active", active);
+      tabs[index].setAttribute("aria-selected", String(active));
     }
     var panels = document.querySelectorAll(".tab-panel");
     for (var panelIndex = 0; panelIndex < panels.length; panelIndex += 1) {
       panels[panelIndex].classList.toggle("active",
         panels[panelIndex].id === "tab-" + name);
     }
+  }
+
+  function activateTab(name) {
+    showWorkspace();
+    setActiveTab(name);
     if (name === "overview") { fetchOverview(); }
     if (name === "visuals") { fetchVisuals(); }
     if (name === "dossier") { return fetchDossier(); }
@@ -3413,6 +3579,29 @@
   function wire() {
     restoreThemeMode();
     applyChecklistUI();
+    var settings = byId("settings-menu");
+    document.addEventListener("click", function (event) {
+      if (!settings.contains(event.target) || event.target.closest("button")) { settings.open = false; }
+    });
+    document.addEventListener("focusin", function (event) {
+      if (!settings.contains(event.target)) { settings.open = false; }
+    });
+    byId("open-auth-token").addEventListener("click", function () { openAuthTokenModal(""); });
+    byId("nav-cases").addEventListener("click", showInbox);
+    byId("back-to-inbox").addEventListener("click", showInbox);
+    byId("inbox-new-case").addEventListener("click", openNewInvestigationModal);
+    byId("inbox-refresh").addEventListener("click", refreshCases);
+    byId("inbox-reset").addEventListener("click", resetInboxFilters);
+    byId("inbox-clear").addEventListener("click", resetInboxFilters);
+    document.querySelectorAll(".inbox-filters button").forEach(function (button) {
+      button.addEventListener("click", function () {
+        inboxFilter = button.dataset.filter;
+        renderInbox();
+      });
+    });
+    ["inbox-search", "case-filter"].forEach(function (id) {
+      byId(id).addEventListener("input", function (event) { syncCaseSearch(event.target.value); });
+    });
     byId("intake").addEventListener("submit", startInvestigation);
     byId("run-pivot").addEventListener("click", runNextPivot);
     var batchBtn = byId("run-batch-pivots");
@@ -3679,6 +3868,10 @@
         if (cm && !cm.hidden) { closeCommandPalette(); }
         else { openCommandPalette(); }
       } else if (event.key === "Escape") {
+        if (settings.open) {
+          settings.open = false;
+          settings.querySelector("summary").focus();
+        }
         closeCommandPalette();
         closeMcpSetup();
         closeApiKeys();
@@ -3703,8 +3896,6 @@
       fetchDossier();
     });
 
-    var caseFilter = byId("case-filter");
-    if (caseFilter) { caseFilter.addEventListener("input", renderCasesList); }
     var caseSelect = byId("case-select");
     if (caseSelect) {
       caseSelect.addEventListener("change", function () {
@@ -3804,10 +3995,12 @@
         var delId = state.targetId;
         api("/api/investigations/" + encodeURIComponent(delId), { method: "DELETE" })
           .then(function () {
+            if (delId !== state.targetId) { return refreshCases(); }
             state.targetId = null;
-            state.payload = null;
+            clearCaseViews();
+            updateDownloads();
             setText("target-label", "no active case");
-            return refreshCases();
+            return showInbox();
           }).catch(function (err) { showError(err); });
       });
     }
@@ -3864,8 +4057,6 @@
     syncScanImportVisibility();
     updateDownloads();
     refreshCases();
-    refreshToolsHealth();
-    refreshAiStatus(false);
     syncGraphRendererVisibility();
     setDossierMode("rendered");
   }
@@ -3875,4 +4066,5 @@
   } else {
     wire();
   }
+  window.sample = { state, activateTab, updateDownloads, lockWorkbenchSession };
 })();
