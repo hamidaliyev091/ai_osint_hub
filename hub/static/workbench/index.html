@@ -38,6 +38,7 @@
           <option value="warm-paper">Warm Paper</option>
           <option value="midnight-slate">Midnight Slate</option>
           <option value="gruvbox-dark">Gruvbox Dark</option>
+          <option value="system">System preference</option>
         </select>
         <details id="settings-menu">
           <summary title="Settings">
@@ -467,26 +468,143 @@
         </div>
       </div>
 
-      <div id="tab-dossier" class="tab-panel">
-        <div class="dl-row">
-          <h2 class="dossier-heading">Dossier</h2>
-          <label class="graph-toggle"><input id="report-redact-pii" type="checkbox" checked> Redact PII in report and preview</label>
-          <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
-          <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
-          <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
-          <button id="dossier-export-bundle" class="secondary compact" type="button">Export unsigned archive…</button>
-          <span class="spacer"></span>
-          <div class="seg-toggle" role="group" aria-label="Dossier view mode">
-            <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
-            <button id="dossier-mode-raw" type="button">Raw</button>
-          </div>
-          <button id="dossier-print-btn" class="secondary compact" type="button">Print / Save PDF</button>
-        </div>
+      <div id="tab-dossier" class="tab-panel" aria-labelledby="delivery-heading">
         <div class="panel-body">
-          <article id="dossier-rendered" class="dossier-rendered" aria-label="Rendered intelligence dossier">
-            <p class="muted">No dossier yet. Load the Demo Case or start an investigation.</p>
-          </article>
-          <pre id="dossier-text" class="dossier-pre" hidden>No dossier yet.</pre>
+          <div class="delivery-page page-width">
+            <div class="delivery-controls delivery-heading-row">
+              <h1 id="delivery-heading" tabindex="-1">Preview &amp; delivery</h1>
+              <div class="row">
+                <button id="jump-preview" class="quiet" type="button">Report preview ↓</button>
+                <button id="jump-verify" class="secondary" type="button">Verify files ↓</button>
+              </div>
+            </div>
+            <div class="delivery-controls delivery-grid">
+              <section class="delivery-card" aria-labelledby="settings-heading">
+                <h2 id="settings-heading">Report settings</h2>
+                <fieldset id="delivery-settings">
+                  <div class="delivery-fields">
+                    <div>
+                      <label for="delivery-audience">Audience</label>
+                      <select id="delivery-audience">
+                        <option value="client_redacted">Client redacted</option>
+                        <option value="internal_review">Internal review</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="delivery-format">Report format</label>
+                      <select id="delivery-format">
+                        <option value="md">Markdown</option>
+                        <option value="html">HTML</option>
+                        <option value="json">JSON</option>
+                        <option value="pdf">White-label PDF (EE)</option>
+                        <option value="docx">White-label DOCX (EE)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label for="report-redact-pii"><input id="report-redact-pii" type="checkbox" checked> Redact PII in report and preview</label>
+                  <p id="report-privacy-warning" class="delivery-warning" hidden>The report may contain personal information, even for a client audience.</p>
+                  <h3>Evidence archive</h3>
+                  <label for="delivery-include-archive"><input id="delivery-include-archive" type="checkbox"> Include evidence archive</label>
+                  <div class="delivery-fields archive-fields">
+                    <label for="delivery-archive-redact-pii"><input id="delivery-archive-redact-pii" type="checkbox" checked disabled> Redact archive PII</label>
+                    <div>
+                      <label for="delivery-media-policy">Media policy</label>
+                      <select id="delivery-media-policy" aria-describedby="media-policy-note" disabled>
+                        <option value="omitted">Omitted</option>
+                        <option value="stripped">Stripped</option>
+                        <option value="original" disabled>Original</option>
+                      </select>
+                    </div>
+                  </div>
+                  <p id="media-policy-note" class="muted">Report only. No archive or media included.</p>
+                </fieldset>
+              </section>
+
+              <section class="delivery-card" aria-labelledby="approval-heading">
+                <div class="delivery-heading-row">
+                  <h2 id="approval-heading">Approval &amp; preparation</h2>
+                  <button type="button" id="delivery-refresh" class="quiet">Refresh</button>
+                </div>
+                <div id="delivery-snapshot" aria-live="polite" hidden></div>
+                <h3>Signer status</h3>
+                <fieldset id="delivery-signing" class="row">
+                  <label for="delivery-sign"><input id="delivery-sign" type="checkbox"> Request server signing</label>
+                  <label for="delivery-allow-draft"><input id="delivery-allow-draft" type="checkbox"> Allow unsigned draft</label>
+                </fieldset>
+                <p id="delivery-signer-status" class="muted"></p>
+                <div class="row delivery-actions">
+                  <button type="button" id="delivery-approve" class="secondary" disabled>Approve current selection</button>
+                  <button type="button" id="delivery-prepare" disabled>Prepare delivery package</button>
+                </div>
+                <p id="delivery-status" role="status" aria-live="polite"></p>
+              </section>
+            </div>
+
+            <section id="delivery-package" class="delivery-controls delivery-card" aria-labelledby="package-heading" hidden>
+              <h2 id="package-heading" tabindex="-1">Prepared files</h2>
+              <p id="package-summary"></p>
+              <ul id="delivery-files"></ul>
+              <p id="package-limits" class="muted"></p>
+              <p>Starting a download never proves recipient verification. Check that each file finished saving in your browser.</p>
+              <p id="package-download-status" role="status"></p>
+            </section>
+
+            <section class="delivery-card report-paper" aria-labelledby="preview-heading">
+              <div class="delivery-heading-row">
+                <h2 id="preview-heading" tabindex="-1">Report preview</h2>
+                <div class="dl-row">
+                  <div class="seg-toggle" role="group" aria-label="Dossier view mode">
+                    <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
+                    <button id="dossier-mode-raw" type="button">Raw</button>
+                  </div>
+                  <button id="dossier-print-btn" class="secondary" type="button">Print / Save PDF</button>
+                </div>
+              </div>
+              <p id="preview-source" class="muted"></p>
+              <article id="dossier-rendered" class="dossier-rendered" aria-label="Rendered intelligence dossier">
+                <p class="muted">No dossier yet. Load the Demo Case or start an investigation.</p>
+              </article>
+              <pre id="dossier-text" class="dossier-pre" hidden>No dossier yet.</pre>
+            </section>
+
+            <section class="delivery-card delivery-controls" aria-labelledby="direct-heading">
+              <h2 id="direct-heading">Direct downloads</h2>
+              <p class="muted">These files are generated separately without a receipt. Set archive options in Case tools.</p>
+              <div class="dl-row">
+                <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
+                <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
+                <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
+                <button id="dossier-export-bundle" class="secondary" type="button">Export unsigned archive…</button>
+              </div>
+              <p id="direct-download-status" role="status"></p>
+            </section>
+
+            <section class="delivery-card verify-panel" aria-labelledby="verify-heading">
+              <h2 id="verify-heading" tabindex="-1">Verify a delivery</h2>
+              <p class="muted">Check the exact files against their receipt on this Hub server. Offline verification needs no external services.</p>
+              <label for="verify-files-input">Package files including the receipt JSON and signature</label>
+              <input type="file" id="verify-files-input" multiple>
+              <div class="delivery-fields">
+                <div>
+                  <label for="verify-trusted-pubkey">Trusted signer public key</label>
+                  <textarea id="verify-trusted-pubkey" rows="2" spellcheck="false" autocomplete="off" placeholder="Paste a public key from a trusted source"></textarea>
+                  <label for="verify-trusted-pubkey-file">Load a public key (.pub)</label>
+                  <input id="verify-trusted-pubkey-file" type="file" accept=".pub">
+                </div>
+                <div>
+                  <label for="verify-roe-pubkey">Trusted RoE public key (optional)</label>
+                  <textarea id="verify-roe-pubkey" rows="2" spellcheck="false" autocomplete="off" placeholder="Rules of engagement public key"></textarea>
+                  <p class="muted">Use independently obtained public keys. Never upload a private key.</p>
+                </div>
+              </div>
+              <div class="row delivery-actions">
+                <button type="button" id="verify-package">Verify package</button>
+                <button type="button" class="secondary" id="verify-last" disabled>Verify last prepared package</button>
+              </div>
+              <p id="verify-status" role="status"></p>
+              <div id="verify-results" tabindex="-1" hidden></div>
+            </section>
+          </div>
         </div>
       </div>
 

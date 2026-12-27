@@ -293,7 +293,7 @@
 
   function clearCaseViews() {
     clearReview();
-    dossierRequest += 1;
+    clearDelivery(true);
     var message = state.authLocked ? "Session locked." : state.targetId ? "Loading case…" : "No case selected.";
     state.payload = null;
     state.overview = null;
@@ -484,9 +484,30 @@
     }).catch(function () { /* ignore image load failure */ });
   }
 
+  // The browser owns the save dialog. Only a non-cancelled handoff counts as a start.
+  function startDownload(blob, filename, statusId) {
+    var objUrl = window.URL.createObjectURL(blob);
+    var link = make("a");
+    var activation;
+    try {
+      link.href = objUrl;
+      link.download = filename;
+      link.addEventListener("click", function (event) { activation = event; });
+      document.body.appendChild(link);
+      link.click();
+      if (!activation || activation.defaultPrevented) { throw new Error("Download cancelled."); }
+      markChecklistStep("downloadStarted");
+      setText(statusId, "Download started for " + filename + ". Check your browser for completion. Recipient verification is separate.");
+    } finally {
+      link.remove();
+      window.setTimeout(function () { window.URL.revokeObjectURL(objUrl); }, 1500);
+    }
+  }
+
   function downloadAuthenticated(url, fallbackName) {
     var caseId = state.targetId;
     var usedTok = getAuthToken();
+    setText("direct-download-status", "Requesting download…");
     return fetch(url, { headers: authHeaders() }).then(function (resp) {
       if (resp.status === 401) {
         handleAuthRequired("Bearer token required to download artifacts.", usedTok);
@@ -503,19 +524,11 @@
       });
     }).then(function (item) {
       if (!caseId || caseId !== state.targetId || usedTok !== getAuthToken()) { return; }
-      var objUrl = window.URL.createObjectURL(item.blob);
-      var link = document.createElement("a");
-      link.setAttribute("href", objUrl);
-      link.setAttribute("download", item.filename);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      markChecklistStep("downloadStarted");
-      window.setTimeout(function () {
-        try { window.URL.revokeObjectURL(objUrl); } catch (e) { /* ignore */ }
-      }, 1500);
+      startDownload(item.blob, item.filename, "direct-download-status");
     }).catch(function (err) {
-      showError(err);
+      if (caseId !== state.targetId || state.authLocked || usedTok !== getAuthToken()) { return; }
+      setText("direct-download-status", "Download interrupted. " + err.message);
+      if (!byId("tab-dossier").classList.contains("active")) { showError(err); }
     });
   }
 
@@ -785,7 +798,7 @@
       fetchFindings();
       fetchVisuals();
       fetchAnalytics();
-      if (!byId("tab-review").classList.contains("active")) { fetchDossier(); }
+      if (!byId("tab-review").classList.contains("active") && !byId("tab-dossier").classList.contains("active")) { fetchDossier(); }
       fetchTimeline();
       clearError();
     }).catch(function (err) {
@@ -2598,16 +2611,25 @@
     return (prefix || (saving ? "Could not save the decision." : "Review unavailable.")) + " " + err.message;
   }
 
+  function appendDetails(parent, title, items) {
+    if (!Array.isArray(items) || !items.length) { return; }
+    var list = make("ul");
+    items.forEach(function (item) { list.append(make("li", "", item)); });
+    parent.append(make("strong", "", title), list);
+  }
+
+  function reviewBadge(snapshot) {
+    var meta = reviewMeta(snapshot);
+    var badge = make("span", "review-badge " + (meta === reviewStates.check_case ? "check_case" : meta.group), meta.label);
+    badge.title = snapshot.review_state;
+    return badge;
+  }
+
   function renderReviewStatus(snapshot, error) {
     var banner = byId("review-status");
     var line = make("div", "row");
     banner.replaceChildren(line);
-    if (snapshot.review_state) {
-      var meta = reviewMeta(snapshot);
-      var badge = make("span", "review-badge " + (meta === reviewStates.check_case ? "check_case" : meta.group), meta.label);
-      badge.title = snapshot.review_state;
-      line.append(badge);
-    }
+    if (snapshot.review_state) { line.append(reviewBadge(snapshot)); }
     if (error) {
       line.append(make("strong", "", reviewError(error)));
     } else if (snapshot.review_state === "check_case" && !(snapshot.conflict_dispositions || []).length &&
@@ -2620,14 +2642,8 @@
       line.append(make("strong", "", count));
       if (excluded) { line.append(make("span", "muted", excluded + " excluded from report")); }
     }
-    function issues(label, items) {
-      if (!Array.isArray(items) || !items.length) { return; }
-      var list = make("ul");
-      items.forEach(function (item) { list.append(make("li", "", item)); });
-      banner.append(make("strong", "", label), list);
-    }
-    issues("Integrity issues", snapshot.integrity_issues);
-    issues("Changes since approval", snapshot.stale_reasons);
+    appendDetails(banner, "Integrity issues", snapshot.integrity_issues);
+    appendDetails(banner, "Changes since approval", snapshot.stale_reasons);
     if (snapshot.review_state === "check_case") {
       banner.append(make("p", "muted", "Case data may be incomplete. Check the source files and case database before relying on these results."));
     }
@@ -3111,6 +3127,7 @@
 
   function showInbox() {
     clearReview();
+    clearDelivery(false);
     if (byId("tab-review").classList.contains("active")) { clearInspector(); }
     if (state.source) { state.source.close(); state.source = null; }
     byId("workspace-view").hidden = true;
@@ -3125,7 +3142,7 @@
   }
 
   function openCaseFromInbox(targetId, suggestedState) {
-    return selectCaseById(targetId, "review", suggestedState);
+    return selectCaseById(targetId, suggestedState === "ready_to_prepare" ? "dossier" : "review", suggestedState);
   }
 
   function selectCaseById(tid, tab, suggestedState) {
@@ -3144,6 +3161,7 @@
       byId("workbench").classList.add("rail-left-collapsed");
       syncRailButtons();
     }
+    if (tab === "dossier") { return activateTab("dossier"); }
     if (tab === "review") {
       if (suggestedState === "check_case") { setStatus("check case"); }
       return activateTab("review");
@@ -3528,8 +3546,10 @@
     var isRaw = mode === "raw";
     if (rendered) { rendered.hidden = isRaw; }
     if (raw) { raw.hidden = !isRaw; }
-    if (btnR) { btnR.classList.toggle("active", !isRaw); }
-    if (btnRaw) { btnRaw.classList.toggle("active", isRaw); }
+    btnR.classList.toggle("active", !isRaw);
+    btnRaw.classList.toggle("active", isRaw);
+    btnR.setAttribute("aria-pressed", String(!isRaw));
+    btnRaw.setAttribute("aria-pressed", String(isRaw));
   }
 
   var dossierRequest = 0;
@@ -3538,21 +3558,70 @@
       "/report?format=" + format + "&redact_pii=" + byId("report-redact-pii").checked;
   }
 
-  function fetchDossier() {
+  // Rebuild only report typography. No attributes, links or active elements cross into the page.
+  function renderReportHtml(text, container) {
+    var parsed = new DOMParser().parseFromString(text, "text/html");
+    var allowed = new Set("main section article div span h1 h2 h3 h4 h5 h6 p br hr strong b i em small code pre blockquote ul ol li dl dt dd table thead tbody tfoot tr th td caption".split(" "));
+    function copy(source, destination) {
+      source.childNodes.forEach(function (node) {
+        if (node.nodeType === Node.TEXT_NODE) { destination.append(node.data); }
+        if (node.nodeType !== Node.ELEMENT_NODE) { return; }
+        if (allowed.has(node.localName)) {
+          var element = make(node.localName === "main" ? "div" : node.localName);
+          copy(node, element);
+          destination.append(element);
+        } else if (node.localName === "a") {
+          destination.append(node.textContent);
+        }
+      });
+    }
+    var body = document.createDocumentFragment();
+    copy(parsed.body, body);
+    container.replaceChildren(body);
+  }
+
+  function previewReport(format, text, source) {
+    var rendered = byId("dossier-rendered");
+    var binary = format === "pdf" || format === "docx";
+    setText("preview-source", source);
+    setText("dossier-text", text);
+    byId("dossier-mode-raw").disabled = binary;
+    byId("dossier-print-btn").disabled = binary || !text;
+    if (binary) {
+      setDossierMode("rendered");
+      rendered.textContent = "Inline preview is unavailable for " + format.toUpperCase() + ". Open the prepared file to inspect it.";
+    } else if (format === "html") {
+      renderReportHtml(text, rendered);
+    } else if (format === "json") {
+      rendered.replaceChildren(make("pre", "", text));
+    } else {
+      renderMarkdownSafe(text, rendered);
+    }
+  }
+
+  function fetchDossier(format, signal) {
     if (!state.targetId) { return Promise.resolve(); }
     var request = ++dossierRequest;
-    var url = reportUrl("md");
+    format = format || "md";
+    if (format === "pdf" || format === "docx") {
+      previewReport(format, "", "White-label export requires an EE license.");
+      return Promise.resolve(false);
+    }
+    var url = reportUrl(format);
     var usedTok = getAuthToken();
+    byId("dossier-print-btn").disabled = true;
+    setText("preview-source", "");
     setText("dossier-text", "");
     setText("dossier-rendered", "Loading report…");
     return fetch(url, {
-      headers: authHeaders()
+      headers: authHeaders(), signal: signal
     })
       .catch(function (err) {
         if (isTransientNetworkError(err)) { throw transientError(err); }
         throw err;
       })
       .then(function (response) {
+        if (request !== dossierRequest) { return; }
         if (response.status === 401) {
           handleAuthRequired("API authentication required (401 Unauthorized).", usedTok);
           throw new Error("Bearer token required (HTTP 401)");
@@ -3565,15 +3634,16 @@
         });
       })
       .then(function (text) {
-        if (request !== dossierRequest || url !== reportUrl("md") || usedTok !== getAuthToken()) { return; }
-        setText("dossier-text", text);
-        renderMarkdownSafe(text, byId("dossier-rendered"));
+        if (request !== dossierRequest || url !== reportUrl(format) || usedTok !== getAuthToken()) { return; }
+        previewReport(format, text, "Live " + format.toUpperCase() + " preview · " +
+          (byId("report-redact-pii").checked ? "PII redacted" : "PII redaction off") +
+          " · Prepare the package to see the exact output.");
         clearError();
         return true;
       })
       .catch(function (err) {
-        if (request !== dossierRequest || url !== reportUrl("md") || usedTok !== getAuthToken()) { return; }
-        setText("dossier-rendered", "Report unavailable. Reopen Dossier to retry.");
+        if (request !== dossierRequest || url !== reportUrl(format) || usedTok !== getAuthToken()) { return; }
+        setText("dossier-rendered", "Report unavailable. Refresh Delivery to retry.");
         if (isTransientNetworkError(err)) { return; }
         showError(err);
       });
@@ -3583,9 +3653,513 @@
     ["md", "json", "html"].forEach(function (format) {
       var link = byId("download-" + format);
       if (!link) { return; }
-      if (!state.targetId) { link.setAttribute("href", "#"); return; }
+      if (!state.targetId) {
+        link.setAttribute("href", "#");
+        link.setAttribute("download", "");
+        return;
+      }
       link.setAttribute("href", reportUrl(format));
       link.setAttribute("download", "dossier-" + state.targetId + "." + format);
+    });
+  }
+
+  var deliverySeq = 0;
+  var deliveryController = null;
+  var deliverySnapshot = null;
+  var preparedFiles = [];
+
+  function deliveryProfile() {
+    var archive = byId("delivery-include-archive").checked;
+    var redact = !archive || byId("delivery-archive-redact-pii").checked;
+    return {
+      report_redact_pii: byId("report-redact-pii").checked,
+      include_archive: archive,
+      archive_redact_pii: redact,
+      keep_stripped_media: archive && redact && byId("delivery-media-policy").value === "stripped"
+    };
+  }
+
+  function syncDeliverySettings() {
+    var archive = byId("delivery-include-archive").checked;
+    var redact = byId("delivery-archive-redact-pii");
+    var media = byId("delivery-media-policy");
+    if (!archive) { redact.checked = true; }
+    redact.disabled = !archive;
+    media.disabled = !archive || !redact.checked;
+    media.querySelector('[value="original"]').disabled = redact.checked;
+    media.querySelector('[value="stripped"]').disabled = !archive || !redact.checked;
+    media.querySelector('[value="omitted"]').disabled = !redact.checked;
+    if (!archive || !redact.checked || media.value === "original") {
+      media.value = redact.checked ? "omitted" : "original";
+    }
+    byId("report-privacy-warning").hidden = byId("report-redact-pii").checked;
+    byId("media-policy-note").className = redact.checked ? "muted" : "delivery-warning";
+    setText("media-policy-note", !archive ? "Report only. No archive or media included."
+      : !redact.checked ? "An unredacted archive includes original media and may expose personal information."
+      : media.value === "stripped" ? "The redacted archive includes stripped media."
+      : "The redacted archive omits media. Original media requires an unredacted archive.");
+    var sign = byId("delivery-sign");
+    var draft = byId("delivery-allow-draft");
+    sign.disabled = draft.checked;
+    draft.disabled = sign.checked;
+    setText("delivery-signer-status", sign.checked
+      ? "Signing requested. The server checks AI_OSINT_HUB_SIGNING_KEY_PATH during preparation."
+      : draft.checked ? "Unsigned draft. No approval required and no receipt issued."
+      : "Server signing is off. The package will have no signed receipt.");
+    updateDownloads();
+  }
+
+  function deliveryBusy(saving) {
+    byId("delivery-settings").disabled = saving;
+    byId("delivery-signing").disabled = saving;
+    byId("delivery-refresh").disabled = saving;
+    var status = deliverySnapshot && deliverySnapshot.review_state;
+    var canApprove = status === "review_report" || status === "review_changes";
+    var ready = status === "ready_to_prepare" && deliverySnapshot.approved !== false;
+    var draft = byId("delivery-allow-draft").checked && !byId("delivery-sign").checked;
+    byId("delivery-approve").disabled = saving || !canApprove;
+    byId("delivery-prepare").disabled = saving || !(ready || (canApprove && draft));
+  }
+
+  function clearPackage() {
+    preparedFiles = [];
+    byId("delivery-package").hidden = true;
+    byId("delivery-files").replaceChildren();
+    ["package-summary", "package-download-status", "package-limits"].forEach(function (id) { setText(id, ""); });
+    clearVerification();
+  }
+
+  function stopDelivery() {
+    deliverySeq += 1;
+    dossierRequest += 1;
+    if (deliveryController) { deliveryController.abort(); }
+    deliveryController = null;
+    deliverySnapshot = null;
+    byId("delivery-snapshot").hidden = true;
+    byId("delivery-snapshot").replaceChildren();
+    clearPackage();
+    deliveryBusy(false);
+  }
+
+  function clearDelivery(resetSettings) {
+    loadingPublicKey = null;
+    stopDelivery();
+    ["delivery-status", "direct-download-status", "delivery-signer-status", "preview-source",
+      "dossier-rendered", "dossier-text"].forEach(function (id) { setText(id, ""); });
+    ["verify-files-input", "verify-trusted-pubkey-file", "verify-trusted-pubkey", "verify-roe-pubkey"].forEach(function (id) {
+      byId(id).value = "";
+    });
+    if (resetSettings) {
+      byId("delivery-audience").value = "client_redacted";
+      byId("delivery-format").value = "md";
+      byId("report-redact-pii").checked = true;
+      byId("delivery-include-archive").checked = false;
+      byId("delivery-sign").checked = false;
+      byId("delivery-allow-draft").checked = false;
+      syncDeliverySettings();
+      setDossierMode("rendered");
+    }
+  }
+
+  function deliveryNotice(message, error) {
+    byId("delivery-status").className = error ? "delivery-error" : "";
+    setText("delivery-status", message);
+  }
+
+  function displaySnapshot(data) {
+    var snap = data.snapshot;
+    var profile = deliveryProfile();
+    if (!snap || !snap.review_state || !snap.snapshot_fingerprint || data.status === "error" ||
+        (data.target_id && data.target_id !== state.targetId) || (snap.target_id && snap.target_id !== state.targetId) ||
+        (snap.audience && snap.audience !== byId("delivery-audience").value) ||
+        (snap.redaction_profile && Object.keys(profile).some(function (key) {
+          return snap.redaction_profile[key] !== profile[key];
+        }))) {
+      throw new Error("No matching review snapshot was returned. Refresh to retry.");
+    }
+    var box = byId("delivery-snapshot");
+    var line = make("div", "row");
+    line.append(reviewBadge(snap));
+    if (snap.approved_at) {
+      line.append(make("span", "muted", (snap.approved ? "Approved " : "Last approval ") + snap.approved_at));
+    }
+    var facts = make("dl", "review-facts");
+    reviewFact(facts, "Snapshot fingerprint", snap.snapshot_fingerprint, "mono recorded-digest");
+    box.replaceChildren(line, facts);
+    (snap.excluded_conflicts || []).forEach(function (conflict) {
+      var row = make("p");
+      row.append(make("span", "review-badge", "Excluded"), " ", make("span", "mono", conflict.contradiction_id),
+        " · ", conflict.reason);
+      box.append(row);
+    });
+    var warnings = make("div", "delivery-warning");
+    appendDetails(warnings, "Changes since approval", snap.stale_reasons);
+    appendDetails(warnings, "Integrity issues", snap.integrity_issues);
+    appendDetails(warnings, "Limitations", snap.limitations);
+    if (snap.review_state === "needs_review") {
+      warnings.append(make("p", "", "Resolve or exclude open disagreements in Review before approval."));
+    }
+    if (warnings.childElementCount) { box.append(warnings); }
+    box.hidden = false;
+    deliverySnapshot = snap;
+  }
+
+  function deliveryPath(endpoint) {
+    return "/api/investigations/" + encodeURIComponent(state.targetId) + endpoint;
+  }
+
+  async function refreshDelivery(conflict) {
+    stopDelivery();
+    if (!state.targetId || state.authLocked) { return false; }
+    syncDeliverySettings();
+    var seq = deliverySeq;
+    deliveryController = new AbortController();
+    var signal = deliveryController.signal;
+    var query = new URLSearchParams({ audience: byId("delivery-audience").value, ...deliveryProfile() });
+    var preview = fetchDossier(byId("delivery-format").value, signal);
+    deliveryNotice(conflict || "Checking selection…", !!conflict);
+    try {
+      var data = await api(deliveryPath("/review") + "?" + query, { signal: signal });
+      if (seq !== deliverySeq) { return false; }
+      if (data.snapshot) { displaySnapshot(data); }
+      deliveryNotice(conflict || "", !!conflict);
+      deliveryBusy(false);
+    } catch (err) {
+      if (seq !== deliverySeq) { return false; }
+      deliveryNotice((conflict ? conflict + " " : "") + "Review unavailable. " + err.message, true);
+    }
+    return preview;
+  }
+
+  function postDelivery(path, body, signal) {
+    return api(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body), signal: signal
+    });
+  }
+
+  async function submitDelivery(prepare) {
+    if (!deliverySnapshot || state.authLocked || byId(prepare ? "delivery-prepare" : "delivery-approve").disabled) { return; }
+    var seq = ++deliverySeq;
+    var profile = deliveryProfile();
+    var body = {
+      expected_snapshot_fingerprint: deliverySnapshot.snapshot_fingerprint,
+      audience: byId("delivery-audience").value
+    };
+    if (prepare) {
+      Object.assign(body, profile, {
+        fmt: byId("delivery-format").value,
+        allow_draft: byId("delivery-allow-draft").checked,
+        sign: byId("delivery-sign").checked
+      });
+    } else {
+      body.redaction_profile = profile;
+    }
+    deliveryBusy(true);
+    deliveryNotice(prepare ? "Preparing files…" : "Recording approval…");
+    try {
+      var result = await postDelivery(deliveryPath(prepare ? "/delivery/prepare" : "/review/approve"),
+        body, deliveryController.signal);
+      if (seq !== deliverySeq) { return; }
+      if (result.snapshot && result.snapshot.snapshot_fingerprint !== body.expected_snapshot_fingerprint) {
+        return refreshDelivery("Review changes. The snapshot changed. Review the new selection and approve again.");
+      }
+      if (prepare) {
+        var files = await readPreparedFiles(result, body);
+        if (seq !== deliverySeq) { return; }
+        if (result.snapshot) { displaySnapshot(result); }
+        showPreparedFiles(result, files, body.fmt);
+        if (body.sign && !result.receipt_issued) {
+          deliveryNotice("Signing was requested but no receipt was issued. These files are unsigned.", true);
+        } else {
+          deliveryNotice("Package prepared. Download each file below.");
+        }
+      } else {
+        displaySnapshot(result);
+        deliveryNotice(deliverySnapshot.approved ? "Current selection approved." : "Check the updated review state.");
+        refreshCases();
+      }
+    } catch (err) {
+      if (seq !== deliverySeq) { return; }
+      if (err.status === 409) {
+        return refreshDelivery("Review changes (409). " + err.message +
+          " Review the latest selection, address open disagreements and approve again.");
+      }
+      var prefix = err.status === 402 ? "License required (402). " : err.status === 501 ? "EE unavailable (501). "
+        : prepare ? "Preparation failed. " : "Approval failed. ";
+      deliveryNotice(prefix + err.message, true);
+    } finally {
+      if (seq === deliverySeq) { deliveryBusy(false); }
+    }
+  }
+
+  async function packageFile(role, filename, bytes, type, expectedHash) {
+    if (!filename) { throw new Error("A prepared file has no name."); }
+    var digest = expectedHash;
+    if (window.crypto.subtle) {
+      var hash = await window.crypto.subtle.digest("SHA-256", bytes);
+      digest = Array.from(new Uint8Array(hash), function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+      if (expectedHash && digest !== expectedHash) { throw new Error("SHA-256 mismatch for " + filename); }
+    }
+    return { role: role, filename: filename, bytes: bytes, type: type, sha256: digest };
+  }
+
+  async function readPreparedFiles(result, selection) {
+    if (!Array.isArray(result.files) || !result.files.some(function (item) { return item.role === "report"; })) {
+      throw new Error("No prepared report was returned.");
+    }
+    var files = [];
+    for (var item of result.files) {
+      if (item.role === "report" && item.format !== selection.fmt) { throw new Error("Unexpected report format."); }
+      var raw = window.atob(item.data_base64);
+      if (raw.length !== item.bytes) { throw new Error("Incomplete file " + item.filename); }
+      var bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i += 1) { bytes[i] = raw.charCodeAt(i); }
+      files.push(await packageFile(item.role, item.filename, bytes, item.media_type, item.sha256));
+    }
+    if (selection.include_archive !== files.some(function (file) { return file.role === "archive"; })) {
+      throw new Error("The archive does not match the current selection.");
+    }
+    if (result.receipt_issued) {
+      if (!result.receipt_json || !result.signature_b64) { throw new Error("Incomplete receipt or detached signature."); }
+      // Match the server's detached pair byte for byte, including the signature's final LF.
+      var encoder = new TextEncoder();
+      files.push(await packageFile("receipt", result.receipt_filename, encoder.encode(result.receipt_json), "application/json"));
+      files.push(await packageFile("signature", result.signature_filename, encoder.encode(result.signature_b64 + "\n"), "text/plain"));
+    }
+    return files;
+  }
+
+  function showPreparedFiles(result, files, format) {
+    var report = files.find(function (file) { return file.role === "report"; });
+    var text = format === "pdf" || format === "docx" ? "" :
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(report.bytes);
+    dossierRequest += 1;
+    previewReport(format, text, "Prepared file · " + report.filename + " · " + report.bytes.length + " bytes");
+    preparedFiles = files;
+    clearVerification();
+    var signer = result.receipt_issued
+      ? "Signed package · " + result.signer_key_id + " · " + result.trust_status
+      : (result.draft ? "Unsigned draft" : "Unsigned package") + " · No receipt issued";
+    setText("delivery-signer-status", signer);
+    setText("package-summary", signer + " · " + result.delivery_id);
+    setText("package-limits", result.limitation_statement);
+    setText("package-download-status", "");
+    var list = byId("delivery-files");
+    list.replaceChildren();
+    files.forEach(function (file) {
+      var row = make("li");
+      var info = make("div");
+      info.append(make("strong", "", file.filename), " · " + file.role + " · " + file.bytes.length + " bytes",
+        make("span", "mono", "SHA-256 " + (file.sha256 || "unavailable in this browser context")));
+      var button = make("button", "secondary", "Download " + file.role);
+      button.type = "button";
+      button.addEventListener("click", function () {
+        if (files !== preparedFiles || state.authLocked) { return; }
+        try {
+          startDownload(new Blob([file.bytes], { type: file.type }), file.filename, "package-download-status");
+        } catch (err) {
+          setText("package-download-status", "Download interrupted. " + err.message + " Retry the download.");
+        }
+      });
+      row.append(info, button);
+      list.append(row);
+    });
+    byId("delivery-package").hidden = false;
+    byId("package-heading").focus();
+  }
+
+  var verifyController = null;
+  var loadingPublicKey = null;
+
+  function verifyBusy(busy) {
+    busy = busy || !!loadingPublicKey;
+    byId("verify-package").disabled = busy;
+    byId("verify-last").disabled = busy || !preparedFiles.length;
+  }
+
+  function clearVerification() {
+    if (verifyController) { verifyController.abort(); }
+    verifyController = null;
+    byId("verify-results").hidden = true;
+    byId("verify-results").replaceChildren();
+    setText("verify-status", "");
+    verifyBusy(false);
+  }
+
+  function verificationBadge(status) {
+    var tone = status === "valid_trusted" ? "ready" : status === "not_included" ? ""
+      : ["signer_unconfirmed", "unsigned", "unreceipted"].includes(status) ? "review" : "check_case";
+    return make("span", "review-badge " + tone, status);
+  }
+
+  function matchLabel(value) {
+    return value == null ? "Not checked" : value ? "Yes" : "No";
+  }
+
+  function verificationCard(role, result) {
+    var card = make("section");
+    card.id = "verify-" + role + "-result";
+    card.append(make("h3", "", role === "archive" ? "Archive verification" : "Report verification"),
+      verificationBadge(result.status));
+    if (result.filename) { card.append(make("p", "mono", result.filename)); }
+    var facts = make("dl", "review-facts");
+    reviewFact(facts, "Byte count matches", matchLabel(result.bytes_match));
+    reviewFact(facts, "SHA-256 matches", matchLabel(result.sha256_match));
+    var bundle = result.bundle_verification;
+    if (bundle) {
+      reviewFact(facts, "Bundle verification", bundle.trust_status || bundle.status);
+      reviewFact(facts, "Bundle valid", matchLabel(bundle.valid));
+      reviewFact(facts, "Audit events", bundle.chain_event_count);
+      reviewFact(facts, "Authorization document present", matchLabel(bundle.roe_present));
+    }
+    card.append(facts);
+    if (result.status === "unreceipted") {
+      card.append(make("p", "delivery-warning", "This report has no receipt coverage. Archive trust never transfers to a separate report."));
+    }
+    appendDetails(card, "Errors", result.errors);
+    appendDetails(card, "Warnings", result.warnings);
+    return card;
+  }
+
+  function displayVerification(report, source) {
+    if (!report.overall_status || !report.report_result || !report.archive_result) {
+      throw new Error("The server returned an incomplete verification result.");
+    }
+    var box = byId("verify-results");
+    var line = make("div", "row");
+    var badge = verificationBadge(report.overall_status);
+    badge.id = "verify-overall-status";
+    line.append(make("h3", "", "Overall status"), badge);
+    var explanation = {
+      valid_trusted: "The supplied trust reference confirms the signer and the listed files match.",
+      signer_unconfirmed: "The signer is unconfirmed. Check the public key with the sender through an independent channel.",
+      invalid_signature: "The signature check failed. Check the receipt, signature and trusted public key.",
+      missing_file: "The receipt lists files that were not supplied.",
+      changed_file: "One or more files differ from the bytes covered by the receipt.",
+      missing_receipt: "No receipt was found. A separate report has no receipt coverage.",
+      unexpected_extra_file: "Files outside the receipt were supplied. Review the extra files before sharing.",
+      unsupported_version: "This verifier does not support the supplied receipt version.",
+      invalid: "The package failed verification. Check the errors below."
+    };
+    box.replaceChildren(line, make("p", "", explanation[report.overall_status]), make("p", "muted", source));
+    var facts = make("dl", "review-facts");
+    reviewFact(facts, "Receipt signature", report.signature_status);
+    if (report.signer_key_id) { reviewFact(facts, "Signer", report.signer_key_id, "mono"); }
+    if (report.conditions && report.conditions.length > 1) { reviewFact(facts, "Conditions", report.conditions.join(", ")); }
+    var cards = make("div", "verify-cards");
+    cards.append(verificationCard("report", report.report_result), verificationCard("archive", report.archive_result));
+    box.append(facts, cards);
+    var changes = make("dl", "review-facts");
+    reviewFact(changes, "Missing files", (report.missing_files || []).join(", ") || "None", "mono");
+    reviewFact(changes, "Changed files", (report.changed_files || []).join(", ") || "None", "mono");
+    reviewFact(changes, "Extra files", (report.extra_files || []).join(", ") || "None", "mono");
+    box.append(changes);
+    appendDetails(box, "Errors", report.errors);
+    appendDetails(box, "Warnings", report.warnings);
+    var notices = new Set(report.notices || []);
+    if (report.audit_events_supplied === false) { notices.add("No audit events supplied"); }
+    if (report.authorization_document_supplied === false) { notices.add("Authorization document absent"); }
+    if (report.original_evidence_unavailable) { notices.add("Original unredacted evidence is unavailable in this delivery package."); }
+    var limits = make("div", "verify-notices");
+    appendDetails(limits, "Evidence limits", Array.from(notices));
+    limits.append(make("p", "", report.limitation_statement ||
+      "A receipt covers signer identity under the supplied trust reference and exact bytes only."));
+    limits.append(make("p", "", "Edited files, including HTML and DOCX, lose receipt coverage and require fresh approval and attestation."));
+    box.append(limits);
+    box.hidden = false;
+    box.focus({ preventScroll: true });
+    box.scrollIntoView({ block: "start" });
+  }
+
+  async function verifyPackage(last) {
+    clearVerification();
+    verifyController = new AbortController();
+    var signal = verifyController.signal;
+    verifyBusy(true);
+    setText("verify-status", "Checking exact files…");
+    try {
+      var inputs = last ? preparedFiles : Array.from(byId("verify-files-input").files);
+      if (!inputs.length) { throw new Error("Select the files to verify."); }
+      if (inputs.reduce(function (n, file) { return n + (last ? file.bytes.length : file.size); }, 0) > 50 * 1024 * 1024) {
+        throw new Error("The package exceeds the 50 MiB upload limit.");
+      }
+      var signer = byId("verify-trusted-pubkey").value.trim();
+      var roe = byId("verify-roe-pubkey").value.trim();
+      if (/PRIVATE KEY/.test(signer + roe)) { throw new Error("Only public keys are accepted."); }
+      var body = { files: [] };
+      if (signer) { body.trusted_pubkey = signer; }
+      if (roe) { body.roe_trusted_pubkeys = roe; }
+      for (var file of inputs) {
+        var bytes = last ? file.bytes.buffer : await file.arrayBuffer();
+        if (signal.aborted) { return; }
+        body.files.push({ filename: last ? file.filename : file.name, data_base64: arrayBufferToBase64(bytes) });
+      }
+      var report = await postDelivery("/api/delivery/verify", body, signal);
+      if (signal.aborted) { return; }
+      displayVerification(report, last ? "Checked the prepared files in memory. Saved copies must be checked separately."
+        : "Checked the files selected on this device.");
+      setText("verify-status", "");
+    } catch (err) {
+      if (!signal.aborted) { setText("verify-status", "Verification unavailable. " + err.message); }
+    } finally {
+      if (!signal.aborted) { verifyBusy(false); }
+    }
+  }
+
+  function printDossier() {
+      if (!state.targetId || state.authLocked) { return; }
+    if (!byId("workspace-view").hidden && byId("tab-dossier").classList.contains("active")) {
+      if (!byId("dossier-print-btn").disabled) { window.print(); }
+      return;
+    }
+    activateTab("dossier").then(function (ready) { if (ready) { window.print(); } });
+  }
+
+  function wireDelivery() {
+    ["delivery-settings", "delivery-signing"].forEach(function (id) {
+      byId(id).addEventListener("change", function () { refreshDelivery(); });
+    });
+    byId("delivery-refresh").addEventListener("click", function () { refreshDelivery(); });
+    byId("delivery-approve").addEventListener("click", function () { submitDelivery(false); });
+    byId("delivery-prepare").addEventListener("click", function () { submitDelivery(true); });
+    byId("dossier-print-btn").addEventListener("click", printDossier);
+    ["preview", "verify"].forEach(function (target) {
+      byId("jump-" + target).addEventListener("click", function () {
+        var heading = byId(target + "-heading");
+        heading.focus({ preventScroll: true });
+        heading.scrollIntoView({ block: "start" });
+      });
+    });
+    byId("verify-package").addEventListener("click", function () { verifyPackage(false); });
+    byId("verify-last").addEventListener("click", function () { verifyPackage(true); });
+    byId("verify-files-input").addEventListener("change", clearVerification);
+    byId("verify-roe-pubkey").addEventListener("input", clearVerification);
+    byId("verify-trusted-pubkey").addEventListener("input", function () {
+      byId("verify-trusted-pubkey-file").value = "";
+      clearVerification();
+    });
+    byId("verify-trusted-pubkey-file").addEventListener("change", async function (event) {
+      clearVerification();
+      var input = event.target;
+      var file = input.files[0];
+      if (!file) { return; }
+      loadingPublicKey = file;
+      byId("verify-trusted-pubkey").value = "";
+      verifyBusy(true);
+      try {
+        var text = await file.text();
+        if (file !== input.files[0]) { return; }
+        if (/PRIVATE KEY/.test(text)) { throw new Error("Use a public key file."); }
+        byId("verify-trusted-pubkey").value = text.trim();
+      } catch (err) {
+        if (file === input.files[0]) { setText("verify-status", "Cannot load key. " + err.message); }
+      } finally {
+        if (loadingPublicKey === file) {
+          loadingPublicKey = null;
+          verifyBusy(false);
+        }
+      }
     });
   }
 
@@ -3725,7 +4299,8 @@
 
   var CHECKLIST_KEY = "ai_osint_quickstart_v2";
   var THEME_KEY = "ai_osint_hub_theme";
-  var THEMES = ["clean-light", "warm-paper", "midnight-slate", "gruvbox-dark"];
+  var THEMES = ["clean-light", "warm-paper", "midnight-slate", "gruvbox-dark", "system"];
+  var darkPreference = window.matchMedia("(prefers-color-scheme: dark)");
   var resizeTimer = null;
   var cmdSelectedIdx = 0;
   var cmdFiltered = [];
@@ -3798,7 +4373,7 @@
     var band = viewportBandForWidth(window.innerWidth || 1280);
     if (!force && band === lastViewportBand) { return; }
     lastViewportBand = band;
-    if (wb.classList.contains("in-review") || band === "narrow") {
+    if (wb.classList.contains("in-review") || wb.classList.contains("in-delivery") || band === "narrow") {
       wb.classList.add("rail-left-collapsed");
       wb.classList.add("rail-right-collapsed");
     } else if (band === "medium") {
@@ -3824,7 +4399,8 @@
 
   function applyTheme(name) {
     var chosen = THEMES.indexOf(name) !== -1 ? name : "clean-light";
-    document.documentElement.setAttribute("data-theme", chosen);
+    var active = chosen === "system" ? (darkPreference.matches ? "midnight-slate" : "clean-light") : chosen;
+    document.documentElement.setAttribute("data-theme", active);
     var sel = byId("theme-select");
     if (sel) { sel.value = chosen; }
     try {
@@ -3838,7 +4414,7 @@
   }
 
   function cycleThemeMode() {
-    var cur = document.documentElement.getAttribute("data-theme") || "clean-light";
+    var cur = byId("theme-select").value;
     var idx = THEMES.indexOf(cur);
     applyTheme(THEMES[(idx + 1) % THEMES.length]);
   }
@@ -4031,7 +4607,7 @@
       { label: "Open API Keys Vault", category: "Settings", run: function () { openApiKeys(); } },
       { label: "Open 10-Second MCP Setup", category: "MCP", run: function () { openMcpSetup(); } },
       { label: "Cycle Color Theme", category: "View", run: function () { cycleThemeMode(); } },
-      { label: "Print / Save Dossier PDF", category: "Dossier", run: function () { activateTab("dossier").then(function (ready) { if (ready) { window.print(); } }); } },
+      { label: "Print / Save Dossier PDF", category: "Dossier", run: printDossier },
       { label: "Switch Tab: Disagreement Review", category: "Tab", run: function () { activateTab("review"); } },
       { label: "Switch Tab: Overview", category: "Tab", run: function () { activateTab("overview"); } },
       { label: "Switch Tab: Visuals & Photos", category: "Tab", run: function () { activateTab("visuals"); } },
@@ -4127,6 +4703,8 @@
   function activateTab(name, conflictId) {
     var wb = byId("workbench");
     var leavingReview = wb.classList.contains("in-review") && name !== "review";
+    var leavingDelivery = wb.classList.contains("in-delivery") && name !== "dossier";
+    if (leavingDelivery) { clearDelivery(false); }
     if (leavingReview) {
       clearReview();
       clearInspector();
@@ -4134,7 +4712,8 @@
     showWorkspace();
     setActiveTab(name);
     wb.classList.toggle("in-review", name === "review");
-    if (leavingReview || name === "review") { syncResponsiveRails(true); }
+    wb.classList.toggle("in-delivery", name === "dossier");
+    if (leavingReview || leavingDelivery || name === "review" || name === "dossier") { syncResponsiveRails(true); }
     if (name === "review") {
       dossierRequest += 1;
       clearError();
@@ -4142,7 +4721,11 @@
       return loadReview(conflictId);
     }
     if (document.activeElement === document.body) { document.querySelector(".tab.active").focus(); }
-    if (name === "dossier") { return fetchDossier(); }
+    if (name === "dossier") {
+      byId("delivery-heading").focus({ preventScroll: true });
+      byId("tab-dossier").firstElementChild.scrollTop = 0;
+      return refreshDelivery();
+    }
     if (state.targetId && (!state.payload || leavingReview)) { return refreshState(); }
     if (name === "overview") { fetchOverview(); }
     if (name === "visuals") { fetchVisuals(); }
@@ -4311,6 +4894,9 @@
     var themeSelect = byId("theme-select");
     if (themeSelect) {
       themeSelect.addEventListener("change", function () { applyTheme(themeSelect.value); });
+      darkPreference.addEventListener("change", function () {
+        if (themeSelect.value === "system") { applyTheme("system"); }
+      });
     }
 
     var loadDemoBtn = byId("btn-load-demo");
@@ -4468,14 +5054,7 @@
     if (dosModeR) { dosModeR.addEventListener("click", function () { setDossierMode("rendered"); }); }
     var dosModeRaw = byId("dossier-mode-raw");
     if (dosModeRaw) { dosModeRaw.addEventListener("click", function () { setDossierMode("raw"); }); }
-    var dosPrint = byId("dossier-print-btn");
-    if (dosPrint) { dosPrint.addEventListener("click", function () {
-      fetchDossier().then(function (ready) { if (ready) { window.print(); } });
-    }); }
-    byId("report-redact-pii").addEventListener("change", function () {
-      updateDownloads();
-      fetchDossier();
-    });
+    wireDelivery();
 
     var caseSelect = byId("case-select");
     if (caseSelect) {
