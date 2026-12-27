@@ -326,13 +326,13 @@ def test_aurora_disagreement_rehearsal_and_isolated_verification(
     # Direct absolute vs URL regression for redact_dossier_pii (forward-slash, backslash, Unix, HTTPS).
     probe_dossier = {
         "notes": (
-            "win_fwd=C:/Users/hamid/temp/raw/file.json "
-            "win_back=C:\\Users\\hamid\\temp\\raw\\file.json "
+            "win_fwd=C:/Users/analyst/temp/raw/file.json "
+            "win_back=C:\\Users\\analyst\\temp\\raw\\file.json "
             "unix=/home/analyst/work/media/shot.png "
             "rel=media/aurora_github.png "
             "url=https://example.com/raw/public.json"
         ),
-        "raw_output_path": "C:/Users/hamid/cases/case1/raw/001.txt",
+        "raw_output_path": "C:/Users/analyst/cases/case1/raw/001.txt",
     }
     red_probe = redact_dossier_pii(probe_dossier)
     assert "C:/Users" not in red_probe["notes"]

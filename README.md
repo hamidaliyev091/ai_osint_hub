@@ -2,186 +2,229 @@
 
 # AI OSINT Hub
 
-**Autonomous, Evidence-Backed OSINT & Authorized Red-Team Workbench & Knowledge Graph**
+**Local-first evidence verification, human disagreement review, and offline-verifiable report delivery for investigators and consultancies.**
 
-[![CI](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml/badge.svg)](https://github.com/hamidaliyev091/ai_osint_hub/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/hamidaliyev091/ai_osint_hub?color=2563eb)](https://github.com/hamidaliyev091/ai_osint_hub/releases)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20core%20%2B%20commercial%20ee-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-0f766e)](pyproject.toml)
-[![Tools](https://img.shields.io/badge/collectors-42%20hardened%20tools-334155)](#42-tool-capability-matrix)
-[![AI Mode](https://img.shields.io/badge/AI%20default-zero--LLM%20deterministic-16a34a)](#optional-ai--visual-correlation)
+[![Core License](https://img.shields.io/badge/core-Apache--2.0-2563eb)](LICENSE)
+[![Storage](https://img.shields.io/badge/storage-local--first%20SQLite%20WAL-334155)](hub/erkg/store.py)
+[![Receipts](https://img.shields.io/badge/receipts-offline%20Ed25519%20v1.0.0-1e40af)](docs/DELIVERY_RECEIPT_SPEC.md)
+[![AI Default](https://img.shields.io/badge/AI%20default-zero--LLM%20deterministic-16a34a)](hub/models.py)
 
-*Entity-Resolved Knowledge Graph (SQLite/WAL) · Signed Rules of Engagement & ProofPack v3 · YAML Attack-Path Correlation · 42 Hardened Collectors · White-Label PDF/DOCX Deliverables (`ee/`)*
+*Policy v2.0.0 Canonical Provenance · Side-by-Side Conflict Review · Frozen Delivery Snapshots · Detached Ed25519 Receipts*
+
+[Why It Exists](#why-it-exists) · [Visual Walkthrough](#visual-walkthrough) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Trust Boundaries](#trust-boundaries) · [Core vs EE](#core-vs-ee) · [Security](#security) · [RFC and Docs](#rfc-and-docs)
 
 </div>
 
 ---
 
-## Why AI OSINT Hub?
+![AI OSINT Hub Disagreement Review displaying conflicting timezone claims, Policy v2.0.0 provenance, and exact-match SHA-256 evidence inspection](docs/assets/workbench-review-hero.png)
 
-Most OSINT and recon scripts dump disconnected JSON blobs and break silently on real targets. **AI OSINT Hub v3.0.0a4** (`Apache-2.0` core + optional commercial `ee/` overlay) unifies deterministic intelligence collection, signed consultancy Rules of Engagement (RoE), external scanner ingestion (`hub/ingest/`), cryptographic ProofPack v3 exports, YAML attack-path correlation, and client-ready deliverables inside an auditable Knowledge Graph:
-
-- **Epistemic Rigor (`hub/models.py`, `hub/erkg/`)**: Every non-hypothesis claim cites at least one immutable `EvidenceArtifact` (SHA-256 raw hash) with closed 6-state status (`CONFIRMED`, `CORROBORATED`, `SINGLE_SOURCE_LEAD`, `HYPOTHESIS`, `CONTRADICTED`, `COLLECTION_FAILURE`). Seed intake never inflates independent collector corroboration.
-- **Explicit Operational Profiles (`PASSIVE` / `STANDARD` / `DEEP`)**:
-  - `PASSIVE`: Strictly zero-target-touch sources (`touches_target=False`).
-  - `STANDARD` *(default)*: Passive sources plus SSRF-guarded direct HTTP/TLS/crawl probes; active recon opt-in via `--allow-active-recon`.
-  - `DEEP`: Activates all authorized reconnaissance & vulnerability capabilities (`subfinder`, `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`) inside explicit scope boundaries (`allow_domains`, `allow_ips`, `allow_cidrs`, or signed RoE) while blocking third-party platform infrastructure (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted, honoring deny rules, and keeping unrequested credential brute-force blocked.
-- **First-Class Image Intake & BYOK Reverse-Image Search (`--image`, `hub/tools/visual_harvester.py`, `hub/tools/reverse_image.py`)**: Seed or upload PNG/JPEG/WebP photos to extract sanitized EXIF/GPS, run sandboxed OCR, correlate perceptual hashes (`pHash`/`dHash`) + optional CLIP cosine embeddings with canonical file deduplication, and trigger explicit-consent, EXIF-stripped BYOK reverse-image search (`serpapi`, `tineye`).
-- **Neutral Multi-Clue Intake (`hub/intake.py`, `hub/extractors.py`)**: Worldwide phone normalization (`--default-region` opt-in), boundary-safe person/handle extraction with generic first-name disambiguation, and bounded transliterated hypotheses.
-- **Production Security & Workbench Parity (`hub/api/`, `hub/bundle.py`)**: Host/Origin CSRF checks, optional `AI_OSINT_HUB_API_TOKEN` Bearer auth with Workbench unlock modal, loopback-first server binding, HTML dossier CSP headers, 4 themes, Ed25519 ProofPack v3 exports (`--sign-key` / `verify-bundle`), and export-only `.osintcase.zip --redact-pii` (scrubbing `PERSON`/GPS/`EMAIL`/`PHONE`/secrets and omitting raw media unless `--keep-stripped-media` is given).
+*Disagreement review on the synthetic Aurora Meridian case (`Clean Light` theme): conflicting collector outputs (`UTC-05:00` vs. `UTC+00:00`) remain `CONTRADICTED` with side-by-side provenance, SHA-256 raw-artifact byte matching, and explicit exclusion or resolution controls.*
 
 ---
 
-## Workbench Tour
+## Why It Exists
 
-| **Subject Overview (Accounts, Findings & Alerts)** | **Visuals & Photos (pHash Matching & EXIF Forensics)** |
-| :---: | :---: |
-| ![Overview Tab](docs/assets/workbench-overview.png) | ![Visuals & Photos Tab](docs/assets/workbench-visuals.png) |
-| **Interactive Entity-Resolved Graph (`cose` + Inspector)** | **Evidence-Cited Dossier & Bundle Export** |
-| ![Graph Tab](docs/assets/workbench-graph.png) | ![Dossier Tab](docs/assets/workbench-dossier.png) |
+Most OSINT and recon tools optimize for scraping volume, then leave analysts sorting through unverified JSON dumps, duplicated mirror hits, silent conflicts, and editable deliverables that cannot be proved unaltered after handoff. **AI OSINT Hub** focuses on the engineering gap between raw collection and defensible client delivery:
+
+| Failure Mode | What Goes Wrong in Ad-Hoc Workflows | How AI OSINT Hub Prevents It |
+|---|---|---|
+| **Circular sourcing** | Two tools query the same upstream dataset (e.g., `crt.sh` or `otx.alienvault.com`) and count it as independent corroboration, or weak/undocumented heuristics inflate claim status. | [`hub/erkg/confidence.py`](hub/erkg/confidence.py) collapses aliases to `canonical_upstream`, excludes `SEED_SOURCE` and `AI_INFERRED`, and requires `>= 2` qualifying independent origins (`documented` or `registry_default`, reliability `>= 0.40`, known directness) before corroboration. |
+| **Unresolved contradictions** | Conflicting records (two addresses, two timezones, conflicting ownership) are silently overwritten or auto-picked by highest confidence score. | Contradictory functional claims remain `CONTRADICTED` (`0.30`) and block strict delivery until an operator explicitly adjudicates a winner or records a reporting-only exclusion in `review_decisions.json`—leaving underlying ERKG evidence intact. |
+| **Stale approvals** | A reviewer signs off on a draft, then a late tool run, edited artifact, or changed redaction toggle alters the final export without invalidating approval. | [`hub/review.py`](hub/review.py) computes a deterministic `snapshot_fingerprint` binding entities, claims, byte-checked artifacts, conflict dispositions, audience, and redaction flags. Any change transitions `review_state` to `review_changes` and blocks preparation until re-approved. |
+| **Unverifiable client handoffs** | Clients receive a standalone report with no cryptographic link to the reviewed snapshot, or assume a signed archive covers a separate edited report. | [`hub/receipt.py`](hub/receipt.py) issues detached Ed25519 delivery receipts (`v1.0.0`) over canonical JSON covering exact byte lengths and SHA-256 digests under opaque `dlv_<16hex>` filenames. Recipients verify offline with zero case DB, AI, or `ee/`—and archive trust never transfers to a separate unreceipted or edited report. |
 
 ---
 
-## 30-Second Quickstart
+## Visual Walkthrough
 
-### 1. Local Install (Zero Ollama / LM Studio Required)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Case Inbox (Clean Light)</strong><br>
+      <img src="docs/assets/workbench-inbox.png" alt="Case Inbox showing Aurora Meridian Supply-Chain Attribution with open conflict and reportable claim counts">
+      <p>Read-only SQLite summary projection showing review state, open disagreements, reportable vs. stored claim counts, and next action without mutating case state.</p>
+    </td>
+    <td width="50%" valign="top">
+      <strong>Signed Delivery Package (Midnight Slate)</strong><br>
+      <img src="docs/assets/workbench-delivery-dark.png" alt="Signed delivery package view in Midnight Slate dark mode listing opaque dlv_ files and SHA-256 digests">
+      <p>Frozen snapshot preparation emits opaque <code>dlv_&lt;16hex&gt;</code> report, receipt, and detached <code>.receipt.sig</code> files with exact SHA-256 digests alongside rendered preview.</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <strong>Isolated Offline Verification &amp; Explicit Evidence Limits (Midnight Slate)</strong><br>
+      <img src="docs/assets/workbench-verify-dark.png" alt="Delivery verification output showing valid_trusted status, exact byte and SHA-256 match, and explicit evidence limit notices">
+      <p>Verification checks byte length, SHA-256 digest, and Ed25519 signature against an independently supplied trusted public key while surfacing absent audit events, missing RoE documents, unavailable raw evidence, and post-edit invalidation rules.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Ingest["Ingest & Scans\n(Text, --image, Nmap/Nuclei/BBOT)"] --> Origin["Canonical Origin & Policy v2.0.0\n(hub/erkg/confidence.py)"]
+    Origin --> Review["Disagreement Review\n(Adjudicate or Exclude in review_decisions.json)"]
+    Review --> Freeze["Frozen Review Snapshot\n(SQLite backup + TOCTOU fingerprint check)"]
+    Freeze --> Deliver["Redacted Report + Detached Ed25519 Receipt\n(Opaque dlv_<16hex> package + optional .osintcase.zip)"]
+    Deliver --> Verify["Isolated Offline Verification\n(Zero DB, Zero AI, Zero EE, Zero Network)"]
+```
+
+Under the delivery layer sits a deterministic, local-first investigation core:
+- **42-Capability Runtime ([`hub/tools/`](hub/tools/capabilities.py)):** 36 passive/direct probes, 5 active recon/audit tools (`DEEP` or opt-in `--allow-active-recon` within scope), and 1 policy-blocked capability (`hydra`, `INTRUSIVE_BLOCKED`), tracked through 7-state `AvailabilityReason`.
+- **External Scanner Ingestion & Correlation ([`hub/ingest/`](hub/ingest/), [`hub/correlation/`](hub/correlation/)):** Zero-dependency `pyexpat` Nmap XML streaming, Nuclei v3 JSON/JSONL, and BBOT 2.x/3.0 NDJSON ingestion with default-deny `ScopeGate`, ingest-time secret redaction, 10 deterministic YAML correlation rules, and SARIF / Markdown / Ghostwriter export.
+- **Interface Parity ([`hub/service.py`](hub/service.py)):** Shared service layer backing the CLI (`hub.cli`), modular FastAPI Workbench (`hub/api/`, vanilla JS/CSS/HTML with 4 themes and zero external runtime CDNs), and a 22-tool stdio MCP server + MCP App (`hub/mcp_server.py`).
+- **Optional Quarantined AI (`hub/ai/`):** Off by default (`enabled=False`). When opted into (`fastembed` ONNX, local Ollama/LM Studio, or cloud BYOK), external strings and OCR/EXIF text are wrapped in `<untrusted_*>` delimiters and tagged `AI_INFERRED`, never eligible to corroborate or confirm claims.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for subsystem internals.
+
+---
+
+## Quickstart
+
+### 1. Install (Python 3.11+, Zero External LLM Required)
 
 ```bash
 git clone https://github.com/hamidaliyev091/ai_osint_hub.git
 cd ai_osint_hub
 python -m venv .venv
-# Linux / macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+source .venv/bin/activate
+# Windows PowerShell 5.1:
+.\.venv\Scripts\Activate.ps1
+
 python -m pip install -e .
+```
 
-# Seed offline interactive demo & launch Web UI
+*(For optional built-in offline embeddings, install `python -m pip install -e ".[local-ai]"`.)*
+
+### 2. Instant Zero-Setup Offline Receipt Verification
+
+Verify a synthetic delivery package (`report + signed ProofPack archive`) straight from the repository with zero database, signing key generation, or network access:
+
+```bash
+python -m hub.cli verify-delivery tests/fixtures/receipts/02_valid_report_and_archive \
+  --trusted-pubkey tests/fixtures/receipts/trusted_signer.pub
+```
+
+```text
+VALID Delivery dlv_1111111111111102 status=valid_trusted sig=valid_trusted report=valid_trusted archive=valid_trusted
+  note: A delivery receipt proves signer identity under the supplied trust reference and exact delivered file bytes only. It never proves factual truth, legal authorization, completeness, or human review. Any edited output requires fresh review approval and attestation.
+```
+
+### 3. Seed Demo, Review in Workbench & Issue a Signed Delivery
+
+Generate an Ed25519 signing keypair, seed the offline synthetic Aurora Meridian case, and open the Workbench:
+
+```bash
+python -m hub.cli roe keygen --out signer.pem --pub-out signer.pub
 python -m hub.cli demo
-python -m hub.cli web --open
+
+# Linux / macOS:
+AI_OSINT_HUB_SIGNING_KEY_PATH="$PWD/signer.pem" python -m hub.cli web --open
+# Windows PowerShell 5.1:
+# $env:AI_OSINT_HUB_SIGNING_KEY_PATH = "$PWD\signer.pem"; python -m hub.cli web --open
 ```
 
-Optional built-in offline embeddings (`fastembed` ONNX Runtime):
+Inside the Workbench (`127.0.0.1:8000`):
+1. Open **Aurora Meridian Supply-Chain Attribution** from the Case Inbox (`Needs review`).
+2. Under **Disagreement review**, adjudicate or exclude the open timezone conflict (`UTC-05:00` vs. `UTC+00:00`).
+3. Switch to **Delivery**, click **Approve current selection**, check **Request server signing**, and click **Prepare delivery package** to download the opaque `dlv_<16hex>` files — or issue the delivery directly from the CLI once approved:
 
 ```bash
-python -m pip install -e ".[local-ai]"
+python -m hub.cli prepare-delivery case_demo_aurora \
+  --out ./delivery \
+  --format html \
+  --sign-key ./signer.pem \
+  --trusted-pubkey ./signer.pub
 ```
 
-### 2. Docker (Non-Root Commercial-Safe Targets, `UID 10001`)
+*(Running `prepare-delivery` in strict mode before resolving or excluding conflicts fails closed with `ERROR: cannot freeze case in state 'needs_review'`.)*
+
+### 4. Verify Delivered Files in Complete Isolation
+
+Move `./delivery` and `./signer.pub` to another machine—or point `AI_OSINT_HUB_HOME` at an empty directory with no case DB and no private key—and verify:
 
 ```bash
-# Require bearer auth token before starting container
-export AI_OSINT_HUB_API_TOKEN="replace-with-strong-random-token"
-docker compose --profile core up --build          # pure Apache-2.0 core
-docker compose --profile recon up --build         # permissive recon binaries only
-docker compose --profile community-oss up --build # opt-in OSS image with GPL/NPSL tools
+python -m hub.cli verify-delivery ./delivery --trusted-pubkey ./signer.pub
 ```
 
-### 3. CLI & MCP Parity
-
-```bash
-python -m hub.cli doctor --no-smoke          # 42-tool inventory check
-python -m hub.cli roe keygen --out roe_priv.pem --pub roe_pub.b64
-python -m hub.cli investigate "example.com" --profile deep --roe roe.json --trusted-pubkey roe_pub.b64 --allow-domain example.com --report html --out dossier.html
-python -m hub.cli findings case_demo_aurora --json
-python -m hub.cli export case_demo_aurora --redact-pii --sign-key roe_priv.pem --out aurora.osintcase.zip
-python -m hub.cli verify-bundle aurora.osintcase.zip --pubkey roe_pub.b64 --require-signature
-python -m hub.cli mcp-config --client antigravity
+```text
+VALID Delivery dlv_84ebf327f0f2bb44 status=valid_trusted sig=valid_trusted report=valid_trusted archive=not_included
+  notice: No audit events supplied
+  notice: Authorization document absent
+  notice: Original unredacted evidence is unavailable in this delivery package.
+  note: A delivery receipt proves signer identity under the supplied trust reference and exact delivered file bytes only. It never proves factual truth, legal authorization, completeness, or human review. Any edited output requires fresh review approval and attestation.
 ```
 
 ---
 
-## System Architecture
+## Trust Boundaries
 
-```mermaid
-flowchart LR
-    Intake["Text, Structured & --image Seeds"] --> Engine["Autonomous Pivot Engine"]
-    Engine -->|Profile, RoE & Scope Gate| Runtime["Hardened 42-Tool Runtime"]
-    Runtime --> Parsers["Deterministic Parsers"]
-    Runtime -->|SSRF-Safe fetch_safe| Visuals["Visual Harvester + pHash/CLIP"]
-    Parsers --> ERKG["ERKG Resolution & Disambiguation"]
-    Visuals --> ERKG
-    ERKG --> Correlation["10 YAML Correlation Rules"]
-    ERKG --> Store[("SQLite WAL + media/")]
-    Store --> Service["Shared Service Layer (`hub/service.py`)"]
-    Service --> CLI["CLI (`hub/cli.py`) & ProofPack v3"]
-    Service --> Web["Modular FastAPI (`hub/api/`) + Workbench"]
-    Service --> MCP["Stdio MCP + App (`hub/mcp_server.py`)"]
-    Service -.->|"Lazy Dispatch"| EE["Optional EE PDF/DOCX (`ee/`)"]
-    Store -.->|"Opt-In & Quarantined"| AI["AI Mode: Off | ONNX | Ollama | Cloud"]
-```
+### What a Valid Delivery Receipt Proves vs. Does NOT Prove
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details on operational profiles, ERKG confidence rules, bundle verification, and graph analytics.
-
----
-
-## Security & Epistemic Model
-
-Security controls live in code rather than prompt text ([SECURITY.md](SECURITY.md)):
-
-- **Zero-Shell Subprocess Runtime (`hub/tools/runtime.py`)**: All binaries run via `create_subprocess_exec(*argv)` (`shell=False`, `stdin=DEVNULL`) with scrubbed environment variables and process-tree kill on timeout.
-- **Code-Enforced Scope, Signed RoE & Profiles (`hub/security/{policy,roe}.py`)**: `PASSIVE` excludes all `touches_target=True` probes; `STANDARD` keeps active recon opt-in; `DEEP` authorizes active recon/vuln scans inside explicit scope (`allow_domains`/`allow_ips`/`allow_cidrs` or signed Ed25519 `RoEEnvelope` pinned via `AI_OSINT_HUB_ROE_TRUSTED_PUBKEY`) while blocking third-party platforms (`THIRD_PARTY_PLATFORM_HOSTS`) unless explicitly allowlisted; `INTRUSIVE_BLOCKED` capabilities (`hydra`) never auto-spawn; policy decisions log to a PII-safe digest hash chain.
-- **Web API & Vault Hardening (`hub/api/deps.py`, `hub/cli.py`, `hub/security/vault.py`)**: Exact HTTP Host allowlist (`localhost`, `127.0.0.1`, `[::1]`, plus optional `AI_OSINT_HUB_ALLOWED_HOSTS`), non-loopback `serve`/`web` requires `AI_OSINT_HUB_API_TOKEN` (Bearer `hmac.compare_digest` + Web UI unlock modal) or `--unsafe-no-auth`; cross-origin mutating requests are rejected (`403` CSRF); `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`; streaming upload caps enforce 5 MB image and 50 MB/75 MB bundle limits; API credentials at rest use AES-256-GCM v2 envelope encryption (`hub/security/vault.py`, with legacy v1 plaintext compatibility).
-- **SSRF, Proxy, XSS & Bundle Hardening (`hub/tools/builtin/_http.py`, `hub/reporting.py`, `hub/bundle.py`)**: Per-hop pre-connect IP pinning (`_PinnedIPBackend`, IPv4-first failover) blocks loopback/private/link-local targets including across redirects, with zero local DNS leaks under `socks5h://`; `repo_secrets` masks tokens pre-persistence and `doc_metadata` enforces a 25 MiB decompression cap + XXE rejection; standalone HTML dossiers emit strict CSP and zero `innerHTML`/`backdrop-filter`; ProofPack v3 `.osintcase.zip` verifies Ed25519 `manifest.sig` and defaults early failures to `chain_valid=False`.
-
----
-
-## External Scanner Ingestion & Engagement Ledger (`hub/ingest/`)
-
-AI OSINT Hub ingests external scanner outputs — **Nmap XML** (zero-dependency streaming `pyexpat`), **Nuclei v3 JSON/JSONL**, and **BBOT 2.x/3.0 NDJSON** — into a case-linked SQLite WAL engagement ledger (`$AI_OSINT_HUB_HOME/investigations/engagements.sqlite3`) and projects scope-checked findings into Case ERKG graphs with redacted raw artifact custody, pre-mutation RoE/scope enforcement (explicit domain allow rule required for ancillary hostnames), byte-level replay verification, and 3-tier deduplication:
-
-```bash
-python -m hub.cli ingest case <case_id> scan.xml --scanner nmap
-python -m hub.cli ingest scan <engagement_id> nuclei.jsonl --scanner nuclei
-python -m hub.cli ingest export <engagement_id> --format sarif --out findings.sarif
-```
-
-Empty or whitespace-only `.jsonl`/`.ndjson` files (such as zero-hit Nuclei/BBOT runs) are accepted cleanly in both the case bridge and Workbench UI with an explicit scanner hint.
-
-## Interface Capability Matrix
-
-| Capability | CLI | REST API | MCP (22 tools) | Workbench UI |
-|---|:---:|:---:|:---:|:---:|
-| Investigate / Step / Status / Graph | Yes | Yes | Yes | Yes |
-| Findings (10 YAML rules) / Report (MD/JSON/HTML) | Yes | Yes | Yes | Yes |
-| Branded PDF/DOCX (`ee/` + pinned vendor key) | Yes | Yes | — | Yes |
-| Tools / Doctor / Analytics / Timeline / Diff | Yes | Yes | Yes | Yes |
-| Visuals / Upload / Consent-Gated Reverse Image | Yes | Yes | Yes | Yes |
-| Cancel / Rename / Delete / Resolve Contradiction | Yes | Yes | Yes | Yes |
-| ProofPack v3 Bundle Verify (`verify-bundle`) | Yes | Yes | Yes | — |
-| ProofPack v3 / Archive Export & Bundle Import | Yes | Yes | — | Yes* |
-| External Scanner Case Import (`hub/ingest/`) | Yes | Yes | — | Yes |
-| Engagement Ledger (`/api/v1/engagements/*`, SARIF/MD/GW) | Yes | Yes | — | — |
-| RoE Keygen / Sign / Verify (`hub.cli roe`) | Yes | — | — | — |
-
-*\*The Workbench triggers unsigned `.osintcase.zip` archive downloads; Ed25519 `--sign-key` signing runs via CLI.*
-
-## Optional AI & Visual Correlation
-
-| Mode | Dependency | What It Does |
-|---|---|---|
-| **Off (Default)** | None | 100% deterministic OSINT/recon engine, EXIF/OCR, `pHash`/`dHash` clustering |
-| **Built-in Local AI** | `.[local-ai]` (`fastembed` ONNX) | Offline semantic embeddings + CLIP cosine visual similarity leads |
-| **Local Ollama / LM Studio** | Local daemon (`gemma4`, `qwen2.5vl`) | Quarantined case reflection, entity extraction, contradiction synthesis |
-| **Cloud BYOK** | API key (`Gemini` / `DeepSeek` / OpenAI-compat) | Remote synthesis with automatic secret redaction & `<untrusted_*>` quarantine |
-
----
-
-## 42-Tool Capability Matrix
-
-`python -m hub.cli doctor` verifies **42 capabilities** with transparent 7-state `AvailabilityReason` reporting:
-
-| Category | Capabilities (42 Total) |
+| A `valid_trusted` Receipt **Proves** | A `valid_trusted` Receipt **Does NOT Prove** |
 |---|---|
-| **Python-Native & BYOK Passive/Discovery Collectors (26)** | `dns_lookup` (DoH+socket), `http_headers`, `tls_cert`, `crtsh_lookup`, `asn_bgp_lookup`, `favicon_hash`, `media_forensics`, `photon_crawler`, `github_osint`, `gravatar_lookup`, `pgp_keyserver`, `rdap_lookup`, `wayback_cdx`, `darkweb_ahmia`, `doc_metadata` (PDF/OOXML <=25 MiB), `repo_secrets` (masked+hashed), `cve_enrich` (NVD+EPSS+KEV), `reverse_image_search` (consent-gated BYOK) + 8 keyed API tools (`virustotal_lookup`, `shodan_lookup`, `censys_lookup`, `hunter_lookup`, `urlscan_lookup`, `greynoise_lookup`, `abuseipdb_lookup`, `otx_lookup`) |
-| **Passive / Direct-Probe Discovery Wrappers (10)** | `theharvester`, `amass` (passive), `subfinder`, `subdomain_takeover`, `cloud_buckets` (direct probe), `maigret`, `holehe`, `phoneinfoga`, `ghunt`, `h8mail` |
-| **Authorized Active Recon & Vuln Scanners (5)** | `nmap`, `whatweb`, `ffuf_fuzz`, `nuclei_scan`, `hashcat` *(offline hash-audit exempted from host allowlist; explicit auth required)* |
-| **Intrusive Policy Blocked (1)** | `hydra` *(`INTRUSIVE_BLOCKED` — never auto-spawns)* |
+| The exact raw bytes of every listed file in `files[]` match the recorded byte counts and SHA-256 digests (`changed_file`, `missing_file`, and `unexpected_extra_file` all fail closed). | **Factual truth** of the underlying intelligence claims or adequacy of the investigator's judgment. |
+| `<prefix>.receipt.sig` is a valid Ed25519 signature over `canonical_json_bytes(receipt_payload)` under the **independently supplied** `trusted_pubkey` (`public_key_b64` inside the receipt is informational only and never self-trusted). | **Legal authorization / Rules of Engagement** unless an included archive's `roe.json` separately verifies against a pinned `roe_trusted_pubkeys` root. |
+| Reported privacy flags, excluded conflict count, legacy assessment count, and `snapshot_fingerprint` match the payload signed at issuance. | **Investigation completeness** or absence of uncollected/omitted sources. |
+| Any included `.osintcase.zip` ProofPack archive passed `hub.bundle.verify_case_bundle` independently (and never transfers trust to a separate unreceipted report). | **Key non-revocation or non-superseding**: v1.0.0 offline verification is stateless and includes no CRL/OCSP, key discovery PKI, or RFC 3161 TSA timestamping. |
 
-> **36 PASSIVE + 5 ACTIVE_RECON + 1 INTRUSIVE_BLOCKED = 42 Total.** (Consultancies running `core`/`recon`/`ee` containers exclude NPSL/GPL/AGPL tools and supply them BYO-host locally or use opt-in `Dockerfile.community-oss`.)
+Any post-delivery edit—including a 1-byte change in HTML, Markdown, JSON, PDF, or re-saved DOCX—invalidates receipt coverage (`changed_file`) and requires fresh review approval and re-issuance.
+
+### Transparent Note on Policy v2.0.0 Confidence Scoring
+
+In [`hub/erkg/confidence.py`](hub/erkg/confidence.py), `ASSESSMENT_POLICY_VERSION = "2.0.0"` intentionally separates **support eligibility** from **numerical scoring**:
+- `SEED_SOURCE` (`"seed"`) and `AI_INFERRED` never qualify as independent collector support.
+- Qualifying origins require `documented` or `registry_default` reliability `>= 0.40` and non-`unknown` directness (`confidence_hint` / `unknown` never qualify).
+- Corroboration requires `>= 2` distinct canonical upstream origins AND (`>= 1` direct qualifying origin `>= 0.60` OR `>= 2` indirect qualifying origins `>= 0.80`).
+- `CONFIRMED` requires `confidence >= 0.90` and `all_direct=True` evaluated across **every** collector origin on the claim (including non-qualifying ones), so indirect evidence cannot be dropped to manufacture confirmation.
+- Legacy stored claim rows from earlier databases are never silently mutated on read (`legacy_assessment=True`, `stored_policy_version="legacy/unknown"`).
+
+**These thresholds and scores (`0.30` contradicted, `0.65` single-source cap, `0.85–0.99` corroborated, `0.90` confirmed cutoff) are deterministic engineering heuristics built to stop circular-source inflation—not calibrated statistical probabilities of ground truth.**
 
 ---
 
-## Documentation & Release Hygiene
+## Core vs EE
 
-- [Architecture Overview](docs/ARCHITECTURE.md) · [MCP Integration Guide](docs/MCP_USAGE.md) · [Live-Fire Friction Log](docs/live_fire_friction_log.md)
-- [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md)
-- [Agent Operating Rules](AGENTS.md) · Project Metadata ([pyproject.toml](pyproject.toml))
+| Capability | Open-Source Core (`hub/`, Apache-2.0) | Enterprise Edition (`ee/`, Commercial) |
+|---|:---:|:---:|
+| Case Inbox, Disagreement Review & `ReviewSnapshot` Freeze | Included | Included via Core |
+| Policy v2.0.0 Canonical Provenance & 10 YAML Correlation Rules | Included | Included via Core |
+| Markdown, JSON & Strict-CSP HTML Reports (Zero Silent Truncation) | Included | Included via Core |
+| Detached Ed25519 Delivery Receipts (`v1.0.0`) & Offline Verifier | Included | Included via Core |
+| ProofPack v3 `.osintcase.zip` Export, Verification & Signed RoE | Included | Included via Core |
+| 42-Tool Runtime, Nmap/Nuclei/BBOT Ingest, CLI, FastAPI & 22-Tool MCP | Included | Included via Core |
+| White-Label ReportLab PDF & Editable `python-docx` DOCX Renderers | — | Included (`BrandingConfig`, TLP, Pillow-validated logos) |
+| Offline Ed25519 Commercial Licensing (`ee/licensing.py`) | — | Included (vendor-pinned public key at runtime entry points) |
+
+The Apache-2.0 package boundary is enforced in CI (`.github/workflows/ci.yml`): AST verification confirms **zero** top-level `ee` imports anywhere in `hub/`, and `pyproject.toml` (`include = ["hub*"]`) builds a clean OSS wheel verified in an isolated temporary virtual environment outside the checkout.
+
+---
+
+## Security
+
+Operational controls are enforced in Python and ASGI middleware rather than prompt text ([SECURITY.md](SECURITY.md)):
+
+- **Loopback-First Workbench & Strict Host/Origin Enforcement:** `serve` and `web` bind to `127.0.0.1` by default and reject non-loopback binds without `AI_OSINT_HUB_API_TOKEN` (unless `--unsafe-no-auth` is passed explicitly). HTTP requests are checked against an exact `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, extendable via `AI_OSINT_HUB_ALLOWED_HOSTS`), mutating `/api/*` calls enforce Host/Origin CSRF (`403`), and `POST /api/doctor` blocks `provision=true` unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`.
+- **Passive Defaults, Scope Gates & SSRF IP Pinning:** `STANDARD` keeps active recon opt-in; `DEEP` requires explicit scope boundaries (`allow_domains`, `allow_ips`, `allow_cidrs`, or signed RoE) and blocks `THIRD_PARTY_PLATFORM_HOSTS`; `INTRUSIVE_BLOCKED` capabilities never auto-spawn. Network collectors and cloud AI endpoints use `_PinnedIPBackend` pre-connect IP pinning (`follow_redirects=False`, `trust_env=False`), block local DNS leaks under `socks5h://`, and execute external tools with `shell=False` and `stdin=DEVNULL`.
+- **Credential Vault & Privacy Redaction:** API secrets at rest use AES-256-GCM v2 envelope encryption (`hub/security/vault.py`, `0600` permissions, legacy v1 compatibility). `--redact-pii` scrubs `PERSON`, `EMAIL`, `PHONE`, GPS coordinates, tokens, and workstation file paths (`[REDACTED:LOCAL_PATH]`) while keeping audit/provenance integrity.
+- **Fail-Closed Sidecars & Honest Output Bounds:** Corrupt `review_decisions.json` blocks both strict and draft delivery (`409` / error) so exclusions are never silently dropped; stale or corrupt `latest_receipt_ref.json` sidecars surface explicit warnings; approved MD/HTML/JSON deliverables emit all reportable claims without silent truncation, and bounded JSON/UI slices display explicit omission notices.
+- **Zero-Copyleft Container Targets:** Commercial Docker profiles (`core`, `recon`, `ee`, `UID 10001`) exclude NPSL/GPL/AGPL binaries; copyleft tools belong on BYO hosts or opt-in `Dockerfile.community-oss`.
+
+---
+
+## RFC and Docs
+
+Independent review of the **Signed Delivery Receipt Format (`v1.0.0`)** is explicitly requested before relying on receipts for external client, legal, or regulatory deliverables ([docs/DELIVERY_RECEIPT_SPEC.md](docs/DELIVERY_RECEIPT_SPEC.md)):
+
+- **Open Cryptographic Review Areas ([Section 10](docs/DELIVERY_RECEIPT_SPEC.md#10-open-hold--pre-pilot-external-cryptographic-format-review)):** Canonicalization tradeoffs (`canonical_json_bytes` with strict no-float / no-duplicate-key / no-BOM parsing vs. RFC 8785 JCS or DSSE / COSE envelopes), explicit domain-separation prefixes across `RoEEnvelope` / `manifest.sig` / `.receipt.sig`, key rotation and revocation semantics, and cross-language verifier vectors against [`tests/fixtures/receipts/`](tests/fixtures/receipts/README.md).
+- **Documentation & Governance:**
+  - [Signed Delivery Receipt Spec v1.0.0](docs/DELIVERY_RECEIPT_SPEC.md) · [Architecture Overview](docs/ARCHITECTURE.md) · [MCP Integration Guide](docs/MCP_USAGE.md)
+  - [Security Policy & Threat Model](SECURITY.md) · [Changelog](CHANGELOG.md) · [Contributing Guide](CONTRIBUTING.md) · [Live-Fire Friction Log](docs/live_fire_friction_log.md)
+  - [Apache-2.0 License](LICENSE) · [Open-Core Notice](NOTICE) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md) · [Agent Operating Contract](AGENTS.md)
+- **Format & Compatibility Constants (`pyproject.toml`):** Package `3.0.0a5.dev0` · `SCHEMA_VERSION = "2.0.0"` · `DOSSIER_VERSION = "2.0.0"` · `BUNDLE_FORMAT_VERSION = "2.0.0"` · `PROOFPACK_FORMAT_VERSION = "3.0.0"` · `ASSESSMENT_POLICY_VERSION = "2.0.0"` · `DELIVERY_RECEIPT_VERSION = "1.0.0"`.
