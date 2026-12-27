@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import importlib
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -89,6 +90,16 @@ class EEUnavailableError(RuntimeError):
         self.http_status = http_status
 
 
+_ABSOLUTE_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)[^\s\"'<>|,)\];]+"
+    r"|(?<![A-Za-z0-9_.:/])/(?:Users|home|tmp|var|opt|root|mnt|srv|private)/[^\s\"'<>|,)\];]+"
+)
+_INTERNAL_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])(?:media|raw)/[A-Za-z0-9._-]+"
+)
+_REDACTED_PATH_KEYS = frozenset({"local_file", "local_artifact", "raw_output_path"})
+
+
 def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
     """Scrub PII, secrets, GPS coordinates, and proxy creds from a built dossier copy.
 
@@ -112,12 +123,16 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
             return val
         if low_key in {"gps", "coords", "gps_coords"} and val:
             return "[REDACTED:LOCATION]"
+        if low_key in _REDACTED_PATH_KEYS and val:
+            return "[REDACTED:LOCAL_PATH]"
         if isinstance(val, str):
-            return redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = _ABSOLUTE_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
+            return _INTERNAL_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
         if isinstance(val, list):
             return [_scrub_value(item, key_hint) for item in val]
         if isinstance(val, dict):
-            return {
+            out_dict = {
                 (
                     k
                     if str(k).lower() in _PRESERVED_DOSSIER_KEYS
@@ -125,6 +140,13 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
                 ): _scrub_value(item, str(k))
                 for k, item in val.items()
             }
+            if (
+                out_dict.get("predicate") == "HAS_ATTRIBUTE:local_file"
+                and isinstance(out_dict.get("object"), dict)
+                and out_dict["object"].get("literal")
+            ):
+                out_dict["object"]["literal"] = "[REDACTED:LOCAL_PATH]"
+            return out_dict
         return val
 
     redacted = _scrub_value(copy_doc)
