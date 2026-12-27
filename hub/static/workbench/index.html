@@ -125,20 +125,29 @@
   </main>
 
   <main id="workspace-view" aria-label="Case workspace" hidden>
-    <div class="workspace-bar">
+    <div class="workspace-bar page-width">
       <button id="back-to-inbox" type="button" class="quiet"><span aria-hidden="true">←</span> Back to Case inbox</button>
+      <nav class="case-nav" aria-label="Case workspace">
+        <button type="button" class="tab" data-tab="review" aria-controls="tab-review" aria-pressed="false">Review</button>
+        <button type="button" id="nav-evidence" class="active" aria-controls="evidence-tabs" aria-pressed="true">Evidence</button>
+        <button type="button" class="tab" data-tab="dossier" aria-controls="tab-dossier" aria-pressed="false">Delivery</button>
+      </nav>
+      <div class="row">
+        <button id="toggle-left-rail" class="quiet" type="button" title="Toggle case list and settings" aria-controls="case-tools">Case tools</button>
+        <button id="toggle-right-rail" class="quiet" type="button" title="Toggle Artifact Inspector" aria-controls="inspector">Inspector</button>
+      </div>
+    </div>
+    <div class="workspace-context row">
       <span id="status-pill" class="pill" aria-live="polite">idle</span>
       <span id="target-label" class="muted">no active case</span>
       <span id="stats-line" class="muted"></span>
       <span class="spacer"></span>
       <button id="run-pivot" class="secondary compact" type="button">Run Next Pivot</button>
       <button id="run-batch-pivots" class="secondary compact" type="button">Step Batch (3x)</button>
-      <button id="toggle-left-rail" class="secondary compact" type="button" title="Toggle case list and settings">Case tools</button>
-      <button id="toggle-right-rail" class="secondary compact" type="button" title="Toggle Inspector">Inspector</button>
     </div>
 
     <div class="workspace-panels">
-    <section class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
+    <section id="case-tools" class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
       <h2>Cases &amp; Environment</h2>
       <div class="panel-body">
         <div class="row">
@@ -272,14 +281,46 @@
     </section>
 
     <section class="panel visualization-panel" aria-label="Investigation Workspace">
-      <nav class="tabs" role="tablist">
-        <button class="tab active" type="button" data-tab="overview">Overview</button>
-        <button class="tab" type="button" data-tab="visuals">Visuals &amp; Photos</button>
-        <button class="tab" type="button" data-tab="graph">Graph</button>
-        <button class="tab" type="button" data-tab="timeline">Timeline</button>
-        <button class="tab" type="button" data-tab="dossier">Dossier</button>
-        <button class="tab" type="button" data-tab="telemetry">Logs &amp; Telemetry</button>
+      <nav class="tabs" id="evidence-tabs" aria-label="Evidence views">
+        <button class="tab active" type="button" data-tab="overview" aria-controls="tab-overview" aria-pressed="true">Overview</button>
+        <button class="tab" type="button" data-tab="visuals" aria-controls="tab-visuals" aria-pressed="false">Visuals &amp; Photos</button>
+        <button class="tab" type="button" data-tab="graph" aria-controls="tab-graph" aria-pressed="false">Graph</button>
+        <button class="tab" type="button" data-tab="timeline" aria-controls="tab-timeline" aria-pressed="false">Timeline</button>
+        <button class="tab" type="button" data-tab="telemetry" aria-controls="tab-telemetry" aria-pressed="false">Logs &amp; Telemetry</button>
       </nav>
+
+      <div id="tab-review" class="tab-panel" aria-labelledby="review-heading">
+        <div class="panel-body">
+          <div class="review-page page-width">
+            <div class="review-heading-row">
+              <h1 id="review-heading" tabindex="-1">Disagreement review</h1>
+              <div class="row">
+                <button type="button" class="quiet" id="review-cancel" hidden>Cancel</button>
+                <button type="button" class="secondary" id="review-refresh">Refresh</button>
+              </div>
+            </div>
+            <div id="review-status" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="review-content" hidden>
+              <div id="review-conflicts"></div>
+              <section id="review-ledger" aria-labelledby="ledger-heading">
+                <h2 id="ledger-heading">Claims support &amp; provenance ledger</h2>
+                <div class="ledger-toolbar">
+                  <input id="ledger-search" type="search" autocomplete="off" aria-label="Search claims" placeholder="Search claims, origins or tools">
+                  <select id="ledger-filter" aria-label="Filter claims">
+                    <option value="all">All claims</option>
+                    <option value="legacy">Legacy</option>
+                    <option value="direct">Direct</option>
+                    <option value="indirect">Indirect</option>
+                    <option value="excluded">Excluded</option>
+                  </select>
+                  <span id="ledger-count" class="muted" role="status"></span>
+                </div>
+                <div id="ledger-rows"></div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div id="tab-overview" class="tab-panel active">
         <div class="panel-body">
@@ -428,6 +469,7 @@
 
       <div id="tab-dossier" class="tab-panel">
         <div class="dl-row">
+          <h2 class="dossier-heading">Dossier</h2>
           <label class="graph-toggle"><input id="report-redact-pii" type="checkbox" checked> Redact PII in report and preview</label>
           <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
           <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
@@ -474,7 +516,7 @@
           <span id="epistemic-badge" class="badge">—</span>
           <span id="inspector-title" class="muted" style="font-size:12px">select a node, card, or image</span>
         </div>
-        <div class="row" style="margin-top:8px">
+        <div class="row inspector-actions" style="margin-top:8px">
           <button id="inspect-pivot-btn" class="compact" type="button" disabled>Pivot Entity</button>
           <button id="set-path-source-btn" class="secondary compact" type="button" disabled>Set Path Source</button>
           <button id="find-path-btn" class="secondary compact" type="button" disabled>Shortest Path</button>
