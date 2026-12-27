@@ -948,4 +948,3 @@ def test_security_regressions_env_pin_file_oracle_schema_fail_and_strict_models(
         json={"files": [{"filename": "loose.md", "data_base64": "aGk=", "extra": True}]},
     )
     assert r_v_file_unknown.status_code == 400
-

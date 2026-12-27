@@ -1,8 +1,8 @@
 # Signed Delivery Receipt Specification (`v1.0.0`)
 
-> **Status:** Phase 1 Specification & Compatibility Fixtures (NO production code implemented yet)  
-> **Applies to:** AI OSINT Hub `hub/` core (Apache-2.0, zero `ee/` dependency)  
-> **Related contracts:** `hub/security/signing.py`, `hub/bundle.py`, `hub/review.py` (Card 10 `ReviewSnapshot`), `hub/erkg/confidence.py` (`ASSESSMENT_POLICY_VERSION = "2.0.0"`)  
+> **Status:** Implemented in `hub/receipt.py` (Card 11) with compatibility fixtures (`tests/fixtures/receipts/`)
+> **Applies to:** AI OSINT Hub `hub/` core (Apache-2.0, zero `ee/` dependency)
+> **Related contracts:** `hub/security/signing.py`, `hub/bundle.py`, `hub/review.py` (Card 10 `ReviewSnapshot`), `hub/erkg/confidence.py` (`ASSESSMENT_POLICY_VERSION = "2.0.0"`)
 > **Open Hold:** **Pre-pilot external cryptographic format review required** before relying on this receipt format for external client, regulatory, or legal delivery (see [Section 10](#10-open-hold--pre-pilot-external-cryptographic-format-review)).
 
 ---
