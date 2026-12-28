@@ -398,7 +398,8 @@ def test_aurora_disagreement_rehearsal_and_isolated_verification(
     )
     assert stripped_manifest["stripped_media_count"] >= 4
     with zipfile.ZipFile(io.BytesIO(stripped_zip), "r") as zf:
-        avatar_bytes = zf.read("raw/011_evance_avatar.png")
+        assert not any("evance" in name for name in zf.namelist())
+        avatar_bytes = zf.read(next(n for n in zf.namelist() if n.startswith("raw/") and n.endswith(".png")))
         assert b"Elena Vance" not in avatar_bytes
         for mname in zf.namelist():
             if mname.startswith(("media/", "raw/")) and mname.endswith(".png"):
@@ -612,6 +613,7 @@ def test_unlicensed_ee_refusal_and_scoped_docx_tamper(
     # Edit paragraph text with python-docx and verify receipt detects tampering.
     docx_file = next(docx_dir.glob("*-report.docx"))
     doc = Document(str(docx_file))
+    assert any("Delivery status APPROVED" in p.text for p in doc.paragraphs)
     doc.add_paragraph("Unauthorized post-signing DOCX edit.")
     doc.save(str(docx_file))
 
@@ -620,3 +622,46 @@ def test_unlicensed_ee_refusal_and_scoped_docx_tamper(
     assert v_tampered.overall_status == "changed_file"
     assert v_tampered.report_result.status == "changed_file"
     assert docx_file.name in v_tampered.changed_files
+
+
+def test_opaque_entity_references_across_report_and_archive(tmp_path):
+    root = tmp_path / "investigations"
+    seed_demo_case(investigations_dir=root, overwrite=True)
+    case = root / DEMO_TARGET_ID
+    db = sqlite3.connect(case / "erkg.sqlite3")
+    try:
+        live_ids = {row[0] for row in db.execute("SELECT entity_id FROM entities")}
+        artifact_ids = {row[0] for row in db.execute("SELECT artifact_id FROM artifacts")}
+    finally:
+        db.close()
+    raw = case / "raw" / "evance-sec.json"
+    raw.write_text(json.dumps({"owner": "Elena.Vance", "ids": sorted(live_ids),
+                               "timezone": "America/Toronto", "handle": "evance-sec"}), encoding="utf-8")
+    original = (case / "erkg.sqlite3").read_bytes()
+    result = prepare_delivery(root, DEMO_TARGET_ID, fmt="json", strict=False, include_archive=True)
+    report, archive = (f["content_bytes"] for f in result["files"])
+    report_ids = {e["entity_id"] for e in json.loads(report)["entities"]}
+    assert report_ids and report_ids.isdisjoint(live_ids)
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        exported = b"\n".join([report, *[n.encode() + zf.read(n) for n in zf.namelist()]]).lower()
+        for term in (*live_ids, "evance", "aurora-ops", "gravatar.com", "elena", "vance",
+                     "toronto", "reykjavik", "utc-05", "utc+00"):
+            assert term.lower().encode() not in exported, term
+        db_path = tmp_path / "export.sqlite"
+        db_path.write_bytes(zf.read("erkg.sqlite3"))
+    db = sqlite3.connect(db_path)
+    try:
+        entities = {row[0] for row in db.execute("SELECT entity_id FROM entities")}
+        assert entities == report_ids
+        assert artifact_ids == {row[0] for row in db.execute("SELECT artifact_id FROM artifacts")}
+        assert set(json.loads(db.execute("SELECT seed_entity_ids_json FROM investigations").fetchone()[0])) <= entities
+        for sql in ("SELECT entity_id FROM entity_aliases", "SELECT subject_id FROM claims",
+                    "SELECT object_id FROM claims WHERE object_id IS NOT NULL",
+                    "SELECT subject_id FROM contradictions", "SELECT entity_id FROM execution_ledger"):
+            assert all(row[0] in entities for row in db.execute(sql))
+    finally:
+        db.close()
+    other = prepare_delivery(root, DEMO_TARGET_ID, fmt="json", strict=False)
+    assert report_ids.isdisjoint(e["entity_id"] for e in json.loads(other["files"][0]["content_bytes"])["entities"])
+    assert (case / "erkg.sqlite3").read_bytes() == original
+    assert "evance-sec" in raw.read_text(encoding="utf-8")

@@ -210,6 +210,8 @@ def render_pdf(
     story.append(_p(cfg.agency_name, h2_style))
     story.append(_p(cfg.report_title, title_style))
     redacted_note = " | PII REDACTED FOR EXTERNAL SHARING" if data["redacted"] else ""
+    if data["delivery_status"]:
+        redacted_note += f" | Delivery status {data['delivery_status'].upper()}"
     story.append(_p(f"{cfg.tlp} | Case {data['target_id']} | Generated {data['generated_at']}{redacted_note}", subtitle_style))
 
     meta_rows = [

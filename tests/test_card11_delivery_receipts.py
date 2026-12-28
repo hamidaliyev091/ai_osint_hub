@@ -395,6 +395,8 @@ def test_prepare_delivery_report_only_and_archive_isolated_offline_verify(
         strict=False,
         sign_key=None,
     )
+    assert draft_res["delivery_status"] == "draft"
+    assert b"DRAFT" in draft_res["files"][0]["content_bytes"]
     assert draft_res["receipt_issued"] is False
     assert draft_res["receipt"] is None
     assert draft_res["trust_status"] == "unsigned"
@@ -417,6 +419,9 @@ def test_prepare_delivery_report_only_and_archive_isolated_offline_verify(
     assert rep_res["receipt_issued"] is True
     assert rep_res["trust_status"] == "valid_trusted"
     assert rep_res["signer_key_id"] == kid
+    assert rep_res["receipt"]["limitations"]["note"].startswith("The issuer recorded approval for this snapshot.")
+    assert rep_res["delivery_status"] == "approved"
+    assert b"APPROVED" in rep_res["files"][0]["content_bytes"]
     assert rep_res["receipt"]["privacy_policy"] == {
         "audience": "client_redacted",
         "report_redacted": True,
@@ -638,6 +643,10 @@ def test_cli_prepare_and_verify_delivery(
     _approve_current(inv_root, "cli_case", include_archive=True, archive_redact_pii=False)
 
     out_dir = tmp_path / "cli_out"
+    rc = cli_main(["prepare-delivery", "cli_case", "--out", str(out_dir),
+                   "--allow-draft", "--sign-key", "absent.pem", "--json"])
+    assert rc != 0 and "cannot be signed" in json.loads(capsys.readouterr().out)["errors"][0]
+    assert not out_dir.exists()
     rc_prep = cli_main([
         "prepare-delivery",
         "cli_case",
@@ -698,6 +707,14 @@ def test_rest_delivery_prepare_and_verify_endpoints(
     app = create_app(svc)
     client = TestClient(app)
 
+    for archive in (False, True):
+        conflict = client.post("/api/investigations/api_case/delivery/prepare", json={
+            "sign": True, "allow_draft": True, "include_archive": archive,
+        })
+        assert conflict.status_code == 400 and "cannot be signed" in conflict.text
+    assert client.post("/api/investigations/api_case/delivery/prepare", json={
+        "expected_revision": 7, "allow_draft": True,
+    }).status_code == 409
     # 404 unknown case.
     r404 = client.post("/api/investigations/missing_case/delivery/prepare", json={})
     assert r404.status_code == 404
@@ -948,3 +965,49 @@ def test_security_regressions_env_pin_file_oracle_schema_fail_and_strict_models(
         json={"files": [{"filename": "loose.md", "data_base64": "aGk=", "extra": True}]},
     )
     assert r_v_file_unknown.status_code == 400
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_draft_signing_and_publication_guards(tmp_path, monkeypatch, archive):
+    from hub.review import ReviewError, freeze_case_for_delivery
+
+    priv, pub, _ = generate_keypair()
+    root = tmp_path / "investigations"
+    _seed_case(root, "approval", sign_priv=priv, sign_pub=pub)
+    dest = tmp_path / "out"
+    svc = InvestigationService(state_root=root)
+    with pytest.raises(ReviewError, match="cannot be signed"):
+        freeze_case_for_delivery(root, "approval", strict=False, sign_key=b"invalid",
+                                 redaction_profile={"include_archive": archive})
+    with pytest.raises(ReviewError, match="cannot be signed"):
+        svc.prepare_delivery("approval", strict=False, sign_key=b"invalid", out_dir=dest, include_archive=archive)
+    ref = root / "approval" / LATEST_RECEIPT_REF_FILENAME
+    assert not dest.exists() and not ref.exists()
+    _approve_current(root, "approval", include_archive=archive)
+    unsigned = prepare_delivery(root, "approval", fmt="json", include_archive=archive)
+    assert not unsigned["receipt_issued"] and not unsigned["draft"]
+    assert json.loads(unsigned["files"][0]["content_bytes"])["summary"]["delivery_status"] == "approved"
+    assert not ref.exists()
+
+    def fail(*args):
+        raise OSError("failed output")
+
+    monkeypatch.setattr("hub.receipt._atomic_write_bytes", fail)
+    with pytest.raises(OSError, match="failed output"):
+        prepare_delivery(root, "approval", sign_key=priv, out_dir=dest, include_archive=archive)
+    assert not ref.exists()
+
+
+def test_receipt_rejects_invalid_unicode_and_depth_without_echo(tmp_path, capsys):
+    assert parse_receipt_json_strict(br'{"ok":"\ud83d\ude00"}') == {"ok": "\U0001f600"}
+    name = "sample.receipt.json"
+    for bad in (br'{"private\ud800":1}', br'{"private":"\udfff"}', b'{"private":',
+                b'{"private":' + b'[' * 1200 + b']' * 1200 + b'}'):
+        result = verify_delivery_files({name: bad})
+        assert result.overall_status == "invalid_signature"
+        assert "private" not in result.model_dump_json()
+        (tmp_path / name).write_bytes(bad)
+        assert cli_main(["verify-delivery", str(tmp_path), "--json"]) != 0
+        output = capsys.readouterr()
+        assert json.loads(output.out)["overall_status"] == "invalid_signature"
+        assert "private" not in output.out and "Traceback" not in output.err

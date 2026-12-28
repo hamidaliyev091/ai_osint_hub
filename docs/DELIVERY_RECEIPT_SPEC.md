@@ -161,6 +161,16 @@ Top-level object is **closed** (`extra="forbid"`). Any unknown field fails schem
 | `original_evidence_included` | `boolean` | Yes | Must be `false` when `archive_included == false`, `archive_redacted == true`, or `media_policy != "original"` | Whether unredacted original collected evidence bytes are supplied |
 | `note` | `string` | Yes | `<= 500` chars, non-identifying | Short structured limitation summary (no client/target/path/evidence text) |
 
+New issuers sign only approved snapshots. The signed limitations note begins
+“The issuer recorded approval for this snapshot.” The report shows its status
+before the issuer hashes it. Drafts remain unsigned. Approved reports may also
+be distributed unsigned.
+
+This is a human-readable disclosure within version 1.0.0. Older receipts still
+verify and leave approval unspecified. Verifiers must never infer approval from
+prose or signature validity. Verification establishes signer and file integrity
+under the chosen trust reference. It cannot establish human review or truth.
+
 ### 6.3 `files[]` item (closed object)
 
 | Field | Type | Required | Constraints | Description |

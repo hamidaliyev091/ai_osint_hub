@@ -28,7 +28,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from hub.bundle import BUNDLE_FORMAT, verify_case_bundle
 from hub.erkg.confidence import ASSESSMENT_POLICY_VERSION
+from hub.ingest.json_stream import check_json_depth
 from hub.models import utc_now
+from hub.review import (
+    RedactionProfile, ReviewSnapshot, _check_release, _freeze_case_for_delivery,
+    _locked_review, _safe_case_dir,
+)
+from hub.security.file_lock import atomic_write
 from hub.security.roe import resolve_trusted_pubkeys
 from hub.security.signing import (
     canonical_json_bytes,
@@ -129,9 +135,7 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    atomic_write(path, data)
 
 
 def _format_receipt_pretty_json(obj: dict[str, Any]) -> bytes:
@@ -184,13 +188,13 @@ def parse_receipt_json_strict(raw_bytes: bytes) -> dict[str, Any]:
     try:
         text = raw_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
-        raise ValueError(f"Receipt JSON must be valid UTF-8: {exc}") from exc
+        raise ValueError("Receipt JSON must be valid UTF-8") from exc
 
     def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
             if k in out:
-                raise ValueError(f"Duplicate JSON object key rejected: {k!r}")
+                raise ValueError("Duplicate JSON object key rejected")
             out[k] = v
         return out
 
@@ -198,17 +202,20 @@ def parse_receipt_json_strict(raw_bytes: bytes) -> dict[str, Any]:
         raise ValueError(f"Non-standard JSON constant rejected: {tok!r}")
 
     def _no_floats(tok: str) -> Any:
-        raise ValueError(f"Floating-point value rejected in receipt JSON: {tok!r}")
+        raise ValueError("Floating-point value rejected in receipt JSON")
 
     try:
+        check_json_depth(text)
         parsed = json.loads(
             text,
             object_pairs_hook=_no_duplicate_keys,
             parse_constant=_no_constants,
             parse_float=_no_floats,
         )
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Malformed receipt JSON: {exc}") from exc
+        # JSON escape sequences may decode to unpaired surrogates, including in keys.
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except (json.JSONDecodeError, RecursionError, UnicodeError):
+        raise ValueError("Malformed receipt JSON or invalid Unicode") from None
     if not isinstance(parsed, dict):
         raise ValueError("Receipt JSON root must be an object")
     return parsed
@@ -560,7 +567,11 @@ def _verify_signature_state(
     if pinned_key_error:
         return "invalid_signature", False, False, signer_key_id, errors, warnings
 
-    canon = canonical_json_bytes(raw_obj)
+    try:
+        canon = canonical_json_bytes(raw_obj)
+    except (ValueError, RecursionError):
+        errors.append("Receipt cannot be canonicalized")
+        return "invalid_signature", False, False, signer_key_id, errors, warnings
     self_signed_ok = verify_bytes(canon, sig_b64, emb_b64) if emb_b64 else False
 
     if pinned_keys:
@@ -1150,7 +1161,7 @@ def _limitation_note(
     excluded_conflict_count: int,
     legacy_assessment_count: int,
 ) -> str:
-    parts: list[str] = []
+    parts = ["The issuer recorded approval for this snapshot."]
     if not archive_included:
         parts.append("Report-only delivery; archive not included.")
     elif archive_redacted:
@@ -1172,6 +1183,7 @@ def _limitation_note(
     return " ".join(parts)[:500]
 
 
+@_locked_review
 def prepare_delivery(
     inv_root: Path,
     target_id: str,
@@ -1184,6 +1196,7 @@ def prepare_delivery(
     archive_redact_pii: bool = True,
     keep_stripped_media: bool = False,
     expected_snapshot_fingerprint: Optional[str] = None,
+    expected_revision: Optional[int] = None,
     strict: bool = True,
     sign_key: bytes | str | Path | None = None,
     signer_key_id: Optional[str] = None,
@@ -1194,7 +1207,7 @@ def prepare_delivery(
     license_pubkey: Optional[str] = None,
 ) -> dict[str, Any]:
     """Freeze one revision and produce opaque-named deliverables + optional signed receipt."""
-    from hub.review import RedactionProfile, _safe_case_dir, freeze_case_for_delivery
+    case_dir = _safe_case_dir(inv_root, target_id)
 
     delivery_id = generate_delivery_id()
     profile = RedactionProfile(
@@ -1204,7 +1217,7 @@ def prepare_delivery(
         keep_stripped_media=bool(keep_stripped_media),
     )
 
-    frozen = freeze_case_for_delivery(
+    frozen = _freeze_case_for_delivery(
         inv_root,
         target_id,
         fmt=fmt,
@@ -1278,7 +1291,9 @@ def prepare_delivery(
     receipt_filename: Optional[str] = None
     sig_filename: Optional[str] = None
 
+    staged = ReviewSnapshot.model_validate(snap)
     if receipt_issued:
+        _check_release(case_dir, staged, strict=True)
         priv = load_private_key(sign_key)
         pub_b64 = public_key_b64_from_private(priv)
         emb_kid = key_fingerprint(pub_b64)
@@ -1371,23 +1386,7 @@ def prepare_delivery(
         verification_dict = vrep.model_dump(mode="json")
         trust_status = vrep.overall_status
 
-        case_dir = _safe_case_dir(inv_root, target_id)
-        _write_latest_receipt_ref(
-            case_dir,
-            {
-                "delivery_id": delivery_id,
-                "snapshot_fingerprint": snap["snapshot_fingerprint"],
-                "issued_at_utc": receipt.issued_at_utc,
-                "receipt_version": receipt.receipt_version,
-                "signer_key_id": out_signer_key_id,
-                "overall_status": vrep.overall_status,
-                "archive_included": bool(include_archive),
-                "report_format": report_info["format"],
-                "receipt_filename": receipt_filename,
-                "signature_filename": sig_filename,
-            },
-        )
-
+    _check_release(case_dir, staged, strict=strict)
     written_paths: list[str] = []
     if out_dir is not None:
         dest = Path(out_dir).expanduser().resolve()
@@ -1404,10 +1403,28 @@ def prepare_delivery(
             written_paths.append(str(r_out))
             written_paths.append(str(s_out))
 
+    if receipt_issued:
+        _write_latest_receipt_ref(
+            case_dir,
+            {
+                "delivery_id": delivery_id,
+                "snapshot_fingerprint": snap["snapshot_fingerprint"],
+                "issued_at_utc": receipt.issued_at_utc,
+                "receipt_version": receipt.receipt_version,
+                "signer_key_id": out_signer_key_id,
+                "overall_status": vrep.overall_status,
+                "archive_included": bool(include_archive),
+                "report_format": report_info["format"],
+                "receipt_filename": receipt_filename,
+                "signature_filename": sig_filename,
+            },
+        )
+
     return {
         "status": "complete",
         "delivery_id": delivery_id,
         "draft": not strict,
+        "delivery_status": "approved" if strict else "draft",
         "receipt_issued": receipt_issued,
         "trust_status": trust_status,
         "signer_key_id": out_signer_key_id,

@@ -625,7 +625,8 @@ class TestPolicyAuditChainAndProofPack:
             )
             assert (case_dir / "erkg.sqlite3").read_bytes() == live_before
             assert red_manifest["redacted"] is True
-            assert red_manifest["audit_chain_redacted"] is False
+            # Opaque entity references change audit rows even when the notes contain no PII.
+            assert red_manifest["audit_chain_redacted"] is True
             rep_red = verify_case_bundle(red_zip, trusted_pubkey=pub_a, require_signature=True)
             assert rep_red.valid is True
             assert rep_red.trust_status == "verified_trusted"

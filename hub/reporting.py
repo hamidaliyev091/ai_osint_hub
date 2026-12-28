@@ -41,6 +41,7 @@ from hub.models import (
     SCHEMA_VERSION,
     utc_now,
 )
+from hub.privacy import ExportRedaction, HANDLE_KEYS, LOCATION_KEYS, PRIVATE_TYPES
 from hub.security.quarantine import detect_injection, sanitize_untrusted
 from hub.security.redaction import scrub_proxy_credentials
 
@@ -50,7 +51,6 @@ EE_REPORT_MEDIA_TYPES: dict[str, str] = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 _PRESERVED_DOSSIER_KEYS = frozenset({
-    "entity_id",
     "claim_id",
     "artifact_id",
     "cited_artifact_ids",
@@ -100,33 +100,31 @@ _INTERNAL_LOCAL_PATH_RE = re.compile(
 _REDACTED_PATH_KEYS = frozenset({"local_file", "local_artifact", "raw_output_path"})
 
 
-def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
-    """Scrub PII, secrets, GPS coordinates, and proxy creds from a built dossier copy.
+class _RedactedDossier(dict):
+    """In-memory handoff to renderers. Serialized input always requires re-scrubbing."""
 
-    Preserves structural IDs (`[artifact_id]`, `entity_id`, `roe_id`) and SHA-256 digests.
-    """
-    from hub.bundle import redact_pii_text
 
+def redact_dossier_pii(
+    dossier: dict[str, Any], *, _privacy: ExportRedaction | None = None
+) -> dict[str, Any]:
+    """Keep citations and digests intact while replacing live entity references."""
+    privacy = _privacy or ExportRedaction()
     copy_doc = copy.deepcopy(dossier)
-    names: list[str] = []
     for ent in copy_doc.get("entities") or []:
-        if ent.get("type") == "person":
-            for cand in [ent.get("value"), ent.get("display_value"), *(ent.get("aliases") or [])]:
-                text = str(cand or "").strip()
-                if len(text) >= 3 and text not in names:
-                    names.append(text)
-    person_names = tuple(sorted(names, key=len, reverse=True))
+        if ent.get("entity_id"):
+            privacy.entity_id(ent["entity_id"], ent["type"])
+    privacy.learn(copy_doc)
 
     def _scrub_value(val: Any, key_hint: str = "") -> Any:
         low_key = key_hint.lower()
         if low_key in _PRESERVED_DOSSIER_KEYS:
             return val
-        if low_key in {"gps", "coords", "gps_coords"} and val:
-            return "[REDACTED:LOCATION]"
+        if low_key in LOCATION_KEYS | HANDLE_KEYS and val:
+            return privacy.value(val, low_key)
         if low_key in _REDACTED_PATH_KEYS and val:
             return "[REDACTED:LOCAL_PATH]"
         if isinstance(val, str):
-            scrubbed = redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = privacy.text(val)
             scrubbed = _ABSOLUTE_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
             return _INTERNAL_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
         if isinstance(val, list):
@@ -136,7 +134,7 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
                 (
                     k
                     if str(k).lower() in _PRESERVED_DOSSIER_KEYS
-                    else redact_pii_text(scrub_proxy_credentials(str(k)), person_names=person_names)
+                    else privacy.text(k)
                 ): _scrub_value(item, str(k))
                 for k, item in val.items()
             }
@@ -149,12 +147,12 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
             return out_dict
         return val
 
-    redacted = _scrub_value(copy_doc)
+    redacted = _RedactedDossier(_scrub_value(copy_doc))
     for ent in redacted.get("entities") or []:
-        if ent.get("type") == "person":
-            ent["value"] = "[REDACTED:PERSON]"
-            ent["display_value"] = "[REDACTED:PERSON]"
-            ent["aliases"] = ["[REDACTED:PERSON]"] if ent.get("aliases") else []
+        if ent.get("type") in PRIVATE_TYPES:
+            mask = f"[REDACTED:{PRIVATE_TYPES[ent['type']]}]"
+            ent["value"] = ent["display_value"] = mask
+            ent["aliases"] = [mask] if ent.get("aliases") else []
     return redacted
 
 
@@ -841,6 +839,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "",
         "| Field | Value |",
         "|---|---|",
+        *([f"| Delivery status | **{_md_cell(summary['delivery_status']).upper()}** |"]
+          if summary.get("delivery_status") else []),
         f"| Target | `{_md_cell(target_id)}` |",
         f"| Run status | **{investigation['status']}** |",
         f"| Stop reason | `{_md_cell(investigation['stop_reason'] or 'n/a')}` |",
@@ -1465,6 +1465,8 @@ footer {{
     parts.append('<div class="doc-header">')
     parts.append('<div class="kicker">Evidence-Cited Intelligence Dossier</div>')
     parts.append(f"<h1>Intelligence Dossier — <code>{_h(target_id)}</code></h1>")
+    if summary.get("delivery_status"):
+        parts.append(f"<p>Delivery status <strong>{_h(summary['delivery_status'].upper())}</strong></p>")
     parts.append(
         f'<div class="meta">Generated {_h(generated_at)} · status '
         f'<b>{_h(investigation.get("status"))}</b> · stop reason '
@@ -1904,7 +1906,9 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
                  redact_pii: bool = False,
                  license_path: Optional[str] = None,
                  license_pubkey: Optional[str] = None,
-                 excluded_conflicts: Optional[Iterable[Any]] = None) -> dict[str, Any]:
+                 excluded_conflicts: Optional[Iterable[Any]] = None,
+                 delivery_status: Optional[str] = None,
+                 _privacy: ExportRedaction | None = None) -> dict[str, Any]:
     """Build and optionally persist a dossier (OSS md/json/html or EE pdf/docx)."""
     dossier = build_dossier(
         store,
@@ -1912,8 +1916,10 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
         generated_at=generated_at,
         excluded_conflicts=excluded_conflicts,
     )
+    if delivery_status in {"draft", "approved"}:
+        dossier["summary"]["delivery_status"] = delivery_status
     if redact_pii:
-        dossier = redact_dossier_pii(dossier)
+        dossier = redact_dossier_pii(dossier, _privacy=_privacy)
 
     kind = str(fmt or "md").strip().lower()
     if kind in EE_REPORT_MEDIA_TYPES:
