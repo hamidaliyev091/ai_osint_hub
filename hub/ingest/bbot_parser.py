@@ -148,11 +148,13 @@ def parse_bbot_stream(
         parent_chain = _extract_str_list(event.get("parent_chain"))
         raw_host_meta = event.get("host_metadata")
         host_meta = redact_dict(raw_host_meta) if isinstance(raw_host_meta, dict) else {}
-        resolved_hosts = [
-            normalize_hostname(str(h))
-            for h in (event.get("resolved_hosts") or [])
-            if str(h or "").strip()
-        ]
+        hosts = event.get("resolved_hosts")
+        if hosts is None:
+            hosts = []
+        if not isinstance(hosts, list) or any(not isinstance(h, str) for h in hosts):
+            stats.reject_field("resolved_hosts")
+            continue
+        resolved_hosts = [normalize_hostname(h) for h in hosts if h.strip()]
 
         if ev_type == "SCAN":
             if isinstance(payload, dict) and payload.get("version"):
@@ -333,6 +335,11 @@ def parse_bbot_stream(
                         break
             hostnames = [host_norm] if (host_norm and normalize_ip(host_norm) is None) else []
 
+            invalid = next((field for field in ("severity", "confidence")
+                            if data_dict.get(field) is not None and not isinstance(data_dict[field], str)), None)
+            if invalid:
+                stats.reject_field(invalid)
+                continue
             sev = normalize_severity(data_dict.get("severity"))
             conf = normalize_confidence(data_dict.get("confidence"))
             description = redact_evidence_text(data_dict.get("description") or "")

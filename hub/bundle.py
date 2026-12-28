@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -22,8 +23,8 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from hub.erkg.store import default_home
-from hub.models import PolicyAuditEvent, RoEEnvelope, sha256_text, utc_now
-from hub.security.redaction import redact
+from hub.models import PolicyAuditEvent, RoEEnvelope, utc_now
+from hub.privacy import ExportRedaction, PRIVATE_TYPES, redact_pii_json, redact_pii_text
 from hub.security.roe import env_trusted_pubkeys, resolve_trusted_pubkeys, verify_roe
 from hub.security.signing import (
     GENESIS_HASH,
@@ -51,30 +52,8 @@ _CHUNK_BYTES = 64 * 1024
 _TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_RAW_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
 
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_RE = re.compile(
-    r"(?<!\w)(?:"
-    r"\+\d{1,3}(?:[-.\s()]*\d{2,4}){2,4}"
-    r"|(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}"
-    r"|\+\d{7,15}"
-    r")(?!\w)"
-)
-_TOKEN_RE = re.compile(
-    r"\b(?:"
-    r"sk-[A-Za-z0-9_-]{12,}"
-    r"|ghp_[A-Za-z0-9]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{16,}"
-    r"|AIza[A-Za-z0-9_-]{16,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r")\b"
-)
-
-_GPS_COORDS_RE = re.compile(
-    r"(?<!\d)[-+]?(?:[1-8]?\d(?:\.\d{2,})|90(?:\.0+)?)\s*,\s*[-+]?(?:180(?:\.0+)?|(?:1[0-7]\d|[1-9]?\d)(?:\.\d{2,}))(?!\d)"
-)
 _TEXT_RAW_EXTENSIONS = frozenset({
-    ".txt", ".json", ".log", ".md", ".csv", ".tsv", ".xml", ".html", ".yaml", ".yml",
+    ".txt", ".json", ".jsonl", ".ndjson", ".log", ".md", ".csv", ".tsv", ".xml", ".html", ".yaml", ".yml",
 })
 _SECRET_KEY_EXTENSIONS = frozenset({".key", ".pem"})
 _SECRET_KEY_NAMES = frozenset({"vault.key"})
@@ -97,62 +76,6 @@ def _validate_target_id(target_id: Any) -> str:
     ):
         raise ValueError(f"Invalid target_id: {target_id!r}")
     return text
-
-
-def redact_pii_text(text: Any, *, person_names: tuple[str, ...] = ()) -> str:
-    """Scrub registered secrets, API token patterns, emails, phones, GPS, and person names."""
-    if text is None:
-        return ""
-    value = redact(str(text))
-    if not value:
-        return value
-    value = _TOKEN_RE.sub("[REDACTED:TOKEN]", value)
-    value = _EMAIL_RE.sub("[REDACTED:EMAIL]", value)
-    value = _GPS_COORDS_RE.sub("[REDACTED:LOCATION]", value)
-
-    def _phone_sub(match: re.Match[str]) -> str:
-        digits = sum(1 for ch in match.group(0) if ch.isdigit())
-        if 7 <= digits <= 15:
-            return "[REDACTED:PHONE]"
-        return match.group(0)
-
-    value = _PHONE_RE.sub(_phone_sub, value)
-    for name in person_names:
-        if name and len(name) >= 3:
-            value = re.sub(
-                r"(?i)(?<!\w)" + re.escape(name) + r"(?!\w)",
-                "[REDACTED:PERSON]",
-                value,
-            )
-    return value
-
-
-def _redact_json_value(value: Any, *, person_names: tuple[str, ...] = ()) -> Any:
-    if isinstance(value, str):
-        return redact_pii_text(value, person_names=person_names)
-    if isinstance(value, list):
-        return [_redact_json_value(item, person_names=person_names) for item in value]
-    if isinstance(value, dict):
-        return {
-            redact_pii_text(k, person_names=person_names) if isinstance(k, str) else k: (
-                "[REDACTED:LOCATION]"
-                if str(k).lower() in {"gps", "coords"} and v is not None
-                else _redact_json_value(v, person_names=person_names)
-            )
-            for k, v in value.items()
-        }
-    return value
-
-
-def redact_pii_json(raw_json: str, *, person_names: tuple[str, ...] = ()) -> str:
-    """Redact PII/secrets inside a JSON-serialized column while preserving valid JSON."""
-    if not raw_json:
-        return raw_json
-    try:
-        parsed = json.loads(raw_json)
-    except ValueError:
-        return redact_pii_text(raw_json, person_names=person_names)
-    return json.dumps(_redact_json_value(parsed, person_names=person_names), ensure_ascii=False)
 
 
 def _resolve_export_case_dir(
@@ -229,7 +152,7 @@ def _scrub_raw_output_path(raw_path: Optional[str], *, omit_media: bool = False)
     return None
 
 
-def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str, ...]:
+def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: bool = False) -> None:
     """Scrub PII and secrets across all ERKG tables inside a temporary DB copy."""
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -238,19 +161,25 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
         conn.execute("PRAGMA foreign_keys = OFF;")
         conn.execute("BEGIN IMMEDIATE")
 
-        person_vals: set[str] = set()
-        for row in conn.execute(
-            "SELECT canonical_value, display_value FROM entities WHERE lower(type)='person'"
-        ).fetchall():
-            for raw_val in (row["canonical_value"], row["display_value"]):
-                s = str(raw_val or "").strip()
-                if len(s) >= 3:
-                    person_vals.add(s)
-        person_names = tuple(sorted(person_vals, key=len, reverse=True))
+        for row in conn.execute("SELECT * FROM entities"):
+            privacy.entity_id(row["entity_id"], row["type"])
+            privacy.learn({
+                "type": row["type"], "value": row["canonical_value"], "display_value": row["display_value"],
+                "aliases": json.loads(row["aliases_json"]), "raw_values": json.loads(row["raw_values_json"]),
+                "metadata": json.loads(row["metadata_json"]),
+            })
+        for row in conn.execute("SELECT predicate, object_literal FROM claims WHERE object_literal IS NOT NULL"):
+            privacy.learn({"predicate": row["predicate"], "object": {"literal": json.loads(row["object_literal"])}})
 
         inv_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(investigations)").fetchall()
         }
+        if "seed_entity_ids_json" in inv_cols:
+            for row in conn.execute("SELECT target_id, seed_entity_ids_json FROM investigations").fetchall():
+                conn.execute(
+                    "UPDATE investigations SET seed_entity_ids_json=? WHERE target_id=?",
+                    (privacy.json(row["seed_entity_ids_json"]), row["target_id"]),
+                )
         has_title = "title" in inv_cols
         sel_cols = "target_id, raw_input, config_json, stop_reason, objectives_json" + (", title" if has_title else "")
         for row in conn.execute(f"SELECT {sel_cols} FROM investigations").fetchall():  # nosec B608 - sel_cols built from fixed literals only
@@ -260,11 +189,11 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                        SET raw_input=?, config_json=?, stop_reason=?, objectives_json=?, title=?
                        WHERE target_id=?""",
                     (
-                        redact_pii_text(row["raw_input"], person_names=person_names),
-                        redact_pii_json(row["config_json"], person_names=person_names),
-                        redact_pii_text(row["stop_reason"], person_names=person_names) if row["stop_reason"] is not None else None,
-                        redact_pii_json(row["objectives_json"], person_names=person_names),
-                        redact_pii_text(row["title"], person_names=person_names) if row["title"] else "",
+                        privacy.text(row["raw_input"]),
+                        privacy.json(row["config_json"]),
+                        privacy.text(row["stop_reason"]) if row["stop_reason"] is not None else None,
+                        privacy.json(row["objectives_json"]),
+                        privacy.text(row["title"]) if row["title"] else "",
                         row["target_id"],
                     ),
                 )
@@ -274,10 +203,10 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                        SET raw_input=?, config_json=?, stop_reason=?, objectives_json=?
                        WHERE target_id=?""",
                     (
-                        redact_pii_text(row["raw_input"], person_names=person_names),
-                        redact_pii_json(row["config_json"], person_names=person_names),
-                        redact_pii_text(row["stop_reason"], person_names=person_names) if row["stop_reason"] is not None else None,
-                        redact_pii_json(row["objectives_json"], person_names=person_names),
+                        privacy.text(row["raw_input"]),
+                        privacy.json(row["config_json"]),
+                        privacy.text(row["stop_reason"]) if row["stop_reason"] is not None else None,
+                        privacy.json(row["objectives_json"]),
                         row["target_id"],
                     ),
                 )
@@ -290,10 +219,13 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                 "SELECT artifact_id, raw_evidence_snippet, raw_output_path FROM artifacts"
             ).fetchall():
                 clean_path = _scrub_raw_output_path(row["raw_output_path"], omit_media=omit_media)
+                if clean_path:
+                    path = Path(clean_path)
+                    clean_path = path.with_name(privacy.filename(path.name)).as_posix()
                 conn.execute(
                     "UPDATE artifacts SET raw_evidence_snippet=?, raw_output_path=? WHERE artifact_id=?",
                     (
-                        redact_pii_text(row["raw_evidence_snippet"], person_names=person_names),
+                        privacy.text(row["raw_evidence_snippet"]),
                         clean_path,
                         row["artifact_id"],
                     ),
@@ -302,7 +234,7 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
             for row in conn.execute("SELECT artifact_id, raw_evidence_snippet FROM artifacts").fetchall():
                 conn.execute(
                     "UPDATE artifacts SET raw_evidence_snippet=? WHERE artifact_id=?",
-                    (redact_pii_text(row["raw_evidence_snippet"], person_names=person_names), row["artifact_id"]),
+                    (privacy.text(row["raw_evidence_snippet"]), row["artifact_id"]),
                 )
 
         # Preserve UNIQUE (investigation_id, type, canonical_value) if multiple entities redact.
@@ -313,18 +245,14 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
         ).fetchall():
             etype_l = str(row["type"] or "").lower()
             orig_canon = row["canonical_value"]
-            if etype_l == "person":
-                new_canon = "[REDACTED:PERSON]"
-                new_display = "[REDACTED:PERSON]"
-            elif etype_l == "location" and _GPS_COORDS_RE.search(str(orig_canon or "")):
-                new_canon = "[REDACTED:LOCATION]"
-                new_display = "[REDACTED:LOCATION]"
+            if etype_l in PRIVATE_TYPES:
+                new_canon = new_display = f"[REDACTED:{PRIVATE_TYPES[etype_l]}]"
             else:
-                new_canon = redact_pii_text(orig_canon, person_names=person_names)
-                new_display = redact_pii_text(row["display_value"], person_names=person_names)
+                new_canon = privacy.text(orig_canon)
+                new_display = privacy.text(row["display_value"])
             key = (row["investigation_id"], row["type"], new_canon)
             if key in seen_canonical:
-                new_canon = f"{new_canon}#{sha256_text(orig_canon)[:8]}"
+                new_canon = f"{new_canon}#{secrets.token_hex(8)}"
                 key = (row["investigation_id"], row["type"], new_canon)
             seen_canonical.add(key)
             conn.execute(
@@ -335,9 +263,9 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                 (
                     new_canon,
                     new_display,
-                    redact_pii_json(row["aliases_json"], person_names=person_names),
-                    redact_pii_json(row["raw_values_json"], person_names=person_names),
-                    redact_pii_json(row["metadata_json"], person_names=person_names),
+                    privacy.json(row["aliases_json"]),
+                    privacy.json(row["raw_values_json"]),
+                    privacy.json(row["metadata_json"]),
                     row["entity_id"],
                 ),
             )
@@ -347,10 +275,10 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
             "SELECT rowid, investigation_id, alias_key FROM entity_aliases ORDER BY rowid"
         ).fetchall():
             orig_alias = row["alias_key"]
-            new_alias = redact_pii_text(orig_alias, person_names=person_names)
+            new_alias = privacy.text(orig_alias)
             akey = (row["investigation_id"], new_alias)
             if akey in seen_aliases:
-                new_alias = f"{new_alias}#{sha256_text(orig_alias)[:8]}"
+                new_alias = f"{new_alias}#{secrets.token_hex(8)}"
                 akey = (row["investigation_id"], new_alias)
             seen_aliases.add(akey)
             if new_alias != orig_alias:
@@ -359,16 +287,16 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                     (new_alias, row["rowid"]),
                 )
 
-        for row in conn.execute("SELECT claim_id, object_literal FROM claims WHERE object_literal IS NOT NULL").fetchall():
+        for row in conn.execute("SELECT claim_id, predicate, object_literal FROM claims WHERE object_literal IS NOT NULL").fetchall():
             conn.execute(
                 "UPDATE claims SET object_literal=? WHERE claim_id=?",
-                (redact_pii_json(row["object_literal"], person_names=person_names), row["claim_id"]),
+                (privacy.json(row["object_literal"], row["predicate"].removeprefix("HAS_ATTRIBUTE:")), row["claim_id"]),
             )
 
         for row in conn.execute("SELECT rowid, snippet FROM claim_artifacts").fetchall():
             conn.execute(
                 "UPDATE claim_artifacts SET snippet=? WHERE rowid=?",
-                (redact_pii_text(row["snippet"], person_names=person_names), row["rowid"]),
+                (privacy.text(row["snippet"]), row["rowid"]),
             )
 
         if _table_exists(conn, "contradictions"):
@@ -377,7 +305,7 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                     conn.execute(
                         "UPDATE contradictions SET resolution_note=? WHERE contradiction_id=?",
                         (
-                            redact_pii_text(row["resolution_note"], person_names=person_names),
+                            privacy.text(row["resolution_note"]),
                             row["contradiction_id"],
                         ),
                     )
@@ -386,7 +314,7 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
             if row["error_message"]:
                 conn.execute(
                     "UPDATE execution_ledger SET error_message=? WHERE rowid=?",
-                    (redact_pii_text(row["error_message"], person_names=person_names), row["rowid"]),
+                    (privacy.text(row["error_message"]), row["rowid"]),
                 )
 
         for row in conn.execute(
@@ -395,9 +323,9 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
             conn.execute(
                 "UPDATE hypotheses SET question=?, rationale=?, closing_note=? WHERE hypothesis_id=?",
                 (
-                    redact_pii_text(row["question"], person_names=person_names),
-                    redact_pii_text(row["rationale"], person_names=person_names),
-                    redact_pii_text(row["closing_note"], person_names=person_names),
+                    privacy.text(row["question"]),
+                    privacy.text(row["rationale"]),
+                    privacy.text(row["closing_note"]),
                     row["hypothesis_id"],
                 ),
             )
@@ -405,7 +333,7 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
         for row in conn.execute("SELECT rowid, record_json FROM iterations").fetchall():
             conn.execute(
                 "UPDATE iterations SET record_json=? WHERE rowid=?",
-                (redact_pii_json(row["record_json"], person_names=person_names), row["rowid"]),
+                (privacy.json(row["record_json"]), row["rowid"]),
             )
 
         if _table_exists(conn, "ai_insights"):
@@ -413,16 +341,24 @@ def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str,
                 conn.execute(
                     "UPDATE ai_insights SET summary=?, payload_json=? WHERE insight_id=?",
                     (
-                        redact_pii_text(row["summary"], person_names=person_names),
-                        redact_pii_json(row["payload_json"], person_names=person_names),
+                        privacy.text(row["summary"]),
+                        privacy.json(row["payload_json"]),
                         row["insight_id"],
                     ),
                 )
 
+        # All graph references use the same map. The audit log is re-chained separately.
+        conn.create_function("opaque_ref", 1, lambda ref: privacy.text(ref) if ref else ref)
+        for table, column in (
+            ("entities", "entity_id"), ("entity_aliases", "entity_id"),
+            ("claims", "subject_id"), ("claims", "object_id"), ("contradictions", "subject_id"),
+            ("execution_ledger", "entity_id"), ("hypotheses", "target_entity_id"),
+        ):
+            if _table_exists(conn, table):
+                conn.execute(f"UPDATE {table} SET {column}=opaque_ref({column})")  # nosec B608 - fixed schema
         conn.execute("COMMIT")
         # Rebuild database pages so scrubbed PII cannot linger in SQLite freelist pages.
         conn.execute("VACUUM")
-        return person_names
     finally:
         conn.close()
 
@@ -527,7 +463,7 @@ def _verify_audit_events(events: list[PolicyAuditEvent]) -> tuple[bool, list[str
 def _scrub_and_rechain_audit_rows(
     db_path: Path,
     events: list[PolicyAuditEvent],
-    person_names: tuple[str, ...],
+    privacy: ExportRedaction,
 ) -> tuple[list[PolicyAuditEvent], bool]:
     """Scrub PII inside policy_audit_log rows only if text actually changes, then re-chain."""
     if not events:
@@ -552,11 +488,11 @@ def _scrub_and_rechain_audit_rows(
         ):
             orig_val = getattr(ev, field_name)
             if isinstance(orig_val, str) and orig_val:
-                new_val = redact_pii_text(orig_val, person_names=person_names)
+                new_val = privacy.text(orig_val)
                 if new_val != orig_val:
                     updates[field_name] = new_val
         if ev.details:
-            new_details = _redact_json_value(ev.details, person_names=person_names)
+            new_details = privacy.value(ev.details)
             if isinstance(new_details, dict) and new_details != ev.details:
                 updates["details"] = new_details
         if updates:
@@ -564,7 +500,7 @@ def _scrub_and_rechain_audit_rows(
             scrubbed_candidates.append(ev.model_copy(update=updates))
         else:
             raw_line = json.dumps(ev.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-            if redact_pii_text(raw_line, person_names=person_names) != raw_line:
+            if privacy.text(raw_line) != raw_line:
                 changed = True
             scrubbed_candidates.append(ev)
 
@@ -690,6 +626,7 @@ def export_case_bundle(
     investigations_dir: Path | str | None = None,
     sign_key: bytes | str | Path | None = None,
     signer_key_id: str | None = None,
+    _privacy: ExportRedaction | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Export an investigation into a self-contained, SHA-256-verified ``.osintcase.zip``."""
     from hub.tools.visual_harvester import strip_image_metadata
@@ -727,15 +664,14 @@ def export_case_bundle(
 
         roe_dict, audit_events = _load_case_roe_and_audit(staged_db, tid)
 
-        person_names: tuple[str, ...] = ()
+        privacy = _privacy or ExportRedaction()
         if redact_pii:
-            person_names = _scrub_sqlite_copy(
-                staged_db,
-                omit_media=not keep_stripped_media,
-            )
+            _scrub_sqlite_copy(staged_db, privacy, omit_media=not keep_stripped_media)
+            if roe_dict and privacy.value(roe_dict) != roe_dict:
+                raise ValueError("Signed authorization contains private data. Prepare a report-only delivery.")
             if audit_events:
                 audit_events, audit_chain_redacted = _scrub_and_rechain_audit_rows(
-                    staged_db, audit_events, person_names
+                    staged_db, audit_events, privacy
                 )
 
         db_bytes = staged_db.read_bytes()
@@ -795,8 +731,17 @@ def export_case_bundle(
                         continue
                 elif redact_pii and child.suffix.lower() in _TEXT_RAW_EXTENSIONS:
                     text = raw_bytes.decode("utf-8", errors="replace")
-                    raw_bytes = redact_pii_text(text, person_names=person_names).encode("utf-8")
-                arc_name = f"raw/{child.name}"
+                    if child.suffix.lower() == ".json":
+                        text = privacy.json(text)
+                    elif child.suffix.lower() in {".jsonl", ".ndjson"}:
+                        text = "\n".join(privacy.json(line) for line in text.splitlines())
+                    else:
+                        text = privacy.text(text)
+                    raw_bytes = text.encode("utf-8")
+                elif redact_pii:
+                    raise ValueError("Cannot safely redact a binary attachment. Prepare a report-only delivery.")
+                name = privacy.filename(child.name) if redact_pii else child.name
+                arc_name = f"raw/{name}"
                 files_manifest[arc_name] = {
                     "sha256": _sha256_bytes(raw_bytes),
                     "size": len(raw_bytes),
@@ -823,7 +768,8 @@ def export_case_bundle(
                     except ValueError:
                         omitted_media_count += 1
                         continue
-                arc_name = f"media/{child.name}"
+                name = privacy.filename(child.name) if redact_pii else child.name
+                arc_name = f"media/{name}"
                 files_manifest[arc_name] = {
                     "sha256": _sha256_bytes(media_bytes),
                     "size": len(media_bytes),
@@ -1005,6 +951,12 @@ def _verify_sqlite_integrity(db_path: Path, expected_target_id: str) -> None:
         raise ValueError(f"Invalid SQLite database in bundle: {exc}") from exc
     try:
         conn.execute("PRAGMA trusted_schema = OFF;")
+        # A structurally valid SQLite file can still contain active schema
+        # objects. No supported case schema uses these, even before rename.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view') LIMIT 1"
+        ).fetchone():
+            raise ValueError("Bundle database cannot contain triggers or views")
         rows = conn.execute("PRAGMA integrity_check;").fetchall()
         if not rows or len(rows) != 1 or str(rows[0][0]).lower() != "ok":
             raise ValueError(f"SQLite integrity_check failed: {rows}")

@@ -304,3 +304,24 @@ class TestThreeTierDedupAndCorrelation:
             assert store.list_out_of_scope(eng.id)[0].reason == QuarantineReason.BBOT_SCOPE_DISTANCE_GT_0
         finally:
             store.close()
+
+
+def test_scope_idna_domains_and_prefixes_share_one_identity():
+    import pytest
+
+    for a, b in (("bücher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "bücher.example")):
+        gate = ScopeGate([
+            ScopeRule(rule_type=ScopeRuleType.ALLOW, target_kind=ScopeTargetKind.DOMAIN, value="*." + a),
+            ScopeRule(rule_type=ScopeRuleType.EXCLUDE, target_kind=ScopeTargetKind.DOMAIN, value="skip." + b),
+            ScopeRule(rule_type=ScopeRuleType.EXCLUDE, target_kind=ScopeTargetKind.URL_PREFIX,
+                      value=f"https://{a}/private"),
+        ])
+        assert gate.is_hostname_permitted("sub." + b.upper() + ".")
+        assert gate.evaluate_target(b).allowed
+        assert not gate.evaluate_target("sub.skip." + a).allowed
+        assert not gate.is_url_permitted(f"https://{b}/private/x")
+        assert gate.is_url_permitted(f"https://{b}/other")
+        assert not gate.is_hostname_permitted("xn--." + a)
+    with pytest.raises(ValueError):
+        ScopeGate([ScopeRule(rule_type=ScopeRuleType.EXCLUDE, target_kind=ScopeTargetKind.DOMAIN,
+                             value="a" * 64 + ".example")])

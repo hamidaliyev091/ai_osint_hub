@@ -25,6 +25,7 @@ from the same origin never counts as extra corroboration.
 from __future__ import annotations
 
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from hub.models import ClaimSource, EpistemicStatus, PROVENANCE_AI_INFERRED
 
@@ -53,7 +54,11 @@ _BASIS_RANK: dict[str, int] = {
 }
 
 _UPSTREAM_ALIASES: dict[str, str] = {
+    "crt_sh": "upstream:crt.sh",
     "crtsh": "upstream:crt.sh",
+    "virustotal.com": "upstream:virustotal",
+    "shodan.io": "upstream:shodan",
+    "censys.io": "upstream:censys",
     "crt.sh": "upstream:crt.sh",
     "certspotter": "upstream:certspotter",
     "hackertarget": "upstream:hackertarget",
@@ -83,6 +88,14 @@ _UPSTREAM_ALIASES: dict[str, str] = {
 
 _TOOL_DEFAULT_UPSTREAMS: dict[str, str] = {
     "crtsh_lookup": "upstream:crt.sh",
+    "wayback_cdx": "upstream:web.archive.org",
+    "virustotal_lookup": "upstream:virustotal",
+    "shodan_lookup": "upstream:shodan",
+    "censys_lookup": "upstream:censys",
+    # Record the actual service on each contribution. Different front ends
+    # alone are not evidence of independent underlying records.
+    "pgp_keyserver": "upstream:pgp_keyserver",
+    "asn_bgp_lookup": "upstream:asn_bgp_lookup",
     "dns_lookup": "upstream:active_dns",
     "tls_cert": "upstream:active_tls",
     "rdap_lookup": "upstream:rdap",
@@ -107,6 +120,22 @@ def _is_ai_inferred(source: ClaimSource) -> bool:
     return _normalized_tool(source) == _AI_INFERRED_LOWER
 
 
+_AGGREGATORS = frozenset({"theharvester", "subfinder", "amass"})
+
+
+def _origin_label(raw: str) -> str:
+    label = raw.strip().lower().removeprefix("upstream:").strip()
+    if "://" in label:
+        try:
+            parts = urlsplit(label)
+            if parts.scheme not in {"http", "https"} or not parts.hostname:
+                return ""
+            label = parts.hostname
+        except ValueError:
+            return ""
+    return label.rstrip("/.")
+
+
 def canonical_upstream(source: ClaimSource) -> str:
     """Return the canonical upstream origin key for corroboration counting.
 
@@ -117,12 +146,13 @@ def canonical_upstream(source: ClaimSource) -> str:
     tool = _normalized_tool(source)
     if tool == SEED_SOURCE:
         return SEED_SOURCE
-    origin = (source.upstream_origin or "").strip().lower()
-    if origin.startswith("upstream:"):
-        origin = origin[len("upstream:"):].strip()
+    if tool in _TOOL_DEFAULT_UPSTREAMS:
+        return _TOOL_DEFAULT_UPSTREAMS[tool]
+    origin = _origin_label(source.upstream_origin or "")
+    if tool in _AGGREGATORS:
+        return _UPSTREAM_ALIASES.get(origin, f"unattributed:{tool}")
     if not origin:
-        default = _TOOL_DEFAULT_UPSTREAMS.get(tool)
-        return default if default is not None else f"tool:{tool}"
+        return f"tool:{tool}"
     if origin.startswith("tool:"):
         return origin
     return _UPSTREAM_ALIASES.get(origin, f"upstream:{origin}")
@@ -168,6 +198,8 @@ def is_qualifying_source(source: ClaimSource) -> tuple[bool, str]:
         return False, "seed_source"
     if tool == _AI_INFERRED_LOWER:
         return False, "ai_inferred"
+    if canonical_upstream(source).startswith("unattributed:"):
+        return False, "unknown_upstream"
     basis = source.reliability_basis or "unknown"
     if basis not in _QUALIFYING_BASES:
         return False, f"reliability_basis_{basis}"

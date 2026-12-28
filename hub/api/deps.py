@@ -208,6 +208,7 @@ class ConflictExclusionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_revision: Optional[int] = Field(None, ge=0, strict=True)
     contradiction_id: str = Field(..., min_length=1, max_length=200)
     reason: str = Field(..., min_length=1, max_length=1000)
 
@@ -217,6 +218,7 @@ class ApproveReviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_revision: Optional[int] = Field(None, ge=0, strict=True)
     expected_snapshot_fingerprint: str = Field(..., min_length=1, max_length=128)
     audience: Optional[str] = None
     redaction_profile: Optional[dict[str, Any]] = None

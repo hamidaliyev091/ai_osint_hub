@@ -82,13 +82,13 @@ class TestCorroboration:
         assert confidence >= 0.85
 
     def test_high_reliability_confirmed(self):
-        status, confidence = assess([source("nmap", 0.95), source("amass", 0.90)])
+        status, confidence = assess([source("nmap", 0.95), source("amass", 0.90, upstream_origin="crtsh")])
         assert status == EpistemicStatus.CONFIRMED
         assert confidence >= 0.90
 
     def test_non_direct_becomes_corroborated_not_confirmed(self):
         status, _ = assess([source("nmap", 0.95, direct=False),
-                            source("amass", 0.90, direct=False)])
+                            source("amass", 0.90, direct=False, upstream_origin="crtsh")])
         assert status == EpistemicStatus.CORROBORATED
 
     def test_three_sources_raise_confidence(self):
@@ -180,10 +180,31 @@ class TestHelpers:
         assert reliability_for_tool_with_basis("unknown_tool_xyz") == (0.60, "unknown")
         assert reliability_for_tool_with_basis("AI_INFERRED") == (0.60, "unknown")
 
-        sources = [source("nmap", 0.95), source("amass", 0.90)]
+        sources = [source("nmap", 0.95), source("amass", 0.90, upstream_origin="crtsh")]
         expl = confidence_explanation(sources, contradicted=True)
         detail = assess_detailed(sources, contradicted=True)
         assert expl == detail
         assert expl["status"] == EpistemicStatus.CONTRADICTED.value
         assert expl["confidence"] == CONTRADICTED_CONFIDENCE == 0.30
         assert expl["contradicted"] is True
+
+
+def test_provider_aliases_and_unattributed_aggregators():
+    for tool, labels in {
+        "crtsh_lookup": ("crtsh", "crt_sh", "https://crt.sh/"),
+        "urlscan_lookup": ("urlscan.io/", "URLSCAN", "https://URLSCAN.io./"),
+        "wayback_cdx": ("wayback", "web.archive.org"),
+        "virustotal_lookup": ("virustotal", "virustotal.com"),
+        "shodan_lookup": ("shodan", "shodan.io"),
+        "censys_lookup": ("censys", "censys.io"),
+    }.items():
+        direct = source(tool, 0.95, upstream_origin="arbitrary")
+        for label in labels:
+            pair = [direct, source("subfinder", 0.95, upstream_origin=label)]
+            assert len(assess_detailed(pair)["qualifying_sources"]) == 1
+            assert assess(pair[::-1])[0] == EpistemicStatus.SINGLE_SOURCE_LEAD
+    for tool in ("theharvester", "subfinder", "amass"):
+        for name in ("", "unattributed", "unrecognized", "tool:other"):
+            candidates = [source("urlscan_lookup"), source(tool, upstream_origin=name)]
+            assert assess_detailed(candidates)["qualifying_sources"] == ["upstream:urlscan.io"]
+    assert len(assess_detailed([source("crtsh_lookup"), source("urlscan_lookup")])["qualifying_sources"]) == 2

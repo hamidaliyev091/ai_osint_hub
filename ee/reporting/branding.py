@@ -232,9 +232,12 @@ def extract_deliverable_sections(
     redact_pii: bool = False,
 ) -> dict[str, Any]:
     """Build normalized consultancy report data shared across PDF & DOCX renderers."""
-    from hub.reporting import is_visible_finding_claim, redact_dossier_pii
+    from hub.reporting import _RedactedDossier, is_visible_finding_claim, redact_dossier_pii
 
-    clean = redact_dossier_pii(dossier) if redact_pii else copy.deepcopy(dossier)
+    if redact_pii and not isinstance(dossier, _RedactedDossier):
+        clean = redact_dossier_pii(dossier)
+    else:
+        clean = copy.deepcopy(dossier)
     inv = clean.get("investigation") or {}
     summary = clean.get("summary") or {}
     scope = inv.get("scope") or {}
@@ -340,6 +343,7 @@ def extract_deliverable_sections(
         "target_id": str(inv.get("target_id") or ""),
         "generated_at": str(clean.get("generated_at") or ""),
         "redacted": bool(redact_pii),
+        "delivery_status": (clean.get("summary") or {}).get("delivery_status"),
         "roe": roe_summary,
         "scorecard": scorecard,
         "findings": findings,

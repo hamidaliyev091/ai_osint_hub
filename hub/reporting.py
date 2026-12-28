@@ -41,6 +41,7 @@ from hub.models import (
     SCHEMA_VERSION,
     utc_now,
 )
+from hub.privacy import ExportRedaction, HANDLE_KEYS, LOCATION_KEYS, PRIVATE_TYPES
 from hub.security.quarantine import detect_injection, sanitize_untrusted
 from hub.security.redaction import scrub_proxy_credentials
 
@@ -50,7 +51,6 @@ EE_REPORT_MEDIA_TYPES: dict[str, str] = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 _PRESERVED_DOSSIER_KEYS = frozenset({
-    "entity_id",
     "claim_id",
     "artifact_id",
     "cited_artifact_ids",
@@ -100,33 +100,31 @@ _INTERNAL_LOCAL_PATH_RE = re.compile(
 _REDACTED_PATH_KEYS = frozenset({"local_file", "local_artifact", "raw_output_path"})
 
 
-def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
-    """Scrub PII, secrets, GPS coordinates, and proxy creds from a built dossier copy.
+class _RedactedDossier(dict):
+    """In-memory handoff to renderers. Serialized input always requires re-scrubbing."""
 
-    Preserves structural IDs (`[artifact_id]`, `entity_id`, `roe_id`) and SHA-256 digests.
-    """
-    from hub.bundle import redact_pii_text
 
+def redact_dossier_pii(
+    dossier: dict[str, Any], *, _privacy: ExportRedaction | None = None
+) -> dict[str, Any]:
+    """Keep citations and digests intact while replacing live entity references."""
+    privacy = _privacy or ExportRedaction()
     copy_doc = copy.deepcopy(dossier)
-    names: list[str] = []
     for ent in copy_doc.get("entities") or []:
-        if ent.get("type") == "person":
-            for cand in [ent.get("value"), ent.get("display_value"), *(ent.get("aliases") or [])]:
-                text = str(cand or "").strip()
-                if len(text) >= 3 and text not in names:
-                    names.append(text)
-    person_names = tuple(sorted(names, key=len, reverse=True))
+        if ent.get("entity_id"):
+            privacy.entity_id(ent["entity_id"], ent["type"])
+    privacy.learn(copy_doc)
 
     def _scrub_value(val: Any, key_hint: str = "") -> Any:
         low_key = key_hint.lower()
         if low_key in _PRESERVED_DOSSIER_KEYS:
             return val
-        if low_key in {"gps", "coords", "gps_coords"} and val:
-            return "[REDACTED:LOCATION]"
+        if low_key in LOCATION_KEYS | HANDLE_KEYS and val:
+            return privacy.value(val, low_key)
         if low_key in _REDACTED_PATH_KEYS and val:
             return "[REDACTED:LOCAL_PATH]"
         if isinstance(val, str):
-            scrubbed = redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = privacy.text(val)
             scrubbed = _ABSOLUTE_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
             return _INTERNAL_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
         if isinstance(val, list):
@@ -136,7 +134,7 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
                 (
                     k
                     if str(k).lower() in _PRESERVED_DOSSIER_KEYS
-                    else redact_pii_text(scrub_proxy_credentials(str(k)), person_names=person_names)
+                    else privacy.text(k)
                 ): _scrub_value(item, str(k))
                 for k, item in val.items()
             }
@@ -149,12 +147,12 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
             return out_dict
         return val
 
-    redacted = _scrub_value(copy_doc)
+    redacted = _RedactedDossier(_scrub_value(copy_doc))
     for ent in redacted.get("entities") or []:
-        if ent.get("type") == "person":
-            ent["value"] = "[REDACTED:PERSON]"
-            ent["display_value"] = "[REDACTED:PERSON]"
-            ent["aliases"] = ["[REDACTED:PERSON]"] if ent.get("aliases") else []
+        if ent.get("type") in PRIVATE_TYPES:
+            mask = f"[REDACTED:{PRIVATE_TYPES[ent['type']]}]"
+            ent["value"] = ent["display_value"] = mask
+            ent["aliases"] = [mask] if ent.get("aliases") else []
     return redacted
 
 
@@ -806,6 +804,12 @@ def _md_value(value: Any, max_len: int = _MAX_MD_VALUE) -> str:
     return text
 
 
+def _md_cell(value: Any, max_len: int = _MAX_MD_VALUE) -> str:
+    """Keep evidence literal and inside a single Markdown table cell."""
+    text = _md_value(value, max_len)
+    return re.sub(r"([\\|\[\]<>*~])", r"\\\1", text)
+
+
 def _cite(artifact_ids: Iterable[str]) -> str:
     ids = [artifact_id for artifact_id in artifact_ids if artifact_id]
     if not ids:
@@ -835,9 +839,11 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "",
         "| Field | Value |",
         "|---|---|",
-        f"| Target | `{target_id}` |",
+        *([f"| Delivery status | **{_md_cell(summary['delivery_status']).upper()}** |"]
+          if summary.get("delivery_status") else []),
+        f"| Target | `{_md_cell(target_id)}` |",
         f"| Run status | **{investigation['status']}** |",
-        f"| Stop reason | `{investigation['stop_reason'] or 'n/a'}` |",
+        f"| Stop reason | `{_md_cell(investigation['stop_reason'] or 'n/a')}` |",
         f"| Generated | {dossier['generated_at']} |",
         f"| Iterations / tool calls | {investigation['iterations']} / "
         f"{investigation['tool_calls']} |",
@@ -847,7 +853,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         f"| Evidence artifacts | {summary['artifact_count']} |",
         f"| Open conflicts | {summary['open_conflict_count']} |",
         f"| Claims in open conflicts | {summary['open_conflict_claim_count']} |",
-        f"| Scope (allowed domains) | {_md_value(scoped_domains)} |",
+        f"| Scope (allowed domains) | {_md_cell(scoped_domains)} |",
         "",
     ]
     if roe_info is not None:
@@ -857,14 +863,14 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             "| Control | Attested Value |",
             "|---|---|",
             "| Attestation Status | SIGNED ROE ATTACHED |",
-            f"| RoE Envelope ID | `{_md_value(roe_info['roe_id'])}` |",
-            f"| Client / Engagement | {_md_value(roe_info['client_name'] or 'n/a')} · `{_md_value(roe_info['engagement_id'])}` |",
-            f"| Approved By | {_md_value(roe_info['approved_by'] or 'n/a')} |",
-            f"| Signer Key ID | `{_md_value(roe_info['signer_key_id'] or 'n/a')}` |",
-            f"| Profile / Cap | `{_md_value(roe_info['profile'])}` (cap: `{_md_value(roe_info['profile_cap'])}`) |",
-            f"| Allowed Domains | `{_md_value(roe_info['allow_domains'])}` |",
-            f"| Valid Window (UTC) | `{_md_value(roe_info['valid_from'] or 'n/a')}` → `{_md_value(roe_info['valid_until'] or 'n/a')}` |",
-            f"| SOW Reference SHA-256 | `{_md_value(roe_info['sow_reference_sha256'] or 'n/a')}` |",
+            f"| RoE Envelope ID | `{_md_cell(roe_info['roe_id'])}` |",
+            f"| Client / Engagement | {_md_cell(roe_info['client_name'] or 'n/a')} · `{_md_cell(roe_info['engagement_id'])}` |",
+            f"| Approved By | {_md_cell(roe_info['approved_by'] or 'n/a')} |",
+            f"| Signer Key ID | `{_md_cell(roe_info['signer_key_id'] or 'n/a')}` |",
+            f"| Profile / Cap | `{_md_cell(roe_info['profile'])}` (cap: `{_md_cell(roe_info['profile_cap'])}`) |",
+            f"| Allowed Domains | `{_md_cell(roe_info['allow_domains'])}` |",
+            f"| Valid Window (UTC) | `{_md_cell(roe_info['valid_from'] or 'n/a')}` → `{_md_cell(roe_info['valid_until'] or 'n/a')}` |",
+            f"| SOW Reference SHA-256 | `{_md_cell(roe_info['sow_reference_sha256'] or 'n/a')}` |",
             "",
         ]
     section_no = 0
@@ -972,8 +978,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             subject = relationship["subject"]
             obj = relationship["object"]
             lines.append(
-                f"| `{_md_value(subject['value'], 60)}` | {relationship['predicate']} | "
-                f"`{_md_value(obj['value'], 60)}` | {relationship['status']} | "
+                f"| `{_md_cell(subject['value'], 60)}` | {_md_cell(relationship['predicate'])} | "
+                f"`{_md_cell(obj['value'], 60)}` | {relationship['status']} | "
                 f"{relationship['confidence']:.2f} | "
                 f"{_cite(relationship['artifact_ids'])} |")
         if len(relationships) > 100:
@@ -1059,7 +1065,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         lines += ["| Tool | Entity | Status | Error code | Artifact |",
                   "|---|---|---|---|---|"]
         for run in gaps["failed_runs"]:
-            lines.append(f"| {run['tool_id']} | `{_md_value(run['entity_id'], 60)}` | "
+            lines.append(f"| {_md_cell(run['tool_id'])} | `{_md_cell(run['entity_id'], 60)}` | "
                          f"{run['status']} | {run['error_code'] or 'n/a'} | "
                          f"{_cite([run['artifact_id']])} |")
     else:
@@ -1103,13 +1109,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                   "|---|---|---|---|---|---|---|---|---|"]
         for artifact in artifacts[:200]:
             lines.append(
-                f"| `{artifact['artifact_id']}` | {artifact['source_tool']} | "
+                f"| `{_md_cell(artifact['artifact_id'])}` | {_md_cell(artifact['source_tool'])} | "
                 f"`{artifact['invocation_params_hash'][:16]}` | "
                 f"{artifact['timestamp_utc']} | "
                 f"`{artifact['raw_output_sha256'][:16]}…` | "
-                f"{artifact['parser_version']} | {artifact['epistemic_status']} | "
+                f"{_md_cell(artifact['parser_version'])} | {artifact['epistemic_status']} | "
                 f"{artifact['confidence']:.2f} | "
-                f"{_md_value(artifact['raw_evidence_snippet'], 100)} |")
+                f"{_md_cell(artifact['raw_evidence_snippet'], 100)} |")
         if len(artifacts) > 200:
             lines.append(f"\n_… {len(artifacts) - 200} more artifacts in JSON dossier._")
     lines.append("")
@@ -1166,13 +1172,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         for vuln in vulnerabilities:
             raw_targets = vuln.get("affected_targets") or []
             if raw_targets:
-                targets = ", ".join(_md_value(t, 60) for t in raw_targets[:5])
+                targets = ", ".join(_md_cell(t, 60) for t in raw_targets[:5])
                 if len(raw_targets) > 5:
                     targets += f" (+{len(raw_targets) - 5} more)"
             else:
-                targets = _md_value(vuln.get("matched_at") or "—", 60)
+                targets = _md_cell(vuln.get("matched_at") or "—", 60)
             lines.append(
-                f"| `{_md_value(vuln.get('value'), 80)}` | {_md_value(vuln.get('severity', 'info'), 20)} "
+                f"| `{_md_cell(vuln.get('value'), 80)}` | {_md_cell(vuln.get('severity', 'info'), 20)} "
                 f"| {vuln.get('status')} | {targets} | {_cite(vuln.get('artifact_ids') or [])} |"
             )
         lines.append("")
@@ -1187,12 +1193,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                 "|---|---|---|---|---|---|",
             ]
             for asset in visual_assets[:50]:
-                gps_txt = _md_value(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 40)
-                sig_txt = _md_value(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 80)
+                gps_txt = _md_cell(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 40)
+                sig_txt = _md_cell(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 80)
                 lines.append(
-                    f"| `{_md_value(asset.get('filename') or asset.get('entity_id'), 60)}` "
+                    f"| `{_md_cell(asset.get('filename') or asset.get('entity_id'), 60)}` "
                     f"| `{str(asset.get('sha256', ''))[:12]}…` "
-                    f"| `{_md_value(asset.get('phash') or '—', 20)}` "
+                    f"| `{_md_cell(asset.get('phash') or '—', 20)}` "
                     f"| {gps_txt} | {sig_txt} | {_cite(asset.get('artifact_ids') or [])} |"
                 )
             if len(visual_assets) > 50:
@@ -1228,9 +1234,9 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         ]
         for cf in correlated:
             lines.append(
-                f"| `{_md_value(cf.get('rule_id'), 40)}` | {_md_value(cf.get('title'), 80)} "
-                f"| {_md_value(cf.get('severity'), 16)} | {float(cf.get('risk_score') or 0.0):.1f} "
-                f"| {cf.get('epistemic_status')} | {_md_value(cf.get('evidence_summary'), 90)} "
+                f"| `{_md_cell(cf.get('rule_id'), 40)}` | {_md_cell(cf.get('title'), 80)} "
+                f"| {_md_cell(cf.get('severity'), 16)} | {float(cf.get('risk_score') or 0.0):.1f} "
+                f"| {cf.get('epistemic_status')} | {_md_cell(cf.get('evidence_summary'), 90)} "
                 f"| {_cite(cf.get('cited_artifact_ids') or [])} |"
             )
         lines.append("")
@@ -1459,6 +1465,8 @@ footer {{
     parts.append('<div class="doc-header">')
     parts.append('<div class="kicker">Evidence-Cited Intelligence Dossier</div>')
     parts.append(f"<h1>Intelligence Dossier — <code>{_h(target_id)}</code></h1>")
+    if summary.get("delivery_status"):
+        parts.append(f"<p>Delivery status <strong>{_h(summary['delivery_status'].upper())}</strong></p>")
     parts.append(
         f'<div class="meta">Generated {_h(generated_at)} · status '
         f'<b>{_h(investigation.get("status"))}</b> · stop reason '
@@ -1898,7 +1906,9 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
                  redact_pii: bool = False,
                  license_path: Optional[str] = None,
                  license_pubkey: Optional[str] = None,
-                 excluded_conflicts: Optional[Iterable[Any]] = None) -> dict[str, Any]:
+                 excluded_conflicts: Optional[Iterable[Any]] = None,
+                 delivery_status: Optional[str] = None,
+                 _privacy: ExportRedaction | None = None) -> dict[str, Any]:
     """Build and optionally persist a dossier (OSS md/json/html or EE pdf/docx)."""
     dossier = build_dossier(
         store,
@@ -1906,8 +1916,10 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
         generated_at=generated_at,
         excluded_conflicts=excluded_conflicts,
     )
+    if delivery_status in {"draft", "approved"}:
+        dossier["summary"]["delivery_status"] = delivery_status
     if redact_pii:
-        dossier = redact_dossier_pii(dossier)
+        dossier = redact_dossier_pii(dossier, _privacy=_privacy)
 
     kind = str(fmt or "md").strip().lower()
     if kind in EE_REPORT_MEDIA_TYPES:

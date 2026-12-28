@@ -6,7 +6,7 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 
 | Version | Supported | Notes |
 |---|---|---|
-| `3.0.x` (`3.0.0a4`) | Yes | Current Open-Core release (`Apache-2.0` core + commercial `ee/`, 42 tools, signed Ed25519 RoE, ProofPack v3, AES-256-GCM v2 envelope vault, `_PinnedIPBackend`, exact Host allowlist, pinned EE vendor key, strict hostname scope, byte-level import replay check, zero-copyleft containers) |
+| `3.0.x` (development build `3.0.0a5.dev0`) | Yes | Supported Open-Core series (`Apache-2.0` core + commercial `ee/`, 42 tools, signed Ed25519 RoE, ProofPack v3, AES-256-GCM v2 envelope vault, `_PinnedIPBackend`, exact Host allowlist, pinned EE vendor key, strict hostname scope, byte-level import replay check, zero-copyleft containers) |
 | `2.2.x` | Security fixes only | Prior v2.2 release (36 tools) |
 | `2.1.x` | No | Prior v2.1 release |
 | `< 2.0.0` | No | Legacy `hub.orchestrate` JSON-file orchestrator (removed compatibility shim) |

@@ -95,7 +95,7 @@ class TestUpstreamLineageAndSeedFix:
 
             art_sf = support.artifact(store, "subfinder")
             sf_out = subfinder.parse(
-                json.dumps({"host": "api.example.com", "input": "example.com", "source": "crtsh"}),
+                json.dumps({"host": "api.example.com", "input": "example.com", "source": "https://crt.sh/"}),
                 target="example.com",
             )
             ingestor.ingest(
@@ -672,3 +672,68 @@ class TestStage1RemainingHardening:
         ids = set(capabilities.list_tools())
         assert len(ids) == 42
         assert not (ids & {"sherlock", "gobuster", "snscrape"})
+
+
+def test_origin_labels_apply_to_candidates_and_relations():
+    from hub.tools.parsers import amass, asn_bgp_lookup, pgp_keyserver, theharvester
+
+    for parser, key in ((amass, "name"), (subfinder, "host")):
+        for labels in (["urlscan", "crtsh"], ["crtsh", "urlscan"]):
+            parsed = parser.parse(json.dumps({
+                key: "api.example.org", "domain": "example.org", "sources": labels,
+            }), target="example.org")
+            assert parsed.entities and parsed.relations
+            assert parsed.entities[0].metadata["sources"] == ["crtsh", "urlscan"]
+            assert all(not c.upstream_origin for c in parsed.entities + parsed.relations)
+    harvested = theharvester.parse("api.example.org", target="example.org")
+    assert harvested.entities and all(c.upstream_origin == "unattributed" for c in harvested.entities)
+    for parser, provider, data in [
+        (pgp_keyserver, "keyserver.ubuntu.com", {"uids": [{"name": "Alice Example", "email": "alice@example.org"}]}),
+        (asn_bgp_lookup, "ripestat", {"target": "192.0.2.1", "kind": "ip", "found": True, "asns": [64501]}),
+        (asn_bgp_lookup, "bgpview", {"target": "192.0.2.1", "kind": "ip", "found": True, "asns": [64501]}),
+    ]:
+        result = parser.parse(json.dumps(dict(data, source=provider)))
+        assert result.entities and result.relations
+        assert all(item.upstream_origin == provider for item in result.entities + result.relations)
+
+
+def test_vault_concurrent_first_writers_and_strict_reads(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.delenv(vault.VAULT_KEY_ENV, raising=False)
+    home = tmp_path / "synthetic"
+    gate = threading.Barrier(2)
+
+    def save(purpose):
+        gate.wait(timeout=10)
+        vault.write_encrypted_json(home / purpose, {"name": purpose}, purpose=purpose)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(save, ["one", "two"]))
+    for purpose in ("one", "two"):
+        assert vault.read_encrypted_json(
+            home / purpose, purpose=purpose, require_encrypted=True
+        ) == {"name": purpose}
+    with pytest.raises(vault.VaultError):
+        vault.read_encrypted_json(home / "one", purpose="other")
+    assert not list(home.glob(".*.tmp.*"))
+    assert vault.read_encrypted_json(home / "absent", purpose="one", require_encrypted=True) == {}
+
+    sample = home / "private-marker"
+    sample.write_text('{"version": 1, "name": "legacy"}', encoding="utf-8")
+    assert vault.read_encrypted_json(sample, purpose="one", require_encrypted=False)["name"] == "legacy"
+    for bad in (b"\xff", b"not-json", b"[]", b"[" * 2000 + b"]" * 2000,
+                b'{"version":2}', b'{"version":3, "enc":"private-marker"}',
+                b'{"version":2,"enc":"aes-256-gcm","nonce":"?","ciphertext":0}'):
+        sample.write_bytes(bad)
+        with pytest.raises(vault.VaultError) as caught:
+            vault.read_encrypted_json(sample, purpose="one", require_encrypted=True)
+        assert str(tmp_path) not in str(caught.value) and "private-marker" not in str(caught.value)
+    monkeypatch.setenv(vault.REQUIRE_ENCRYPTED_ENV, "1")
+    monkeypatch.setattr(credentials, "vault_path", lambda: home)
+    monkeypatch.setattr(ai_config, "ai_config_path", lambda: home)
+    for read in (credentials._read_vault, ai_config._read_config_file):
+        with pytest.raises(vault.VaultError) as caught:
+            read()
+        assert str(tmp_path) not in str(caught.value)

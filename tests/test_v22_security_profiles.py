@@ -386,3 +386,43 @@ class TestScopeBoundariesMediaAndHydra:
             assert "hydra" in engine._available_tool_ids(inv_enabled)
         finally:
             store2.close()
+
+
+def test_bad_endpoints_and_redirects_have_private_diagnostics(caplog):
+    from dataclasses import asdict
+
+    marker = "synthetic-private-marker"
+    for authority in ("host.invalid:0", "host.invalid:65536", "host.invalid:bad", "[invalid", "host.invalid:"):
+        url = f"https://user:{marker}@{authority}/?q={marker}"
+        for validate in (_http.validate_proxy_url, lambda u: ScopeConfig(proxy_url=u)):
+            with pytest.raises(ValueError) as caught:
+                validate(url)
+            assert marker not in str(caught.value)
+        valid, message = ai_providers.validate_provider_url(f"https://{authority}/?q={marker}")
+        assert not valid and marker not in message
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.path == "/error":
+            raise httpx.InvalidURL(marker)
+        if request.url.path == "/network":
+            raise httpx.ConnectError(marker)
+        if request.url.path == "/ok":
+            return httpx.Response(200, content=b"ok")
+        location = "/ok" if request.url.path == "/start" else f"https://host.invalid:bad/?q={marker}"
+        return httpx.Response(302, headers={"location": location})
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+            for url in (f"https://host.invalid:bad/?q={marker}", "https://host.invalid/redirect",
+                        "https://host.invalid/error", "https://host.invalid/network"):
+                result = await _http.fetch_safe(client, url, validate=lambda host: (True, "ok"))
+                assert not result.ok and marker not in str(asdict(result))
+            assert len(calls) == 3
+            ok = await _http.fetch_safe(client, "https://host.invalid/start", validate=lambda host: (True, "ok"))
+            assert ok.ok and ok.body == b"ok" and ok.hops == ["https://host.invalid/ok"]
+
+    asyncio.run(exercise())
+    assert marker not in caplog.text

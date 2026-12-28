@@ -18,6 +18,7 @@ import httpx
 from hub.ai.models import AIConfig, AIProviderKind
 from hub.security.policy import assert_safe_host, is_public_ip
 from hub.security.redaction import redact
+from hub.url_validation import validated_endpoint
 
 MAX_IMAGE_COUNT = 4
 _LOCAL_AI_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
@@ -34,32 +35,28 @@ def validate_provider_url(
     if not raw:
         return False, "AI provider URL must not be empty"
     try:
-        parts = urlsplit(raw)
-    except ValueError as exc:
-        return False, f"invalid AI provider URL: {exc}"
-    scheme = (parts.scheme or "").lower()
-    if scheme not in {"http", "https"}:
-        return False, f"AI provider URL must use http or https (got {scheme!r})"
-    host = (parts.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False, "AI provider URL missing hostname"
+        parts = validated_endpoint(raw)
+    except ValueError:
+        return False, "Invalid AI provider URL"
+    host = (parts.hostname or "").lower().rstrip(".")
     if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::"}:  # nosec B104 - SSRF denylist check only
-        return False, f"AI provider host {host!r} is blocked by metadata/unspecified SSRF guard"
+        return False, "AI provider host is blocked by metadata/unspecified SSRF guard"
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
     if ip is not None:
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
-            return False, f"AI provider IP {host!r} is blocked (link-local/reserved)"
+            return False, "AI provider IP is blocked (link-local/reserved)"
         if not allow_loopback and not is_public_ip(host):
-            return False, f"cloud AI provider URL may not target private/loopback IP {host!r}"
+            return False, "Cloud AI provider URL may not target private or loopback IPs"
         return True, "ok"
     if not allow_loopback:
         if host in _LOCAL_AI_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
-            return False, f"cloud AI provider URL may not target local/internal host {host!r}"
+            return False, "Cloud AI provider URL may not target a local or internal host"
         if check_dns:
-            return assert_safe_host(host)
+            safe, _ = assert_safe_host(host)
+            return (True, "ok") if safe else (False, "AI provider host blocked by SSRF guard")
     return True, "ok"
 
 
@@ -100,7 +97,7 @@ def _make_async_client(
     timeout_sec: float | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
-    kwargs: dict[str, Any] = {"timeout": _timeout(config, timeout_sec)}
+    kwargs: dict[str, Any] = {"timeout": _timeout(config, timeout_sec), "trust_env": False}
     if transport is not None:
         kwargs["transport"] = transport
     return httpx.AsyncClient(**kwargs)
@@ -113,9 +110,10 @@ def _openai_url(base_url: str, suffix: str) -> str:
     if not base.endswith("/v1") and suffix in {"chat/completions", "embeddings", "models"}:
         # Preserve explicit path if user supplied /openai/v1 or similar; only append
         # /v1 when the base URL is bare host:port.
-        from urllib.parse import urlsplit
-
-        parsed = urlsplit(base)
+        try:
+            parsed = urlsplit(base)
+        except ValueError:
+            return base  # validate_provider_url returns the public error
         if not parsed.path or parsed.path == "/":
             base = f"{base}/v1"
     return f"{base}/{suffix.lstrip('/')}"
@@ -216,26 +214,26 @@ async def chat_completion(
                     json_mode=json_mode,
                     max_tokens=capped_tokens,
                 )
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         return AIResponse(
             ok=False,
             provider=provider.value,
             status="unavailable",
-            error=redact(f"AI request timed out: {type(exc).__name__}"),
+            error="AI request timed out",
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return AIResponse(
             ok=False,
             provider=provider.value,
             status="unavailable",
-            error=redact(f"AI endpoint unreachable: {type(exc).__name__}: {exc}"),
+            error="AI endpoint unreachable",
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return AIResponse(
             ok=False,
             provider=provider.value,
             status="error",
-            error=redact(f"AI request failed: {type(exc).__name__}: {exc}"),
+            error="AI request failed",
         )
 
     return AIResponse(
@@ -705,12 +703,12 @@ async def fetch_embeddings(
     except httpx.TimeoutException:
         return EmbeddingResponse(ok=False, provider=provider.value, status="unavailable",
                                  error="Embedding request timed out")
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return EmbeddingResponse(ok=False, provider=provider.value, status="unavailable",
-                                 error=redact(f"Embedding endpoint unreachable: {exc}"))
-    except Exception as exc:  # noqa: BLE001
+                                 error="Embedding endpoint unreachable")
+    except Exception:  # noqa: BLE001
         return EmbeddingResponse(ok=False, provider=provider.value, status="error",
-                                 error=redact(f"Embedding error: {exc}"))
+                                 error="Embedding error")
 
     return EmbeddingResponse(
         ok=False,
@@ -728,7 +726,7 @@ def probe_local_endpoints_sync(
 ) -> dict[str, Any]:
     """Probe local Ollama and LM Studio health endpoints safely (sync, non-raising)."""
     probes: dict[str, Any] = {}
-    client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(timeout_sec, connect=timeout_sec)}
+    client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(timeout_sec, connect=timeout_sec), "trust_env": False}
     if transport is not None:
         client_kwargs["transport"] = transport
 
@@ -736,8 +734,9 @@ def probe_local_endpoints_sync(
         # Ollama /api/tags
         ollama_url = f"{config.ollama_host.rstrip('/')}/api/tags"
         ok_ollama, reason_ollama = validate_provider_url(ollama_url, allow_loopback=True)
+        ollama_display = ollama_url.partition("?")[0].partition("#")[0]
         if not ok_ollama:
-            probes["ollama"] = {"reachable": False, "detail": reason_ollama, "url": ollama_url}
+            probes["ollama"] = {"reachable": False, "detail": reason_ollama, "url": ""}
         else:
             try:
                 resp = client.get(ollama_url)
@@ -747,17 +746,18 @@ def probe_local_endpoints_sync(
                         for m in (resp.json().get("models") or [])
                         if isinstance(m, dict) and m.get("name")
                     ]
-                    probes["ollama"] = {"reachable": True, "models": models[:20], "url": ollama_url}
+                    probes["ollama"] = {"reachable": True, "models": models[:20], "url": ollama_display}
                 else:
-                    probes["ollama"] = {"reachable": False, "status_code": resp.status_code, "url": ollama_url}
-            except Exception as exc:  # noqa: BLE001
-                probes["ollama"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": ollama_url}
+                    probes["ollama"] = {"reachable": False, "status_code": resp.status_code, "url": ollama_display}
+            except Exception:  # noqa: BLE001
+                probes["ollama"] = {"reachable": False, "detail": "Local endpoint unavailable", "url": ollama_display}
 
         # LM Studio /v1/models
         lms_url = _openai_url(config.lmstudio_base_url, "models")
         ok_lms, reason_lms = validate_provider_url(lms_url, allow_loopback=True)
+        lms_display = lms_url.partition("?")[0].partition("#")[0]
         if not ok_lms:
-            probes["lmstudio"] = {"reachable": False, "detail": reason_lms, "url": lms_url}
+            probes["lmstudio"] = {"reachable": False, "detail": reason_lms, "url": ""}
         else:
             try:
                 resp = client.get(lms_url)
@@ -767,11 +767,11 @@ def probe_local_endpoints_sync(
                         for m in (resp.json().get("data") or [])
                         if isinstance(m, dict) and m.get("id")
                     ]
-                    probes["lmstudio"] = {"reachable": True, "models": models[:20], "url": lms_url}
+                    probes["lmstudio"] = {"reachable": True, "models": models[:20], "url": lms_display}
                 else:
-                    probes["lmstudio"] = {"reachable": False, "status_code": resp.status_code, "url": lms_url}
-            except Exception as exc:  # noqa: BLE001
-                probes["lmstudio"] = {"reachable": False, "detail": redact(type(exc).__name__), "url": lms_url}
+                    probes["lmstudio"] = {"reachable": False, "status_code": resp.status_code, "url": lms_display}
+            except Exception:  # noqa: BLE001
+                probes["lmstudio"] = {"reachable": False, "detail": "Local endpoint unavailable", "url": lms_display}
 
     return probes
 

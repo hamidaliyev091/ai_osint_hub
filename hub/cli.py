@@ -618,6 +618,13 @@ def cmd_prepare_delivery(service: InvestigationService, args) -> int:
         StaleSnapshotError,
     )
 
+    if args.allow_draft and args.sign_key is not None:
+        msg = "Draft deliveries cannot be signed. Remove --sign-key or approve the report first."
+        if args.json:
+            _print_json({"status": "error", "errors": [msg]})
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
     sign_key_val: Optional[Path] = None
     if args.sign_key:
         candidate = Path(args.sign_key).expanduser()
@@ -667,6 +674,7 @@ def cmd_prepare_delivery(service: InvestigationService, args) -> int:
         "status": result["status"],
         "delivery_id": result["delivery_id"],
         "draft": result["draft"],
+        "delivery_status": result["delivery_status"],
         "receipt_issued": result["receipt_issued"],
         "trust_status": result["trust_status"],
         "signer_key_id": result["signer_key_id"],
@@ -679,7 +687,9 @@ def cmd_prepare_delivery(service: InvestigationService, args) -> int:
     if args.json:
         _print_json(payload)
     else:
-        mode = "SIGNED" if result["receipt_issued"] else "UNSIGNED/DRAFT"
+        mode = "SIGNED/APPROVED" if result["receipt_issued"] else (
+            "UNSIGNED/DRAFT" if result["draft"] else "UNSIGNED/APPROVED"
+        )
         print(
             f"Prepared {mode} delivery {result['delivery_id']} "
             f"(trust_status={result['trust_status']}, files={len(result['written_paths'])})"

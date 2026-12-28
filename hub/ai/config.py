@@ -28,7 +28,7 @@ from hub.ai.models import (
     AIStatusReport,
 )
 from hub.security.redaction import masked_preview, register_secret, unregister_secret
-from hub.security.vault import VaultError, read_encrypted_json, write_encrypted_json
+from hub.security.vault import read_encrypted_json, write_encrypted_json
 
 _LOCK = threading.RLock()
 _REGISTERED_AI_SECRETS: dict[str, str] = {}
@@ -69,14 +69,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _read_config_file() -> dict[str, Any]:
     path = ai_config_path()
-    if not path.is_file():
-        return {}
-    try:
-        data = read_encrypted_json(path, purpose="ai_config", home_dir=path.parent)
-    except VaultError:
-        raise
-    except (OSError, ValueError):
-        return {}
+    data = read_encrypted_json(path, purpose="ai_config", home_dir=path.parent)
     if not isinstance(data, dict):
         return {}
     # Support both flat config JSON and {"version": 1, "config": {...}}

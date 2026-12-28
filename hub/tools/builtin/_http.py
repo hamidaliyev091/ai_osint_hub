@@ -31,7 +31,8 @@ import httpx
 from hub import __version__ as HUB_VERSION
 from hub.models import ErrorCode, ScopeConfig
 from hub.security.policy import assert_safe_host, is_public_ip, resolve_safe_ips, url_in_scope
-from hub.security.redaction import register_secret, scrub_proxy_credentials
+from hub.security.redaction import register_secret
+from hub.url_validation import ALLOWED_PROXY_SCHEMES, validated_endpoint
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
@@ -70,14 +71,12 @@ UA_PROFILES: dict[str, str] = {
     ),
     "minimal": "Mozilla/5.0",
 }
-ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 #: Bound for page/text bodies (photon crawler: root, robots.txt, sitemap.xml).
 MAX_BODY_BYTES = 200 * 1024
 #: Bound for JSON API payloads (GitHub events/repos can be a few hundred KB).
 MAX_JSON_BYTES = 4 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECT_HOPS = 3
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
 _INTERNAL_EXACT_HOSTS = frozenset({"localhost", "metadata.google.internal", "instance-data"})
 _INTERNAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _PINNED_HOST_IPS: contextvars.ContextVar[dict[str, tuple[str, ...]] | None] = (
@@ -203,12 +202,7 @@ def validate_proxy_url(raw: str | None) -> str | None:
     text = str(raw).strip()
     if not text:
         return None
-    parsed = urlsplit(text)
-    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES or not parsed.hostname:
-        raise ValueError(
-            f"Unsupported proxy URL {scrub_proxy_credentials(text)!r}; "
-            f"allowed schemes: {sorted(ALLOWED_PROXY_SCHEMES)}"
-        )
+    parsed = validated_endpoint(text, proxy=True)
     if parsed.password:
         register_secret(parsed.password, "PROXY")
     return text
@@ -301,7 +295,7 @@ def extract_host(value: str) -> str:
         return ""
     if "://" in text:
         try:
-            return (urlsplit(text).hostname or "").strip().lower().rstrip(".")
+            return (validated_endpoint(text).hostname or "").strip().lower().rstrip(".")
         except ValueError:
             return ""
     return text.strip().strip("[]").strip().lower().rstrip(".")
@@ -310,7 +304,7 @@ def extract_host(value: str) -> str:
 def origin_of(url: str) -> str:
     """Return ``scheme://netloc`` for an absolute URL (or "")."""
     try:
-        parts = urlsplit(str(url or ""))
+        parts = validated_endpoint(str(url or ""))
     except ValueError:
         return ""
     if not parts.scheme or not parts.netloc:
@@ -354,6 +348,7 @@ async def fetch(client: httpx.AsyncClient, url: str,
                 *, max_bytes: int = MAX_JSON_BYTES) -> FetchResult:
     """Plain bounded GET; redirect policy comes from the client configuration."""
     try:
+        validated_endpoint(url)
         async with client.stream("GET", url) as response:
             body = await read_limited(response, max_bytes)
             return FetchResult(
@@ -363,14 +358,12 @@ async def fetch(client: httpx.AsyncClient, url: str,
                 body=body,
                 truncated=len(body) >= max_bytes,
             )
-    except httpx.TimeoutException as exc:
-        return FetchResult(url=url,
-                           error=scrub_proxy_credentials(f"request timed out: {type(exc).__name__}: {exc}"),
-                           error_code=ErrorCode.TIMEOUT)
-    except httpx.HTTPError as exc:
-        return FetchResult(url=url,
-                           error=scrub_proxy_credentials(f"HTTP request failed: {type(exc).__name__}: {exc}"),
-                           error_code=ErrorCode.SPAWN_ERROR)
+    except httpx.TimeoutException:
+        return FetchResult(error="request timed out", error_code=ErrorCode.TIMEOUT)
+    except (httpx.InvalidURL, ValueError):
+        return FetchResult(error="invalid URL", error_code=ErrorCode.SCOPE_BLOCKED)
+    except (httpx.HTTPError, OSError):
+        return FetchResult(error="HTTP request failed", error_code=ErrorCode.SPAWN_ERROR)
 
 
 async def fetch_safe(client: httpx.AsyncClient, url: str,
@@ -392,49 +385,38 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
     hops: list[str] = []
     proxy_url_val = getattr(client, "_osint_proxy_url", None)
     proxy_active = bool(proxy_url_val)
-    proxy_scheme = (
-        str(getattr(client, "_osint_proxy_scheme", "") or "").lower()
-        or (urlsplit(str(proxy_url_val)).scheme.lower() if proxy_active else "")
-    )
+    proxy_scheme = str(getattr(client, "_osint_proxy_scheme", "") or "").lower()
+    if proxy_active:
+        try:
+            proxy_scheme = validated_endpoint(str(proxy_url_val), proxy=True).scheme
+        except ValueError:
+            return FetchResult(error="invalid proxy URL", error_code=ErrorCode.SCOPE_BLOCKED)
     is_real_transport = False if proxy_active else _ensure_pinned_transport(client)
     for hop in range(max_hops + 1):
         try:
-            scheme = urlsplit(current).scheme.lower()
+            endpoint = validated_endpoint(current)
         except ValueError:
-            scheme = ""
-        if scheme not in _ALLOWED_SCHEMES:
-            return FetchResult(url=current, hops=hops,
-                               error=f"unsupported or unsafe URL scheme: {current!r}",
-                               error_code=ErrorCode.SCOPE_BLOCKED)
-        host = extract_host(current)
-        if not host:
-            return FetchResult(url=current, hops=hops,
-                               error=f"invalid URL: {current!r}",
-                               error_code=ErrorCode.SPAWN_ERROR)
+            return FetchResult(error="invalid or unsafe URL", error_code=ErrorCode.SCOPE_BLOCKED)
+        scheme = endpoint.scheme
+        host = (endpoint.hostname or "").rstrip(".")
         if scope is not None:
-            in_scope, scope_reason = url_in_scope(
-                current, scope, enforce_allowlist=enforce_allowlist,
-            )
+            in_scope, _ = url_in_scope(current, scope, enforce_allowlist=enforce_allowlist)
             if not in_scope:
-                return FetchResult(url=current, hops=hops,
-                                   error=f"scope guard blocked {current!r}: {scope_reason}",
-                                   error_code=ErrorCode.SCOPE_BLOCKED)
+                return FetchResult(error="scope guard blocked URL", error_code=ErrorCode.SCOPE_BLOCKED)
         pinned_ips: list[str] = []
         if validate is assert_safe_host and proxy_scheme == "socks5h":
-            safe, reason = _assert_safe_host_offline(host)
+            safe, _ = _assert_safe_host_offline(host)
         elif validate is assert_safe_host:
-            safe, pinned_ips, reason = await asyncio.to_thread(resolve_safe_ips, host)
+            safe, pinned_ips, _ = await asyncio.to_thread(resolve_safe_ips, host)
         else:
-            safe, reason = await asyncio.to_thread(validate, host)
+            safe, _ = await asyncio.to_thread(validate, host)
             try:
                 ipaddress.ip_address(host.strip("[]"))
                 pinned_ips = [host.strip("[]")]
             except ValueError:
                 pinned_ips = []
         if not safe:
-            return FetchResult(url=current, hops=hops,
-                               error=f"SSRF guard blocked host {host!r}: {reason}",
-                               error_code=ErrorCode.SCOPE_BLOCKED)
+            return FetchResult(error="SSRF guard blocked host", error_code=ErrorCode.SCOPE_BLOCKED)
         pin_key = host.strip().lower().rstrip(".").strip("[]")
         token = None
         stream_kwargs: dict[str, Any] = {}
@@ -453,17 +435,12 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
                     if follow_redirects and status in REDIRECT_STATUSES and location:
                         if hop >= max_hops:
                             return FetchResult(
-                                url=final_url, status_code=status, headers=headers, hops=hops,
+                                status_code=status,
                                 error=f"too many redirects (more than {max_hops})",
                                 error_code=ErrorCode.SPAWN_ERROR,
                             )
                         target = urljoin(final_url, location)
-                        if urlsplit(target).scheme.lower() not in _ALLOWED_SCHEMES:
-                            return FetchResult(
-                                url=final_url, status_code=status, headers=headers, hops=hops,
-                                error=f"refusing non-http redirect to {target!r}",
-                                error_code=ErrorCode.SCOPE_BLOCKED,
-                            )
+                        validated_endpoint(target)
                         hops.append(target)
                         current = target
                         continue
@@ -474,26 +451,15 @@ async def fetch_safe(client: httpx.AsyncClient, url: str,
             finally:
                 if token is not None:
                     _PINNED_HOST_IPS.reset(token)
-        except httpx.TimeoutException as exc:
-            return FetchResult(url=current, hops=hops,
-                               error=scrub_proxy_credentials(f"request timed out: {type(exc).__name__}: {exc}"),
-                               error_code=ErrorCode.TIMEOUT)
-        except (httpx.NetworkError, httpx.ProtocolError, OSError) as exc:
-            return FetchResult(
-                url=current,
-                hops=hops,
-                error=scrub_proxy_credentials(
-                    f"network connection failed: {type(exc).__name__}: {exc}"
-                ),
-                error_code=ErrorCode.NETWORK_ERROR,
-            )
-        except httpx.HTTPError as exc:
-            return FetchResult(url=current, hops=hops,
-                               error=scrub_proxy_credentials(f"HTTP request failed: {type(exc).__name__}: {exc}"),
-                               error_code=ErrorCode.SPAWN_ERROR)
-    return FetchResult(url=current, hops=hops,
-                       error=f"too many redirects (more than {max_hops})",
-                       error_code=ErrorCode.SPAWN_ERROR)
+        except httpx.TimeoutException:
+            return FetchResult(error="request timed out", error_code=ErrorCode.TIMEOUT)
+        except (httpx.InvalidURL, ValueError):
+            return FetchResult(error="invalid URL or redirect", error_code=ErrorCode.SCOPE_BLOCKED)
+        except (httpx.NetworkError, httpx.ProtocolError, OSError):
+            return FetchResult(error="network connection failed", error_code=ErrorCode.NETWORK_ERROR)
+        except httpx.HTTPError:
+            return FetchResult(error="HTTP request failed", error_code=ErrorCode.SPAWN_ERROR)
+    return FetchResult(error="too many redirects", error_code=ErrorCode.SPAWN_ERROR)
 
 
 def decode_json(body: bytes) -> Any:

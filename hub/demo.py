@@ -1088,11 +1088,11 @@ def seed_demo_case(
                 DEMO_TARGET_ID,
                 insight_id="ins_demo_aurora_synthesis",
                 iteration=3,
-                provider="ollama",
-                model="gemma4:e4b",
+                provider="synthetic",
+                model="offline-example",
                 kind="reflection",
                 summary=(
-                    f"[{PROVENANCE_AI_INFERRED}] Advisory synthesis: Elena Vance (evance-sec) "
+                    f"[{PROVENANCE_AI_INFERRED}] Synthetic offline example. Elena Vance (evance-sec) "
                     "shares operational cadence and avatar perceptual hash (a8f3c19e4b2d7055) "
                     "with Aurora Meridian infrastructure (git.aurora-meridian.example / AS64501); "
                     "secondary handle aurora-ops remains a HYPOTHESIS pending commit-log "

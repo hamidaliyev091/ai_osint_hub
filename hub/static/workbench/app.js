@@ -2964,6 +2964,11 @@
     feedback.setAttribute("role", "alert");
     function submit(button, path, body) {
       if (!button.isConnected || button.disabled) { return; }
+      var revision = reviewData && reviewData.snapshot && reviewData.snapshot.decisions_revision;
+      if (path.indexOf("/review/exclusions") === 0 && Number.isInteger(revision)) {
+        if (body) { body.expected_revision = revision; }
+        else { path += "?expected_revision=" + revision; }
+      }
       loadReview(id, { button: button, path: path, body: body, feedback: feedback });
     }
     if (conflict.excluded || exclusion) {
@@ -3840,10 +3845,15 @@
 
   async function submitDelivery(prepare) {
     if (!deliverySnapshot || state.authLocked || byId(prepare ? "delivery-prepare" : "delivery-approve").disabled) { return; }
+    if (prepare && byId("delivery-allow-draft").checked && byId("delivery-sign").checked) {
+      deliveryNotice("Draft deliveries cannot be signed.");
+      return;
+    }
     var seq = ++deliverySeq;
     var profile = deliveryProfile();
     var body = {
       expected_snapshot_fingerprint: deliverySnapshot.snapshot_fingerprint,
+      expected_revision: deliverySnapshot.decisions_revision,
       audience: byId("delivery-audience").value
     };
     if (prepare) {
@@ -3940,7 +3950,7 @@
     clearVerification();
     var signer = result.receipt_issued
       ? "Signed package · " + result.signer_key_id + " · " + result.trust_status
-      : (result.draft ? "Unsigned draft" : "Unsigned package") + " · No receipt issued";
+      : (result.draft ? "Unsigned draft" : "Unsigned package · Approved") + " · No receipt issued";
     setText("delivery-signer-status", signer);
     setText("package-summary", signer + " · " + result.delivery_id);
     setText("package-limits", result.limitation_statement);

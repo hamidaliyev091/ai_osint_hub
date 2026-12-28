@@ -231,7 +231,7 @@ def test_provider_timeout_unreachable_and_error_redaction():
         raise httpx.ReadTimeout("timed out", request=request)
 
     def conn_error_handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(f"failed with {secret}", request=request)
+        raise httpx.ConnectError(f"failed with {secret} ?key=unregistered-marker", request=request)
 
     cfg = AIConfig(enabled=True, provider=AIProviderKind.DEEPSEEK, deepseek_api_key=secret)
 
@@ -257,7 +257,7 @@ def test_provider_timeout_unreachable_and_error_redaction():
     assert res_conn.ok is False
     assert res_conn.status == "unavailable"
     assert secret not in res_conn.error
-    assert "[REDACTED:" in res_conn.error
+    assert res_conn.error == "AI endpoint unreachable"
 
 
 def test_probe_local_endpoints_sync_mock():

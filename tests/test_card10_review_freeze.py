@@ -565,6 +565,15 @@ def test_review_rest_routes_and_ordering(tmp_path: Path) -> None:
     )
     assert r_ex.status_code == 200
     fp_excl = r_ex.json()["snapshot"]["snapshot_fingerprint"]
+    assert r_ex.json()["snapshot"]["decisions_revision"] == 1
+    base = f"/api/investigations/{DEMO_TARGET_ID}/review"
+    assert client.delete(f"{base}/exclusions/{con_id}?expected_revision=0").status_code == 409
+    assert client.post(f"{base}/exclusions", json={
+        "contradiction_id": con_id, "reason": "stale", "expected_revision": 0,
+    }).status_code == 409
+    assert client.post(f"{base}/approve", json={
+        "expected_snapshot_fingerprint": fp_excl, "expected_revision": 0,
+    }).status_code == 409
 
     # Stale approve -> 409
     assert client.post(
@@ -588,3 +597,101 @@ def test_review_rest_routes_and_ordering(tmp_path: Path) -> None:
     # Unknown case / exclusion -> 404
     assert client.get("/api/investigations/missing_case/review").status_code == 404
     assert client.delete(f"/api/investigations/{DEMO_TARGET_ID}/review/exclusions/con_missing").status_code == 404
+
+
+def _race_review(root, cid, fp, action, ready, results):
+    ready.wait(timeout=20)
+    try:
+        if action == "approve":
+            review.approve_review_snapshot(
+                root, DEMO_TARGET_ID, expected_snapshot_fingerprint=fp, expected_revision=1
+            )
+        else:
+            review.clear_conflict_exclusion(root, DEMO_TARGET_ID, cid, expected_revision=1)
+        results.put(action)
+    except review.StaleSnapshotError:
+        results.put("stale")
+
+
+def test_two_processes_cannot_resurrect_exclusions(tmp_path):
+    import multiprocessing
+
+    _, root, case = _seed_aurora(tmp_path)
+    snap = review.case_review(root, DEMO_TARGET_ID)["snapshot"]
+    cid = snap["conflict_dispositions"][0]["contradiction_id"]
+    snap = review.exclude_conflict(root, DEMO_TARGET_ID, cid, reason="hold", expected_revision=0)["snapshot"]
+    ctx = multiprocessing.get_context("spawn")
+    barrier, results = ctx.Barrier(2), ctx.Queue()
+    workers = [
+        ctx.Process(target=_race_review, args=(root, cid, snap["snapshot_fingerprint"], action, barrier, results))
+        for action in ("clear", "approve")
+    ]
+    for process in workers:
+        process.start()
+    for process in workers:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+    outcomes = {results.get(timeout=5), results.get(timeout=5)}
+    assert "stale" in outcomes
+    decisions, _ = review.load_review_decisions(case, strict=True)
+    assert decisions["revision"] == 2
+    assert bool(decisions["exclusions"]) == ("approve" in outcomes)
+    if "approve" in outcomes:
+        review.clear_conflict_exclusion(root, DEMO_TARGET_ID, cid, expected_revision=2)
+    final = review.case_review(root, DEMO_TARGET_ID)["snapshot"]
+    assert not final["approved"] and not final["excluded_conflicts"]
+
+
+def test_sidecar_legacy_timeout_and_failed_replace(tmp_path, monkeypatch):
+    from hub.security.file_lock import file_lock, LockTimeout
+
+    _, root = _make_service(tmp_path)
+    case = _make_minimal_case(root, "legacy")
+    path = case / review.REVIEW_DECISIONS_FILENAME
+    payload = review._default_decisions()
+    payload.pop("revision")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    original = path.read_bytes()
+    snap = review.case_review(root, "legacy")["snapshot"]
+    assert snap["decisions_revision"] == 0 and path.read_bytes() == original
+    assert not path.with_name(path.name + ".lock").exists()
+    with file_lock(path), pytest.raises(LockTimeout), file_lock(path, timeout=0):
+        pytest.fail("A second writer entered the lock")
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("replace failed")
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="replace failed"):
+            review.approve_review_snapshot(root, "legacy", expected_snapshot_fingerprint=snap["snapshot_fingerprint"])
+    assert path.read_bytes() == original and not list(case.glob(".review_decisions.json.tmp.*"))
+    result = review.approve_review_snapshot(
+        root, "legacy", expected_snapshot_fingerprint=snap["snapshot_fingerprint"], expected_revision=0
+    )
+    assert result["snapshot"]["approved"]
+    assert result["snapshot"]["decisions_revision"] == 1
+    assert result["snapshot"]["snapshot_fingerprint"] == snap["snapshot_fingerprint"]
+    assert review.load_review_decisions(case, strict=True)[0]["revision"] == 1
+
+
+def test_prior_review_policy_requires_fresh_approval(tmp_path, monkeypatch):
+    _, root = _make_service(tmp_path)
+    _make_minimal_case(root, "upgrade")
+    current_hash = review._sha256_canonical
+
+    def previous_hash(data):
+        if isinstance(data, dict) and data.get("v") == "review-snapshot/2":
+            data = {**data, "v": "review-snapshot/1"}
+        return current_hash(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "_sha256_canonical", previous_hash)
+        old = review.case_review(root, "upgrade")["snapshot"]
+        review.approve_review_snapshot(root, "upgrade", expected_snapshot_fingerprint=old["snapshot_fingerprint"])
+    current = review.case_review(root, "upgrade")["snapshot"]
+    assert current["review_state"] == "review_changes"
+    with pytest.raises(review.StaleSnapshotError):
+        review.freeze_case_for_delivery(root, "upgrade")
+    approved = review.approve_review_snapshot(
+        root, "upgrade", expected_revision=1, expected_snapshot_fingerprint=current["snapshot_fingerprint"]
+    )
+    assert approved["snapshot"]["approved"]

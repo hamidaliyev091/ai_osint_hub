@@ -7,7 +7,7 @@ import re
 
 from hub.erkg.resolution import normalize_domain
 from hub.models import EdgeType, EntityType
-from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
+from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate, source_labels
 
 __all__ = ["parse"]
 PARSER_VERSION = "2.2.0"
@@ -36,6 +36,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             continue
         host = ""
         source = ""
+        sources: list[str] = []
         input_domain = root_domain
         if raw_line.startswith("{"):
             try:
@@ -46,9 +47,8 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
             if not isinstance(obj, dict):
                 continue
             host = normalize_domain(str(obj.get("host") or obj.get("subdomain") or ""))
-            source = str(obj.get("source") or "").strip()
-            if not source and isinstance(obj.get("sources"), list) and obj["sources"]:
-                source = str(obj["sources"][0] or "").strip()
+            sources = source_labels(obj)
+            source = sources[0] if len(sources) == 1 else ""
             if obj.get("input"):
                 input_domain = normalize_domain(str(obj.get("input")))
         else:
@@ -63,6 +63,8 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
         is_root = bool(input_domain and host == input_domain)
         etype = EntityType.DOMAIN if is_root else EntityType.SUBDOMAIN
         meta = {"source": source} if source else {}
+        if sources:
+            meta["sources"] = sources
         if input_domain:
             meta["root_domain"] = input_domain
         evidence = f"subfinder: {host}" + (f" (source={source})" if source else "")

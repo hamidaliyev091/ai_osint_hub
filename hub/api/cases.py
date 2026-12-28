@@ -675,6 +675,7 @@ def build_cases_router(
         result = svc.exclude_conflict(
             target_id,
             payload.contradiction_id,
+            expected_revision=payload.expected_revision,
             reason=payload.reason,
         )
         if isinstance(result, dict) and result.get("status") == "error":
@@ -687,8 +688,9 @@ def build_cases_router(
     def delete_conflict_exclusion_route(
         target_id: str,
         contradiction_id: str,
+        expected_revision: Optional[int] = None,
     ) -> Any:
-        result = svc.clear_conflict_exclusion(target_id, contradiction_id)
+        result = svc.clear_conflict_exclusion(target_id, contradiction_id, expected_revision=expected_revision)
         if isinstance(result, dict) and result.get("status") == "error":
             status_code = int(result.get("http_status") or 400)
             message = "; ".join(str(err) for err in result.get("errors", []))
@@ -703,6 +705,7 @@ def build_cases_router(
         result = svc.approve_review_snapshot(
             target_id,
             expected_snapshot_fingerprint=payload.expected_snapshot_fingerprint,
+            expected_revision=payload.expected_revision,
             audience=payload.audience,
             redaction_profile=payload.redaction_profile,
         )

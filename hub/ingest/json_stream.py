@@ -42,6 +42,13 @@ class StreamStats:
     oversized_lines_skipped: int = 0
     warnings: list[str] = field(default_factory=list)
 
+    def reject_field(self, name: str) -> None:
+        """Count every skipped record, but report each shape error only once."""
+        self.malformed_lines += 1
+        message = f"Skipped record with invalid {name} type"
+        if message not in self.warnings:
+            self.warnings.append(message)
+
 
 def check_json_depth(data: str | bytes, *, max_depth: int = MAX_JSON_DEPTH) -> None:
     """O(n) string-aware bracket-depth pre-scanner run before ``json.loads``."""

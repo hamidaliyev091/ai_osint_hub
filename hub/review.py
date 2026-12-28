@@ -19,7 +19,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import uuid
+from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -43,7 +43,9 @@ from hub.models import (
     EvidenceArtifact,
     utc_now,
 )
+from hub.privacy import ExportRedaction
 from hub.reporting import is_visible_finding_claim, write_report
+from hub.security.file_lock import LockTimeout, atomic_write, file_lock
 from hub.security.redaction import scrub_proxy_credentials
 
 REVIEW_DECISIONS_FILENAME = "review_decisions.json"
@@ -213,6 +215,7 @@ class ReviewSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_id: str
+    decisions_revision: int = 0
     case_revision_fingerprint: str
     snapshot_fingerprint: str
     generated_at: str
@@ -294,6 +297,7 @@ def _sha256_bytes(data: bytes) -> str:
 def _default_decisions() -> dict[str, Any]:
     return {
         "version": REVIEW_DECISIONS_VERSION,
+        "revision": 0,
         "updated_at": None,
         "audience": "client_redacted",
         "redaction_profile": RedactionProfile().model_dump(mode="json"),
@@ -335,10 +339,35 @@ def _write_decisions_atomic(case_dir: Path, payload: dict[str, Any]) -> None:
     target = _decisions_path(case_dir)
     if target.is_symlink():
         raise ReviewDecisionsError("review_decisions.json must not be a symlink")
-    data = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    tmp = case_dir / f".{REVIEW_DECISIONS_FILENAME}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    tmp.write_bytes(data)
-    os.replace(tmp, target)
+    current, _ = load_review_decisions(case_dir, strict=True)
+    if current["revision"] != payload["revision"]:
+        raise StaleSnapshotError("Review decisions changed. Reload the review.")
+    updated = dict(payload, revision=current["revision"] + 1)
+    data = json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    atomic_write(target, data)
+
+
+def _locked_review(operation):
+    """One lock owner per mutation or delivery, including the final publication."""
+    @wraps(operation)
+    def locked(inv_root, target_id, *args, **kwargs):
+        if not kwargs.get("strict", True) and kwargs.get("sign_key") is not None:
+            raise ReviewError("Draft deliveries cannot be signed")
+        case_dir = _safe_case_dir(inv_root, target_id)
+        if not (case_dir / "erkg.sqlite3").is_file():
+            raise ReviewNotFoundError(f"investigation not found: {target_id}")
+        try:
+            with file_lock(_decisions_path(case_dir)):
+                expected = kwargs.get("expected_revision")
+                if expected is not None:
+                    current, _ = load_review_decisions(case_dir, strict=True)
+                    if type(expected) is not int or expected != current["revision"]:
+                        raise StaleSnapshotError("Review decisions changed. Reload the review.")
+                return operation(inv_root, target_id, *args, **kwargs)
+        except LockTimeout:
+            raise StaleSnapshotError("Review is busy. Reload and retry.") from None
+
+    return locked
 
 
 def load_review_decisions(
@@ -400,7 +429,11 @@ def load_review_decisions(
                     else {}
                 ),
             }
+        revision = raw.get("revision", 0)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("revision must be a non-negative integer")
         normalized = {
+            "revision": revision,
             "version": str(raw.get("version") or REVIEW_DECISIONS_VERSION),
             "updated_at": str(raw.get("updated_at") or "") or None,
             "audience": audience_raw,
@@ -1367,7 +1400,7 @@ def _compute_review_snapshot(
         "assessment_policy_version": ASSESSMENT_POLICY_VERSION,
     })
     snapshot_fingerprint = _sha256_canonical({
-        "v": "review-snapshot/1",
+        "v": "review-snapshot/2",
         "case_revision_fingerprint": case_revision_fingerprint,
         "included_claim_revisions": included_claim_revisions,
         "exclusions_hash": exclusions_hash,
@@ -1449,7 +1482,11 @@ def _compute_review_snapshot(
         "assessment_policy_version": ASSESSMENT_POLICY_VERSION,
     }
     stale_reasons: list[str] = []
-    if approved_fp and approved_fp != snapshot_fingerprint:
+    profile_matches = bool(
+        approval and approval["audience"] == audience
+        and approval["redaction_profile"] == profile.model_dump(mode="json")
+    )
+    if approved_fp and (approved_fp != snapshot_fingerprint or not profile_matches):
         stale_reasons = _compute_stale_reasons(approved_components, current_components)
 
     if integrity_issues:
@@ -1458,7 +1495,7 @@ def _compute_review_snapshot(
         review_state = "in_progress"
     elif open_non_excluded:
         review_state = "needs_review"
-    elif approved_fp and approved_fp != snapshot_fingerprint:
+    elif approved_fp and (approved_fp != snapshot_fingerprint or not profile_matches):
         review_state = "review_changes"
     elif approved_fp and approved_fp == snapshot_fingerprint:
         review_state = "ready_to_prepare"
@@ -1469,6 +1506,7 @@ def _compute_review_snapshot(
 
     snapshot = ReviewSnapshot(
         target_id=target_id,
+        decisions_revision=decisions["revision"],
         case_revision_fingerprint=case_revision_fingerprint,
         snapshot_fingerprint=snapshot_fingerprint,
         generated_at=generated_at,
@@ -1612,12 +1650,14 @@ def case_review(
     }
 
 
+@_locked_review
 def exclude_conflict(
     inv_root: Path,
     target_id: str,
     contradiction_id: str,
     *,
     reason: str,
+    expected_revision: Optional[int] = None,
 ) -> dict[str, Any]:
     """Record a reporting-only exclusion covering both claims of an open contradiction."""
     case_dir = _safe_case_dir(inv_root, target_id)
@@ -1655,10 +1695,13 @@ def exclude_conflict(
     }
 
 
+@_locked_review
 def clear_conflict_exclusion(
     inv_root: Path,
     target_id: str,
     contradiction_id: str,
+    *,
+    expected_revision: Optional[int] = None,
 ) -> dict[str, Any]:
     """Remove a reporting exclusion without altering ERKG claims or adjudication."""
     case_dir = _safe_case_dir(inv_root, target_id)
@@ -1798,6 +1841,7 @@ def _current_components_for_approval(case_dir: Path, target_id: str, snap: Revie
     }
 
 
+@_locked_review
 def approve_review_snapshot(
     inv_root: Path,
     target_id: str,
@@ -1805,6 +1849,7 @@ def approve_review_snapshot(
     expected_snapshot_fingerprint: str,
     audience: Optional[Audience] = None,
     redaction_profile: Optional[RedactionProfile | dict[str, Any]] = None,
+    expected_revision: Optional[int] = None,
 ) -> dict[str, Any]:
     """Record approval for the exact current snapshot fingerprint."""
     case_dir = _safe_case_dir(inv_root, target_id)
@@ -1893,7 +1938,24 @@ def _stage_case_revision(live_case_dir: Path, staged_case_dir: Path) -> None:
         shutil.copyfile(dec_src, _decisions_path(staged_case_dir))
 
 
-def freeze_case_for_delivery(
+def _check_release(case_dir: Path, snapshot: ReviewSnapshot, *, strict: bool) -> None:
+    """A case writer outside the review lock may have advanced the SQLite case."""
+    current, _, _ = _compute_review_snapshot(
+        case_dir,
+        snapshot.target_id,
+        audience_override=snapshot.audience,
+        redaction_override=snapshot.redaction_profile,
+        include_claim_details=False,
+    )
+    if (
+        current.snapshot_fingerprint != snapshot.snapshot_fingerprint
+        or current.decisions_revision != snapshot.decisions_revision
+        or (strict and not (current.approved and snapshot.approved))
+    ):
+        raise StaleSnapshotError("Case or approval changed during delivery. Reload the review.")
+
+
+def _freeze_case_for_delivery(
     inv_root: Path,
     target_id: str,
     *,
@@ -1911,6 +1973,7 @@ def freeze_case_for_delivery(
     roe_trusted_pubkeys: Any = None,
     delivery_id: Optional[str] = None,
     opaque_filenames: bool = False,
+    expected_revision: Optional[int] = None,
 ) -> dict[str, Any]:
     """Freeze one SQLite + file revision and generate report + optional archive from it."""
     case_dir = _safe_case_dir(inv_root, target_id)
@@ -1939,7 +2002,7 @@ def freeze_case_for_delivery(
     if strict:
         if live_snap.review_state in {"check_case", "in_progress", "needs_review"}:
             raise FreezeBlockedError(f"cannot freeze case in state '{live_snap.review_state}'")
-        if live_snap.review_state != "ready_to_prepare":
+        if not live_snap.approved:
             raise StaleSnapshotError(
                 f"current selection is not approved (review_state='{live_snap.review_state}')"
             )
@@ -1960,7 +2023,11 @@ def freeze_case_for_delivery(
             include_claim_details=False,
             path_remap_root=case_dir,
         )
-        if staged_snap.snapshot_fingerprint != live_snap.snapshot_fingerprint:
+        if (
+            staged_snap.snapshot_fingerprint != live_snap.snapshot_fingerprint
+            or staged_snap.decisions_revision != live_snap.decisions_revision
+            or (strict and not staged_snap.approved)
+        ):
             raise StaleSnapshotError(
                 "case changed during freeze staging; aborting to avoid split report/archive"
             )
@@ -1972,6 +2039,7 @@ def freeze_case_for_delivery(
             if staged_snap.excluded_conflicts
             else None
         )
+        privacy = ExportRedaction()
         frozen_store = ERKGStore(
             staged_case / "erkg.sqlite3",
             investigation_id=target_id,
@@ -1985,6 +2053,8 @@ def freeze_case_for_delivery(
                 generated_at=issued_at,
                 branding=branding,
                 redact_pii=eff_profile.report_redact_pii,
+                _privacy=privacy,
+                delivery_status="approved" if strict else "draft",
                 license_path=license_path,
                 license_pubkey=license_pubkey,
                 excluded_conflicts=excl_payload,
@@ -2028,11 +2098,13 @@ def freeze_case_for_delivery(
         if eff_profile.include_archive:
             from hub.bundle import export_case_bundle, verify_case_bundle
 
+            _check_release(case_dir, staged_snap, strict=strict)
             archive_bytes, archive_manifest = export_case_bundle(
                 None,
                 target_id,
                 investigations_dir=staged_root,
                 redact_pii=eff_profile.archive_redact_pii,
+                _privacy=privacy,
                 keep_stripped_media=eff_profile.keep_stripped_media,
                 sign_key=sign_key,
                 signer_key_id=signer_key_id,
@@ -2060,6 +2132,7 @@ def freeze_case_for_delivery(
                 "bundle_verification": vrep.model_dump(mode="json"),
             }
 
+        _check_release(case_dir, staged_snap, strict=strict)
         _, staged_claim_details, _ = _compute_review_snapshot(
             staged_case,
             target_id,
@@ -2109,6 +2182,10 @@ def freeze_case_for_delivery(
         "truncated_artifact_count": staged_truncated_count,
         "excluded_conflict_count": staged_excluded_conflict_count,
     }
+
+
+# Receipt preparation already owns the same lock when calling the inner function.
+freeze_case_for_delivery = _locked_review(_freeze_case_for_delivery)
 
 
 __all__ = [

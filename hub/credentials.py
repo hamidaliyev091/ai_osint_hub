@@ -33,7 +33,7 @@ from hub.security.redaction import (
     redact,
     register_secret,
 )
-from hub.security.vault import VaultError, read_encrypted_json, write_encrypted_json
+from hub.security.vault import read_encrypted_json, write_encrypted_json
 
 # ── status constants ────────────────────────────────────────────────────
 CONFIGURED = "CONFIGURED"
@@ -198,14 +198,7 @@ def _harvester_sync_enabled() -> bool:
 
 def _read_vault() -> dict[str, dict[str, str]]:
     path = vault_path()
-    if not path.is_file():
-        return {}
-    try:
-        raw = read_encrypted_json(path, purpose="credentials", home_dir=path.parent)
-    except VaultError:
-        raise
-    except (OSError, ValueError):
-        return {}
+    raw = read_encrypted_json(path, purpose="credentials", home_dir=path.parent)
     providers = raw.get("providers") if isinstance(raw, dict) else None
     result: dict[str, dict[str, str]] = {}
     if isinstance(providers, dict):

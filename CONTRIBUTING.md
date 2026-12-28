@@ -34,14 +34,21 @@ python -m pip install -e ".[dev]"
 
 ## Running Tests & Verification
 
+The `.[dev]` extra runs the offline core suite. Tests that render DOCX or PDF
+load their optional libraries only when those checks run. To include the
+renderer checks used in CI, run `python -m pip install -e ".[dev,ee]"` in
+the active virtual environment. The core wheel excludes the commercial package.
+
+Run `python -m pytest --collect-only -q` to check discovery after installation.
+
 The default pytest suite is **100% deterministic and offline** (live-network tests are gated behind `AI_OSINT_HUB_LIVE=1`):
 
 ```bash
-# Full offline suite
+# Offline suite for the installed extras
 python -m pytest -q --tb=short
 
 # Focused module tests
-python -m pytest tests/test_security.py tests/test_erkg.py -q
+python -m pytest tests/test_security.py tests/test_reporting.py -q
 python -m pytest tests/test_v2_release.py -q
 
 # Lint and frontend JS syntax check

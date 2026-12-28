@@ -11,14 +11,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-import docx
 from pypdf import PdfReader
 import pytest
-from reportlab.lib.styles import getSampleStyleSheet
 
 from ee import licensing
 from ee.reporting import branding as ee_branding
-from ee.reporting import render_docx, render_pdf
 from hub.erkg.resolution import normalize_organization, normalize_person
 from hub.ingest.pipeline import UnsupportedFormatError
 from hub.ingest.store import default_ledger_path
@@ -224,6 +221,11 @@ def test_lf20_ee_section4_objects_and_pdf_wrapping(tmp_path: Path, monkeypatch: 
     assert any("2026-12-10T23:10:13+00:00" in c["object"] for c in claims)
 
     # Check PDF smart break hints preserve timestamps and split 64-char hashes + colon attrs
+    docx = pytest.importorskip("docx")
+    pytest.importorskip("reportlab")
+    from reportlab.lib.styles import getSampleStyleSheet
+
+    from ee.reporting import render_docx, render_pdf
     from ee.reporting.pdf import _format_cell_paragraph
 
     cell_style = getSampleStyleSheet()["Normal"]

@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from hub.api.deps import (
     MAX_BUNDLE_JSON_BYTES,
@@ -41,6 +41,7 @@ class _DeliveryPrepareRequest(BaseModel):
     archive_redact_pii: StrictBool = True
     keep_stripped_media: StrictBool = False
     expected_snapshot_fingerprint: Optional[str] = None
+    expected_revision: Optional[int] = Field(None, ge=0, strict=True)
     allow_draft: StrictBool = False
     sign: StrictBool = False
     trusted_pubkey: Optional[str | list[str]] = None
@@ -406,6 +407,8 @@ def build_bundles_router(svc: InvestigationService) -> APIRouter:
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"invalid delivery prepare request: {exc}")
 
+        if req.sign and req.allow_draft:
+            raise HTTPException(status_code=400, detail="Draft deliveries cannot be signed")
         inline_trusted = _parse_inline_http_pubkeys(req.trusted_pubkey, field_name="trusted_pubkey")
         effective_roe_pins = _resolve_http_roe_pubkeys(req.roe_trusted_pubkeys)
 
@@ -444,6 +447,7 @@ def build_bundles_router(svc: InvestigationService) -> APIRouter:
                 archive_redact_pii=bool(req.archive_redact_pii),
                 keep_stripped_media=bool(req.keep_stripped_media),
                 expected_snapshot_fingerprint=req.expected_snapshot_fingerprint,
+                expected_revision=req.expected_revision,
                 strict=not bool(req.allow_draft),
                 sign_key=sign_key_path,
                 trusted_pubkey=inline_trusted or None,
@@ -481,6 +485,7 @@ def build_bundles_router(svc: InvestigationService) -> APIRouter:
                     "status": result["status"],
                     "delivery_id": result["delivery_id"],
                     "draft": result["draft"],
+                    "delivery_status": result["delivery_status"],
                     "receipt_issued": result["receipt_issued"],
                     "trust_status": result["trust_status"],
                     "signer_key_id": result["signer_key_id"],

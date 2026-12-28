@@ -542,11 +542,13 @@ class InvestigationService:
         contradiction_id: str,
         *,
         reason: str,
+        expected_revision: Optional[int] = None,
     ) -> dict[str, Any]:
         """Record a reporting-only exclusion covering both claims of an open conflict."""
         from hub.review import (
             ReviewError,
             ReviewNotFoundError,
+            StaleSnapshotError,
             exclude_conflict as _exclude_conflict,
         )
 
@@ -555,10 +557,13 @@ class InvestigationService:
                 self.engine().state_root(),
                 target_id,
                 contradiction_id,
+                expected_revision=expected_revision,
                 reason=reason,
             )
         except ReviewNotFoundError as exc:
             return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except StaleSnapshotError as exc:
+            return {"status": "error", "http_status": 409, "errors": [str(exc)]}
         except (ReviewError, ValueError) as exc:
             return {"status": "error", "http_status": 400, "errors": [str(exc)]}
 
@@ -566,11 +571,14 @@ class InvestigationService:
         self,
         target_id: str,
         contradiction_id: str,
+        *,
+        expected_revision: Optional[int] = None,
     ) -> dict[str, Any]:
         """Remove a reporting-only exclusion without mutating ERKG state."""
         from hub.review import (
             ReviewError,
             ReviewNotFoundError,
+            StaleSnapshotError,
             clear_conflict_exclusion as _clear_conflict_exclusion,
         )
 
@@ -579,9 +587,12 @@ class InvestigationService:
                 self.engine().state_root(),
                 target_id,
                 contradiction_id,
+                expected_revision=expected_revision,
             )
         except ReviewNotFoundError as exc:
             return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except StaleSnapshotError as exc:
+            return {"status": "error", "http_status": 409, "errors": [str(exc)]}
         except (ReviewError, ValueError) as exc:
             return {"status": "error", "http_status": 400, "errors": [str(exc)]}
 
@@ -589,6 +600,7 @@ class InvestigationService:
         self,
         target_id: str,
         *,
+        expected_revision: Optional[int] = None,
         expected_snapshot_fingerprint: str,
         audience: Optional[str] = None,
         redaction_profile: Optional[dict[str, Any]] = None,
@@ -606,6 +618,7 @@ class InvestigationService:
             return _approve_review_snapshot(
                 self.engine().state_root(),
                 target_id,
+                expected_revision=expected_revision,
                 expected_snapshot_fingerprint=expected_snapshot_fingerprint,
                 audience=audience,  # type: ignore[arg-type]
                 redaction_profile=redaction_profile,
@@ -622,6 +635,7 @@ class InvestigationService:
         target_id: str,
         *,
         fmt: str = "md",
+        expected_revision: Optional[int] = None,
         expected_snapshot_fingerprint: Optional[str] = None,
         audience: Optional[str] = None,
         redaction_profile: Optional[dict[str, Any]] = None,
@@ -643,6 +657,7 @@ class InvestigationService:
             self.engine().state_root(),
             target_id,
             fmt=fmt,
+            expected_revision=expected_revision,
             expected_snapshot_fingerprint=expected_snapshot_fingerprint,
             audience=audience,  # type: ignore[arg-type]
             redaction_profile=redaction_profile,
@@ -669,6 +684,7 @@ class InvestigationService:
         include_archive: bool = False,
         archive_redact_pii: bool = True,
         keep_stripped_media: bool = False,
+        expected_revision: Optional[int] = None,
         expected_snapshot_fingerprint: Optional[str] = None,
         strict: bool = True,
         sign_key: bytes | str | Path | None = None,
@@ -692,6 +708,7 @@ class InvestigationService:
             include_archive=include_archive,
             archive_redact_pii=archive_redact_pii,
             keep_stripped_media=keep_stripped_media,
+            expected_revision=expected_revision,
             expected_snapshot_fingerprint=expected_snapshot_fingerprint,
             strict=strict,
             sign_key=sign_key,

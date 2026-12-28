@@ -11,14 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from docx import Document
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
 import hub
 from ee.reporting.branding import BrandingConfig, extract_deliverable_sections
-from ee.reporting.docx import render_docx
-from ee.reporting.pdf import render_pdf
 from hub import cli
 from hub.bundle import export_case_bundle, verify_case_bundle
 from hub.erkg.graph import GraphView
@@ -471,6 +468,10 @@ class TestReportingAndDocxPolish:
             for k in ("clue_field", "clue_source", "provenance")
         )
         assert any(claim["predicate"] == "HAS_ATTRIBUTE:http_server" for claim in sections["evidence_claims"])
+
+        Document = pytest.importorskip("docx").Document
+        pytest.importorskip("reportlab")
+        from ee.reporting import render_docx, render_pdf
 
         pdf_bytes = render_pdf(dossier, branding=branding)
         pdf_txt = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(pdf_bytes)).pages)

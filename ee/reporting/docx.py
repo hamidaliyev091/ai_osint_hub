@@ -158,6 +158,8 @@ def render_docx(
     p_title.add_run(cfg.report_title)
 
     redacted_tag = " [PII REDACTED]" if data["redacted"] else ""
+    if data["delivery_status"]:
+        redacted_tag += f" | Delivery status {data['delivery_status'].upper()}"
     doc.add_paragraph(
         f"{cfg.tlp} — Case: {data['target_id']} | Generated: {data['generated_at']}{redacted_tag}"
     )

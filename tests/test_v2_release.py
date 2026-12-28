@@ -254,6 +254,11 @@ class TestSyntheticDemoCase:
             assert all(c.confidence <= 0.35 for c in ai_claims)
             assert len(contradictions) >= 1
             assert len(insights) >= 1
+            assert insights[0]["provider"] == "synthetic"
+            assert insights[0]["model"] == "offline-example"
+            assert "Synthetic offline example" in insights[0]["summary"]
+            assert "ollama" not in json.dumps(insights).lower()
+            assert "gemma4:e4b" not in json.dumps(insights).lower()
             assert len(hypotheses) >= 2
         finally:
             store.close()
@@ -675,3 +680,28 @@ console.log("XSS_CHECK_OK");
                 assert t_meta["ui"]["visibility"] == ["model", "app"]
 
         asyncio.run(_check())
+
+
+@pytest.mark.parametrize("schema", [
+    "CREATE VIEW extra AS SELECT 1",
+    "CREATE TRIGGER extra AFTER UPDATE ON entities BEGIN SELECT 1; END",
+])
+def test_bundle_refuses_non_case_schema_before_import(tmp_path, schema):
+    from hub.bundle import verify_case_bundle
+
+    seed_demo_case(tmp_path)
+    db = tmp_path / "investigations" / DEMO_TARGET_ID / "erkg.sqlite3"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(schema)
+    finally:
+        conn.close()
+    package, _ = export_case_bundle(tmp_path, DEMO_TARGET_ID)
+    verdict = verify_case_bundle(package)
+    assert not verdict.valid and "triggers or views" in " ".join(verdict.errors)
+    original = db.read_bytes()
+    for name in (None, "renamed"):
+        with pytest.raises(ValueError, match="triggers or views"):
+            import_case_bundle(tmp_path, package, new_target_id=name, overwrite=True)
+        assert db.read_bytes() == original
+        assert not (db.parent.parent / "renamed").exists()

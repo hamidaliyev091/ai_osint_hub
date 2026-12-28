@@ -27,6 +27,8 @@ Linux, macOS and Windows.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -38,6 +40,7 @@ if __package__ in (None, ""):
 from mcp.server.fastmcp import FastMCP
 
 from hub.service import InvestigationService
+from hub.tools.visual_harvester import MAX_VISUAL_BYTES
 
 SERVER_NAME = "AI OSINT Hub"
 SERVER_INSTRUCTIONS = (
@@ -64,6 +67,22 @@ def get_service() -> InvestigationService:
 # ════════════════════════════════════════════════════════════════════════
 
 _APP_CALLABLE_META = {"ui": {"visibility": ["model", "app"]}}
+
+
+def _decode_image(encoded: Any) -> bytes:
+    """Reject over-limit input before allocating the decoded bytes."""
+    limit = 4 * ((MAX_VISUAL_BYTES + 2) // 3)
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("missing base64 image data")
+    if len(encoded) > limit:
+        raise ValueError("image exceeds size limit")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("invalid base64 image data") from None
+    if not data or len(data) > MAX_VISUAL_BYTES:
+        raise ValueError("invalid image size")
+    return data
 
 
 @mcp.tool(meta=_APP_CALLABLE_META)
@@ -127,7 +146,7 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         require_signed_roe: Require a cryptographically verified RoE envelope signed by a pinned key.
         trusted_roe_pubkeys: Optional list of pinned Ed25519 public keys (b64 or PEM) for RoE verification.
         include_report: Also return the evidence-cited Markdown dossier.
-        seed_images: Optional list of {filename, data_base64} or local image path entries.
+        seed_images: Up to 10 {filename, data_base64} objects, each at most 5 MiB decoded.
         name/usernames/emails/domains/phones/organizations/locations/urls/ips:
             Optional structured seed clues; merged with free-text extraction and
             initialized into the ERKG with USER_PROVIDED_SEED provenance. Bounded
@@ -137,9 +156,6 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         Investigation result with target_id, status, stop_reason, stats, objectives,
         next_pivots and (optionally) report_md.
     """
-    import base64
-    import binascii
-
     scope: dict[str, Any] = {}
     for scope_key, scope_val in (
         ("allow_domains", allow_domains),
@@ -183,21 +199,24 @@ def investigate(raw_input: str = "", max_iterations: int = 10,
         if value:
             structured[key] = value
     decoded_images: Optional[list[Any]] = None
-    if seed_images:
+    if seed_images is not None:
+        if not isinstance(seed_images, list) or len(seed_images) > 10:
+            return {"status": "error", "errors": ["seed_images must be a list of at most 10 images"]}
         decoded_images = []
-        for idx, item in enumerate(seed_images[:10]):
-            if isinstance(item, dict) and item.get("data_base64"):
-                try:
-                    raw = base64.b64decode(str(item["data_base64"]).strip(), validate=True)
-                except (ValueError, binascii.Error) as exc:
-                    return {"status": "error", "errors": [f"invalid seed_images[{idx}] base64: {exc}"]}
-                decoded_images.append({
-                    "filename": str(item.get("filename") or f"seed_{idx + 1}.png"),
-                    "data": raw,
-                    "source_label": str(item.get("source_label") or "seed_image"),
-                })
-            else:
-                decoded_images.append(item)
+        for idx, item in enumerate(seed_images):
+            if not isinstance(item, dict) or any(
+                field in item and not isinstance(item[field], str) for field in ("filename", "source_label")
+            ):
+                return {"status": "error", "errors": [f"invalid seed_images[{idx}] entry"]}
+            try:
+                raw = _decode_image(item.get("data_base64"))
+            except ValueError as exc:
+                return {"status": "error", "errors": [f"seed_images[{idx}]: {exc}"]}
+            decoded_images.append({
+                "filename": item.get("filename") or f"seed_{idx + 1}.png",
+                "data": raw,
+                "source_label": item.get("source_label") or "seed_image",
+            })
     return _service.investigate(
         raw_input,
         max_iterations=max_iterations,
@@ -395,13 +414,10 @@ def visuals(target_id: str) -> dict[str, Any]:
 def upload_visual(target_id: str, filename: str, data_base64: str,
                   source_label: str = "uploaded") -> dict[str, Any]:
     """Upload and correlate a base64-encoded PNG/JPG/WebP image inside a case."""
-    import base64
-    import binascii
-
     try:
-        raw = base64.b64decode((data_base64 or "").strip(), validate=True)
-    except (ValueError, binascii.Error) as exc:
-        return {"status": "error", "errors": [f"invalid base64 image data: {exc}"]}
+        raw = _decode_image(data_base64)
+    except ValueError as exc:
+        return {"status": "error", "errors": [str(exc)]}
     return _service.upload_visual(target_id, filename, raw, source_label=source_label)
 
 
@@ -468,11 +484,11 @@ def verify_bundle(
             roe_trusted_pubkeys=roe_trusted_pubkeys,
             require_signature=require_signature,
         )
-    except (FileNotFoundError, ValueError, OSError) as exc:
+    except (ValueError, OSError):
         return {
             "valid": False,
             "trust_status": "invalid",
-            "errors": [str(exc)],
+            "errors": ["Unable to read or verify the case bundle"],
             "status": "error",
         }
 

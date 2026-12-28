@@ -234,3 +234,35 @@ class TestWriteReport:
         result = write_report(store, support.DEFAULT_INV, fmt="md")
         assert "_No entities were collected._" in result["content"]
         assert result["dossier"]["summary"]["entity_count"] == 0
+
+
+def test_markdown_table_keeps_snippet_in_one_cell(dossier):
+    _, data = dossier
+    artifact = data["provenance_artifacts"][0]
+    raw = "literal [item](ref) \\| text\r\nand <tag>"
+    artifact["raw_evidence_snippet"] = raw
+    row = next(line for line in render_markdown(data).splitlines() if "literal" in line and "item" in line)
+    assert row.count("|") - row.count(r"\|") == 10
+    assert r"\[item\](ref) \\\| text" in row and r"\<tag\>" in row
+    assert artifact["raw_evidence_snippet"] == raw
+
+
+def test_private_spellings_in_nested_text_and_structured_values():
+    from hub.reporting import redact_dossier_pii
+
+    data = {
+        "entities": [{"type": "person", "value": "Alice Example", "entity_id": "person:0123456789abcdef"}],
+        "other": {"person:0123456789abcdef": [
+            "alice.example ALICE\u00a0EXAMPLE Example, Alice", "alice+one [at] example [dot] org",
+            "+44 (20) 7946 0958", "https://www.gravatar.com/avatar/secret", "@demo-handle",
+            {"location": "Waterloo", "timezone": "America/Toronto", "login": "demo-handle"},
+            "https://github.com/demo-handle", "demo-handle in Waterloo",
+        ]},
+    }
+    redacted = redact_dossier_pii(data)
+    rendered = str(redacted).lower()
+    for term in ("alice", "example", "7946", "gravatar", "demo-handle", "waterloo",
+                 "america/toronto", "github.com", "0123456789abcdef"):
+        assert term not in rendered
+    assert redacted["entities"][0]["entity_id"] in redacted["other"]
+    assert data["entities"][0]["value"] == "Alice Example"

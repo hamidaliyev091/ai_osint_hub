@@ -61,6 +61,8 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                            parser_version=PARSER_VERSION)
 
     query = data.get("query") if isinstance(data.get("query"), dict) else {}
+    provider = _as_text(data.get("source")).lower()
+    origin = provider if provider in {"keys.openpgp.org", "keyserver.ubuntu.com"} else ""
     queried_email = _as_text(query.get("email") or target).lower()
     uids = data.get("uids") if isinstance(data.get("uids"), list) else []
     pubs = data.get("pub") if isinstance(data.get("pub"), list) else []
@@ -88,7 +90,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         entities.append(EntityCandidate(
             type=entity_type, value=value, confidence=confidence,
             metadata=dict(metadata or {}), attributes=dict(attributes or {}),
-            evidence=evidence[:MAX_EVIDENCE],
+            evidence=evidence[:MAX_EVIDENCE], upstream_origin=origin,
         ))
         return True
 
@@ -99,7 +101,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             subject_type=subject_type, subject_value=subject_value,
             predicate=predicate, object_type=object_type,
             object_value=object_value, confidence=confidence,
-            evidence=evidence[:MAX_EVIDENCE],
+            evidence=evidence[:MAX_EVIDENCE], upstream_origin=origin,
         ))
 
     for uid in uids[:MAX_ITEMS]:

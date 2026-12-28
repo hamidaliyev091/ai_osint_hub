@@ -26,7 +26,7 @@ from typing import Any, Optional
 
 from hub.erkg.resolution import split_hostname
 from hub.models import EdgeType, EntityType
-from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate
+from hub.tools.base import EntityCandidate, ParseOutput, RelationCandidate, source_labels
 
 __all__ = ["parse"]
 
@@ -244,7 +244,7 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
         if not name:
             continue
         metadata = {"source": "amass_json"}
-        sources = [str(item) for item in (record.get("sources") or []) if item]
+        sources = source_labels(record)
         origin = sources[0].strip().lower() if len(sources) == 1 else ""
         if sources:
             metadata["sources"] = sources
@@ -268,10 +268,10 @@ def parse(raw_stdout: str, target: str = "") -> ParseOutput:
                 ip_metadata["asn"] = address.get("asn")
             if address.get("cidr"):
                 ip_metadata["cidr"] = address.get("cidr")
-            add_entity(EntityType.IP, ip_value, stripped, 0.80, ip_metadata)
+            add_entity(EntityType.IP, ip_value, stripped, 0.80, ip_metadata, upstream_origin=origin)
             add_relation(host_type, hostname, EdgeType.RESOLVES_TO,
                          EntityType.IP, ip_value, stripped, 0.80,
-                         {"asn": address.get("asn")})
+                         {"asn": address.get("asn")}, upstream_origin=origin)
 
     if not entities:
         return ParseOutput(warnings=["amass: no subdomains or addresses recognised"])
