@@ -806,6 +806,12 @@ def _md_value(value: Any, max_len: int = _MAX_MD_VALUE) -> str:
     return text
 
 
+def _md_cell(value: Any, max_len: int = _MAX_MD_VALUE) -> str:
+    """Keep evidence literal and inside a single Markdown table cell."""
+    text = _md_value(value, max_len)
+    return re.sub(r"([\\|\[\]<>*~])", r"\\\1", text)
+
+
 def _cite(artifact_ids: Iterable[str]) -> str:
     ids = [artifact_id for artifact_id in artifact_ids if artifact_id]
     if not ids:
@@ -835,9 +841,9 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "",
         "| Field | Value |",
         "|---|---|",
-        f"| Target | `{target_id}` |",
+        f"| Target | `{_md_cell(target_id)}` |",
         f"| Run status | **{investigation['status']}** |",
-        f"| Stop reason | `{investigation['stop_reason'] or 'n/a'}` |",
+        f"| Stop reason | `{_md_cell(investigation['stop_reason'] or 'n/a')}` |",
         f"| Generated | {dossier['generated_at']} |",
         f"| Iterations / tool calls | {investigation['iterations']} / "
         f"{investigation['tool_calls']} |",
@@ -847,7 +853,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         f"| Evidence artifacts | {summary['artifact_count']} |",
         f"| Open conflicts | {summary['open_conflict_count']} |",
         f"| Claims in open conflicts | {summary['open_conflict_claim_count']} |",
-        f"| Scope (allowed domains) | {_md_value(scoped_domains)} |",
+        f"| Scope (allowed domains) | {_md_cell(scoped_domains)} |",
         "",
     ]
     if roe_info is not None:
@@ -857,14 +863,14 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             "| Control | Attested Value |",
             "|---|---|",
             "| Attestation Status | SIGNED ROE ATTACHED |",
-            f"| RoE Envelope ID | `{_md_value(roe_info['roe_id'])}` |",
-            f"| Client / Engagement | {_md_value(roe_info['client_name'] or 'n/a')} · `{_md_value(roe_info['engagement_id'])}` |",
-            f"| Approved By | {_md_value(roe_info['approved_by'] or 'n/a')} |",
-            f"| Signer Key ID | `{_md_value(roe_info['signer_key_id'] or 'n/a')}` |",
-            f"| Profile / Cap | `{_md_value(roe_info['profile'])}` (cap: `{_md_value(roe_info['profile_cap'])}`) |",
-            f"| Allowed Domains | `{_md_value(roe_info['allow_domains'])}` |",
-            f"| Valid Window (UTC) | `{_md_value(roe_info['valid_from'] or 'n/a')}` → `{_md_value(roe_info['valid_until'] or 'n/a')}` |",
-            f"| SOW Reference SHA-256 | `{_md_value(roe_info['sow_reference_sha256'] or 'n/a')}` |",
+            f"| RoE Envelope ID | `{_md_cell(roe_info['roe_id'])}` |",
+            f"| Client / Engagement | {_md_cell(roe_info['client_name'] or 'n/a')} · `{_md_cell(roe_info['engagement_id'])}` |",
+            f"| Approved By | {_md_cell(roe_info['approved_by'] or 'n/a')} |",
+            f"| Signer Key ID | `{_md_cell(roe_info['signer_key_id'] or 'n/a')}` |",
+            f"| Profile / Cap | `{_md_cell(roe_info['profile'])}` (cap: `{_md_cell(roe_info['profile_cap'])}`) |",
+            f"| Allowed Domains | `{_md_cell(roe_info['allow_domains'])}` |",
+            f"| Valid Window (UTC) | `{_md_cell(roe_info['valid_from'] or 'n/a')}` → `{_md_cell(roe_info['valid_until'] or 'n/a')}` |",
+            f"| SOW Reference SHA-256 | `{_md_cell(roe_info['sow_reference_sha256'] or 'n/a')}` |",
             "",
         ]
     section_no = 0
@@ -972,8 +978,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             subject = relationship["subject"]
             obj = relationship["object"]
             lines.append(
-                f"| `{_md_value(subject['value'], 60)}` | {relationship['predicate']} | "
-                f"`{_md_value(obj['value'], 60)}` | {relationship['status']} | "
+                f"| `{_md_cell(subject['value'], 60)}` | {_md_cell(relationship['predicate'])} | "
+                f"`{_md_cell(obj['value'], 60)}` | {relationship['status']} | "
                 f"{relationship['confidence']:.2f} | "
                 f"{_cite(relationship['artifact_ids'])} |")
         if len(relationships) > 100:
@@ -1059,7 +1065,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         lines += ["| Tool | Entity | Status | Error code | Artifact |",
                   "|---|---|---|---|---|"]
         for run in gaps["failed_runs"]:
-            lines.append(f"| {run['tool_id']} | `{_md_value(run['entity_id'], 60)}` | "
+            lines.append(f"| {_md_cell(run['tool_id'])} | `{_md_cell(run['entity_id'], 60)}` | "
                          f"{run['status']} | {run['error_code'] or 'n/a'} | "
                          f"{_cite([run['artifact_id']])} |")
     else:
@@ -1103,13 +1109,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                   "|---|---|---|---|---|---|---|---|---|"]
         for artifact in artifacts[:200]:
             lines.append(
-                f"| `{artifact['artifact_id']}` | {artifact['source_tool']} | "
+                f"| `{_md_cell(artifact['artifact_id'])}` | {_md_cell(artifact['source_tool'])} | "
                 f"`{artifact['invocation_params_hash'][:16]}` | "
                 f"{artifact['timestamp_utc']} | "
                 f"`{artifact['raw_output_sha256'][:16]}…` | "
-                f"{artifact['parser_version']} | {artifact['epistemic_status']} | "
+                f"{_md_cell(artifact['parser_version'])} | {artifact['epistemic_status']} | "
                 f"{artifact['confidence']:.2f} | "
-                f"{_md_value(artifact['raw_evidence_snippet'], 100)} |")
+                f"{_md_cell(artifact['raw_evidence_snippet'], 100)} |")
         if len(artifacts) > 200:
             lines.append(f"\n_… {len(artifacts) - 200} more artifacts in JSON dossier._")
     lines.append("")
@@ -1166,13 +1172,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         for vuln in vulnerabilities:
             raw_targets = vuln.get("affected_targets") or []
             if raw_targets:
-                targets = ", ".join(_md_value(t, 60) for t in raw_targets[:5])
+                targets = ", ".join(_md_cell(t, 60) for t in raw_targets[:5])
                 if len(raw_targets) > 5:
                     targets += f" (+{len(raw_targets) - 5} more)"
             else:
-                targets = _md_value(vuln.get("matched_at") or "—", 60)
+                targets = _md_cell(vuln.get("matched_at") or "—", 60)
             lines.append(
-                f"| `{_md_value(vuln.get('value'), 80)}` | {_md_value(vuln.get('severity', 'info'), 20)} "
+                f"| `{_md_cell(vuln.get('value'), 80)}` | {_md_cell(vuln.get('severity', 'info'), 20)} "
                 f"| {vuln.get('status')} | {targets} | {_cite(vuln.get('artifact_ids') or [])} |"
             )
         lines.append("")
@@ -1187,12 +1193,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                 "|---|---|---|---|---|---|",
             ]
             for asset in visual_assets[:50]:
-                gps_txt = _md_value(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 40)
-                sig_txt = _md_value(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 80)
+                gps_txt = _md_cell(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 40)
+                sig_txt = _md_cell(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 80)
                 lines.append(
-                    f"| `{_md_value(asset.get('filename') or asset.get('entity_id'), 60)}` "
+                    f"| `{_md_cell(asset.get('filename') or asset.get('entity_id'), 60)}` "
                     f"| `{str(asset.get('sha256', ''))[:12]}…` "
-                    f"| `{_md_value(asset.get('phash') or '—', 20)}` "
+                    f"| `{_md_cell(asset.get('phash') or '—', 20)}` "
                     f"| {gps_txt} | {sig_txt} | {_cite(asset.get('artifact_ids') or [])} |"
                 )
             if len(visual_assets) > 50:
@@ -1228,9 +1234,9 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         ]
         for cf in correlated:
             lines.append(
-                f"| `{_md_value(cf.get('rule_id'), 40)}` | {_md_value(cf.get('title'), 80)} "
-                f"| {_md_value(cf.get('severity'), 16)} | {float(cf.get('risk_score') or 0.0):.1f} "
-                f"| {cf.get('epistemic_status')} | {_md_value(cf.get('evidence_summary'), 90)} "
+                f"| `{_md_cell(cf.get('rule_id'), 40)}` | {_md_cell(cf.get('title'), 80)} "
+                f"| {_md_cell(cf.get('severity'), 16)} | {float(cf.get('risk_score') or 0.0):.1f} "
+                f"| {cf.get('epistemic_status')} | {_md_cell(cf.get('evidence_summary'), 90)} "
                 f"| {_cite(cf.get('cited_artifact_ids') or [])} |"
             )
         lines.append("")

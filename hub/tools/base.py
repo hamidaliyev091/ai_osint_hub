@@ -256,6 +256,13 @@ def entities_of_types(parse_output: ParseOutput,
     return [e for e in parse_output.entities if e.type in types]
 
 
+def source_labels(record: dict) -> list[str]:
+    """Preserve all reported providers without giving list order evidential weight."""
+    labels = record.get("sources")
+    values = [record.get("source"), *(labels if isinstance(labels, list) else [])]
+    return sorted({v.strip().lower() for v in values if isinstance(v, str) and v.strip()})
+
+
 __all__ = [
     "PARSER_CONTRACT_VERSION",
     "MAX_EVIDENCE_SNIPPET",
@@ -267,4 +274,5 @@ __all__ = [
     "load_parser",
     "entities_of_types",
     "infer_value_type",
+    "source_labels",
 ]

@@ -95,7 +95,7 @@ class TestUpstreamLineageAndSeedFix:
 
             art_sf = support.artifact(store, "subfinder")
             sf_out = subfinder.parse(
-                json.dumps({"host": "api.example.com", "input": "example.com", "source": "crtsh"}),
+                json.dumps({"host": "api.example.com", "input": "example.com", "source": "https://crt.sh/"}),
                 target="example.com",
             )
             ingestor.ingest(
@@ -672,3 +672,26 @@ class TestStage1RemainingHardening:
         ids = set(capabilities.list_tools())
         assert len(ids) == 42
         assert not (ids & {"sherlock", "gobuster", "snscrape"})
+
+
+def test_origin_labels_apply_to_candidates_and_relations():
+    from hub.tools.parsers import amass, asn_bgp_lookup, pgp_keyserver, theharvester
+
+    for parser, key in ((amass, "name"), (subfinder, "host")):
+        for labels in (["urlscan", "crtsh"], ["crtsh", "urlscan"]):
+            parsed = parser.parse(json.dumps({
+                key: "api.example.org", "domain": "example.org", "sources": labels,
+            }), target="example.org")
+            assert parsed.entities and parsed.relations
+            assert parsed.entities[0].metadata["sources"] == ["crtsh", "urlscan"]
+            assert all(not c.upstream_origin for c in parsed.entities + parsed.relations)
+    harvested = theharvester.parse("api.example.org", target="example.org")
+    assert harvested.entities and all(c.upstream_origin == "unattributed" for c in harvested.entities)
+    for parser, provider, data in [
+        (pgp_keyserver, "keyserver.ubuntu.com", {"uids": [{"name": "Alice Example", "email": "alice@example.org"}]}),
+        (asn_bgp_lookup, "ripestat", {"target": "192.0.2.1", "kind": "ip", "found": True, "asns": [64501]}),
+        (asn_bgp_lookup, "bgpview", {"target": "192.0.2.1", "kind": "ip", "found": True, "asns": [64501]}),
+    ]:
+        result = parser.parse(json.dumps(dict(data, source=provider)))
+        assert result.entities and result.relations
+        assert all(item.upstream_origin == provider for item in result.entities + result.relations)

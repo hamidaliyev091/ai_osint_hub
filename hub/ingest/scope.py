@@ -15,7 +15,7 @@ from hub.ingest.models import (
     ScopeRuleType,
     ScopeTargetKind,
 )
-from hub.ingest.normalize import normalize_hostname, normalize_ip, parse_host_port
+from hub.ingest.normalize import normalize_ip, parse_host_port, scope_hostname
 from hub.models import RoEEnvelope, ScopeConfig
 from hub.security.policy import is_third_party_platform_host
 
@@ -64,15 +64,15 @@ def _normalize_url_prefix(raw: str) -> str:
     try:
         parsed = urlsplit(text)
     except ValueError:
-        return text.lower()
+        return ""
     scheme = (parsed.scheme or "http").lower()
-    host = normalize_hostname(parsed.hostname or "")
+    host = scope_hostname(parsed.hostname or "")
     if not host:
-        return text.lower()
+        return ""
     try:
         port = parsed.port
     except ValueError:
-        port = None
+        return ""
     default_port = 80 if scheme == "http" else (443 if scheme == "https" else None)
     formatted_host = f"[{host}]" if ":" in host else host
     netloc = formatted_host if (port is None or port == default_port) else f"{formatted_host}:{port}"
@@ -90,7 +90,7 @@ def _url_matches_prefix(candidate_url: str, prefix: str) -> bool:
         pref = urlsplit(_normalize_url_prefix(prefix))
     except ValueError:
         return False
-    if cand.scheme != pref.scheme or cand.netloc != pref.netloc:
+    if not cand.hostname or not pref.hostname or cand.scheme != pref.scheme or cand.netloc != pref.netloc:
         return False
     pref_path = pref.path or "/"
     cand_path = cand.path or "/"
@@ -145,13 +145,15 @@ class ScopeGate:
                 if norm_ip is not None:
                     (self._allow_ips if is_allow else self._exclude_ips).add(norm_ip)
             elif rule.target_kind == ScopeTargetKind.DOMAIN:
-                dom = normalize_hostname(val.lstrip("*.") if val.startswith("*.") else val)
-                if dom:
-                    (self._allow_domains if is_allow else self._exclude_domains).add(dom)
+                dom = scope_hostname(val.removeprefix("*."))
+                if not dom:
+                    raise ValueError("Invalid domain in scope rule")
+                (self._allow_domains if is_allow else self._exclude_domains).add(dom)
             elif rule.target_kind == ScopeTargetKind.URL_PREFIX:
                 pref = _normalize_url_prefix(val)
-                if pref:
-                    (self._allow_url_prefixes if is_allow else self._exclude_url_prefixes).append(pref)
+                if not pref:
+                    raise ValueError("Invalid URL in scope rule")
+                (self._allow_url_prefixes if is_allow else self._exclude_url_prefixes).append(pref)
 
     @property
     def compiled_rules(self) -> list[ScopeRule]:
@@ -236,7 +238,7 @@ class ScopeGate:
 
     def is_hostname_permitted(self, hostname: str) -> bool:
         """Require an explicit domain allow rule before promoting a hostname."""
-        dom = normalize_hostname(hostname)
+        dom = scope_hostname(hostname)
         if not dom or normalize_ip(dom) is not None:
             return False
         if self._is_excluded(ips=[], domains=[dom], urls=[]):
@@ -252,8 +254,8 @@ class ScopeGate:
             parsed = urlsplit(text)
         except ValueError:
             return False
-        uhost = (parsed.hostname or "").strip().lower()
-        if not uhost:
+        uhost = scope_hostname(parsed.hostname or "")
+        if not uhost or not _normalize_url_prefix(text):
             return False
         ip = normalize_ip(uhost)
         if ip is not None:
@@ -279,6 +281,8 @@ class ScopeGate:
             if self._ip_in_list(ip_val, self._exclude_ips, self._exclude_cidrs):
                 return f"ip {ip_val} matched EXCLUDE rule"
         for dom in domains:
+            if not dom:
+                return "invalid hostname"
             if self._block_private_addresses and dom in _PRIVATE_HOSTNAMES:
                 return f"domain {dom} matched private/loopback address block"
             if self._domain_in_set(dom, self._exclude_domains):
@@ -332,8 +336,8 @@ class ScopeGate:
                 if norm_ip not in ips:
                     ips.append(norm_ip)
                 return
-            dom = normalize_hostname(candidate)
-            if dom and dom not in domains:
+            dom = scope_hostname(candidate)
+            if dom not in domains:
                 domains.append(dom)
 
         if ip:
@@ -351,10 +355,12 @@ class ScopeGate:
                     urls.append(cleaned)
                 try:
                     parsed = urlsplit(cleaned)
-                    if parsed.hostname:
-                        _add_host_or_ip(parsed.hostname)
+                    if not _normalize_url_prefix(cleaned):
+                        domains.append("")
+                    else:
+                        _add_host_or_ip(parsed.hostname or "")
                 except ValueError:
-                    pass
+                    domains.append("")
             else:
                 host_part, _ = parse_host_port(cleaned)
                 if host_part:
@@ -409,7 +415,7 @@ class ScopeGate:
                 hostnames=(),
                 matched_url=matched_url,
             )
-            in_host_norm = normalize_hostname(input_host)
+            in_host_norm = scope_hostname(input_host)
             dest_host = dest_ips[0] if dest_ips else (dest_domains[0] if dest_domains else "")
             if in_host_norm and dest_host and dest_host != in_host_norm:
                 dest_excl = self._is_excluded(ips=dest_ips, domains=dest_domains, urls=dest_urls)
@@ -525,7 +531,7 @@ def _build_scope_rules(
                 _push(rtype, ScopeTargetKind.IP, raw)
             elif "://" in raw:
                 _push(rtype, ScopeTargetKind.URL_PREFIX, raw)
-            elif normalize_hostname(raw):
+            elif scope_hostname(raw):
                 _push(rtype, ScopeTargetKind.DOMAIN, raw)
 
     return rules

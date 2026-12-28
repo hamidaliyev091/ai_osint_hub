@@ -433,3 +433,25 @@ class TestJsonAndScannerParsers:
             dec = policy.check_capability(capabilities.require_tool("nuclei_scan"), {"target": cdn_target}, cdn_scope)
             assert not dec.allowed
             assert dec.rule_reason_code == "THIRD_PARTY_PLATFORM_BLOCKED"
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_bad_severities_skip_only_the_invalid_events(as_array):
+    base = {"template-id": "demo", "matched-at": "https://example.org/"}
+    records = [dict(base, info={"severity": v}) for v in (0, 9, [], {}, True, None)]
+    raw = json.dumps(records) if as_array else "\n".join(map(json.dumps, records))
+    meta, _, _, findings = parse_nuclei_bytes(raw.encode())
+    assert meta.malformed_lines == 5 and len(findings) == 1
+    assert findings[0].severity == Severity.INFO
+    assert sum("severity" in warning for warning in meta.warnings) == 1
+
+
+def test_bbot_bad_resolved_hosts_are_not_iterated():
+    events = [{"type": "DNS_NAME", "data": "example.org", "resolved_hosts": v}
+              for v in (3, "str", {}, ["valid", 5], None, ["192.0.2.1"])]
+    meta, assets, _, _ = parse_bbot_bytes("\n".join(map(json.dumps, events)).encode())
+    assert meta.malformed_lines == 4 and len(assets) == 2
+    assert assets[-1].ip == "192.0.2.1"
+    assert sum("resolved_hosts" in w for w in meta.warnings) == 1
+    empty, *_ = parse_bbot_bytes(json.dumps(events[0]).encode())
+    assert empty.zero_findings_warning and empty.parsed_records == 0

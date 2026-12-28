@@ -1005,6 +1005,12 @@ def _verify_sqlite_integrity(db_path: Path, expected_target_id: str) -> None:
         raise ValueError(f"Invalid SQLite database in bundle: {exc}") from exc
     try:
         conn.execute("PRAGMA trusted_schema = OFF;")
+        # A structurally valid SQLite file can still contain active schema
+        # objects. No supported case schema uses these, even before rename.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view') LIMIT 1"
+        ).fetchone():
+            raise ValueError("Bundle database cannot contain triggers or views")
         rows = conn.execute("PRAGMA integrity_check;").fetchall()
         if not rows or len(rows) != 1 or str(rows[0][0]).lower() != "ok":
             raise ValueError(f"SQLite integrity_check failed: {rows}")

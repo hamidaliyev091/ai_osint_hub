@@ -234,3 +234,14 @@ class TestWriteReport:
         result = write_report(store, support.DEFAULT_INV, fmt="md")
         assert "_No entities were collected._" in result["content"]
         assert result["dossier"]["summary"]["entity_count"] == 0
+
+
+def test_markdown_table_keeps_snippet_in_one_cell(dossier):
+    _, data = dossier
+    artifact = data["provenance_artifacts"][0]
+    raw = "literal [item](ref) \\| text\r\nand <tag>"
+    artifact["raw_evidence_snippet"] = raw
+    row = next(line for line in render_markdown(data).splitlines() if "literal" in line and "item" in line)
+    assert row.count("|") - row.count(r"\|") == 10
+    assert r"\[item\](ref) \\\| text" in row and r"\<tag\>" in row
+    assert artifact["raw_evidence_snippet"] == raw

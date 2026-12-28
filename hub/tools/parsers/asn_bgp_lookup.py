@@ -48,7 +48,9 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
     org = str(data.get("org") or "").strip()
     country = str(data.get("country") or "").strip().upper()
     rir = str(data.get("rir") or "").strip()
-    source = str(data.get("source") or "ripestat").strip()
+    source = str(data.get("source") or "").strip().lower()
+    origin = source if source in {"ripestat", "bgpview"} else ""
+    source = origin or "asn_bgp_lookup"
     found = bool(data.get("found"))
 
     entities: list[EntityCandidate] = []
@@ -64,6 +66,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             attrs["country"] = country
         entities.append(
             EntityCandidate(
+                upstream_origin=origin,
                 type=EntityType.IP,
                 value=tgt,
                 confidence=0.85,
@@ -86,6 +89,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         ev = f"{source}: {asn}" + (f" prefix={prefixes[0]}" if prefixes else "") + (f" org={org}" if org else "")
         entities.append(
             EntityCandidate(
+                upstream_origin=origin,
                 type=EntityType.ASN,
                 value=asn,
                 confidence=0.85,
@@ -97,6 +101,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         if kind == "ip" and tgt:
             relations.append(
                 RelationCandidate(
+                    upstream_origin=origin,
                     subject_type=EntityType.IP,
                     subject_value=tgt,
                     predicate=EdgeType.ASSOCIATED_WITH,
@@ -111,6 +116,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         org_ev = f"{source}: AS holder/organization {org}" + (f" ({rir})" if rir else "")
         entities.append(
             EntityCandidate(
+                upstream_origin=origin,
                 type=EntityType.ORGANIZATION,
                 value=org,
                 confidence=0.80,
@@ -123,6 +129,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
                 asn = f"AS{asn}"
             relations.append(
                 RelationCandidate(
+                    upstream_origin=origin,
                     subject_type=EntityType.ASN,
                     subject_value=asn,
                     predicate=EdgeType.REGISTERED_BY,
@@ -135,6 +142,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         if kind == "ip" and tgt and not asns:
             relations.append(
                 RelationCandidate(
+                    upstream_origin=origin,
                     subject_type=EntityType.IP,
                     subject_value=tgt,
                     predicate=EdgeType.ASSOCIATED_WITH,
@@ -149,6 +157,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         loc_ev = f"{source}: RIR country={country}" + (f" ({rir})" if rir else "")
         entities.append(
             EntityCandidate(
+                upstream_origin=origin,
                 type=EntityType.LOCATION,
                 value=country,
                 confidence=0.75,
@@ -160,6 +169,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
             asn = asns[0] if asns[0].startswith("AS") else f"AS{asns[0]}"
             relations.append(
                 RelationCandidate(
+                    upstream_origin=origin,
                     subject_type=EntityType.ASN,
                     subject_value=asn,
                     predicate=EdgeType.LOCATED_IN,
@@ -172,6 +182,7 @@ def _parse(raw_stdout: str, target: str) -> ParseOutput:
         elif kind == "ip" and tgt:
             relations.append(
                 RelationCandidate(
+                    upstream_origin=origin,
                     subject_type=EntityType.IP,
                     subject_value=tgt,
                     predicate=EdgeType.LOCATED_IN,

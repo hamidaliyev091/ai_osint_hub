@@ -326,6 +326,11 @@ def parse_nuclei_stream(
     )
 
     for event in iterator:
+        info = event.get("info")
+        nested = info.get("severity") if isinstance(info, dict) else None
+        if any(v is not None and not isinstance(v, str) for v in (nested, event.get("severity"))):
+            stats.reject_field("severity")
+            continue
         _process_event(
             event,
             assets_by_key=assets_by_key,

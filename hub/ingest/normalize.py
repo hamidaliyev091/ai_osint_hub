@@ -13,6 +13,7 @@ __all__ = [
     "cpe22_to_23",
     "normalize_ip",
     "normalize_hostname",
+    "scope_hostname",
     "parse_host_port",
     "normalize_url_origin_and_path",
     "normalize_severity",
@@ -118,6 +119,23 @@ def normalize_hostname(raw: Optional[str]) -> str:
     if ip_norm is not None:
         return ip_norm
     return text.rstrip(".").lower()
+
+
+def scope_hostname(raw: str) -> str:
+    """Compare DNS names in their ASCII form without changing stored evidence."""
+    name = normalize_hostname(raw)
+    if not name or normalize_ip(name) is not None:
+        return name
+    try:
+        ascii_name = name.encode("idna").lower()
+        # Encoding alone skips validation of labels already in ASCII.
+        if not re.fullmatch(rb"[a-z0-9_\.-]+", ascii_name):
+            return ""
+        if ascii_name.decode("idna").encode("idna") != ascii_name or len(ascii_name) > 253:
+            return ""
+        return ascii_name.decode("ascii").rstrip(".")
+    except UnicodeError:
+        return ""
 
 
 def parse_host_port(raw: str, default_port: Optional[int] = None) -> tuple[str, Optional[int]]:
