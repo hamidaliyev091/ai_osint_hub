@@ -2,6 +2,20 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.0] - 2026-12-28
+
+First public `v3.0.0` Open-Core release (`Apache-2.0` `hub/` core + commercial `ee/` overlay). All serialized format invariants are preserved: `SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, `PROOFPACK_FORMAT_VERSION = "3.0.0"`, `ASSESSMENT_POLICY_VERSION = "2.0.0"`, and `DELIVERY_RECEIPT_VERSION = "1.0.0"`.
+
+### Highlights
+
+- **Source Independence & Policy v2.0.0:** Canonical upstream aliasing (`crt`/`crt.sh`, `otx`/`alienvault`, etc.) and aggregator guards (`bbot`, `theharvester`, `subfinder`, `amass`) prevent duplicated mirrors or unattributed aggregator hits from inflating claims to `CORROBORATED`. BBOT module lineage is preserved through ingest and case projection.
+- **Human Disagreement Review & Frozen Approval Snapshots:** Contradictory functional claims remain `CONTRADICTED` until an operator explicitly resolves or excludes them in `review_decisions.json`. Deterministic `snapshot_fingerprint` approvals bind entities, claims, artifacts, dispositions, audience, and redaction flags behind cross-platform file-locked sidecars (`hub/security/file_lock.py`).
+- **Offline Ed25519 Delivery Receipts (`v1.0.0`):** Approval-gated detached receipts sign exact byte sizes and SHA-256 digests under opaque `dlv_<16hex>` filenames with zero-DB, zero-`ee/` offline verification (`verify-delivery`), surfacing verified signed approval notes in CLI output.
+- **Per-Export Salted Redaction & Scrubbed Archives:** Redacted exports remap all exported entity/record IDs (`claim`, `con`, `hyp`, `art`, `find`, `ins`, `obj`, `paudit`, `vis`, `vcorr`, `piv`, `entity_id`) and blind pre-redaction digests and `snapshot_fingerprint` across reports, SQLite archives, and audit re-chaining, while scrubbing initial/honorific names, spaced local phones, percent-encoded emails, profile URLs, EXIF identity keys, and reviewer free text. Automated PII redaction is **best-effort and requires human review before external release**.
+- **Workbench UI Redesign, Security Hardening & OSS-Only Parity:** Refreshed Workbench inbox/review/delivery flows with strict CSP and offline Playwright checks, hardened SQLite import/SSRF validation (rejecting non-canonical shorthand/hex/decimal IPv4 literals), adopted IDNA 2008 (`idna>=3.0`, `uts46=True, transitional=False`) so `straße.de` and `strasse.de` remain distinct, and verified OSS-only contributor test parity with zero top-level `ee` imports in `hub/`.
+
+---
+
 ## [3.0.0a4] — 2026-12-27 (Private Candidate)
 
 Private candidate release consolidating external scanner ingestion (`hub/ingest/`), live-fire QA pass 4 (`LF-20`–`LF-28`), and Cards 01–08 epistemic, review, and security hardening while preserving all serialized schema/bundle/dossier constants (`SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, `PROOFPACK_FORMAT_VERSION = "3.0.0"`).

@@ -20,7 +20,7 @@ from ee.licensing import (
     verify_license,
 )
 
-EE_VERSION = "3.0.0a5.dev0"
+EE_VERSION = "3.0.0"
 
 __all__ = [
     "EE_VERSION",
