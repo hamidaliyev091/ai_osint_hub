@@ -325,3 +325,26 @@ def test_scope_idna_domains_and_prefixes_share_one_identity():
     with pytest.raises(ValueError):
         ScopeGate([ScopeRule(rule_type=ScopeRuleType.EXCLUDE, target_kind=ScopeTargetKind.DOMAIN,
                              value="a" * 64 + ".example")])
+
+
+def test_idna2008_strict_scope_keeps_eszett_and_ss_separate():
+    from hub.ingest.normalize import scope_hostname
+    from hub.models import ScopeConfig
+    from hub.security.policy import host_in_scope
+
+    assert scope_hostname("straße.de") == "xn--strae-oqa.de"
+    assert scope_hostname("strasse.de") == "strasse.de"
+    assert scope_hostname("straße.de") != scope_hostname("strasse.de")
+
+    gate = ScopeGate([
+        ScopeRule(rule_type=ScopeRuleType.ALLOW, target_kind=ScopeTargetKind.DOMAIN, value="strasse.de"),
+    ])
+    assert gate.is_hostname_permitted("strasse.de") is True
+    assert gate.is_hostname_permitted("straße.de") is False
+    assert gate.is_hostname_permitted("xn--strae-oqa.de") is False
+    assert gate.evaluate_target("straße.de").allowed is False
+
+    scope = ScopeConfig(allow_domains=["strasse.de"])
+    assert host_in_scope("strasse.de", scope) is True
+    assert host_in_scope("straße.de", scope) is False
+    assert host_in_scope("xn--strae-oqa.de", scope) is False

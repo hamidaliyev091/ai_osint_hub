@@ -632,11 +632,12 @@ class TestSecretsProofPackEpistemicAndDeliverables:
         finally:
             erkg.close()
 
-        # 2) BBOT passive overlap -> CORROBORATED for asset identity & DNS resolution
+        # 2) BBOT passive overlap (module="crt" -> upstream:crt.sh) -> CORROBORATED alongside nmap (tool:nmap)
         bbot_overlap = (
             json.dumps({
                 "type": "DNS_NAME",
                 "data": "app.acme.example",
+                "module": "crt",
                 "resolved_hosts": ["203.0.113.10"],
                 "scope_distance": 0,
             }).encode("utf-8")
@@ -1028,3 +1029,123 @@ class TestParkedLiveFireRegressions:
         assert "syncStatusFromInvestigation" in app_js
         assert "settleCompleted(inv.status, inv.stop_reason)" in app_js
         assert ".pill.terminated" in styles_css
+
+    def test_bbot_crt_double_counting_and_unattributed_aggregator(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from hub.erkg.ingestion import EvidenceIngestor
+        from hub.tools.parsers import crtsh_lookup
+
+        svc, cid, _priv, _pub = _make_service_and_case(
+            tmp_path,
+            monkeypatch,
+            case_id="case_bbot_lineage",
+            allow_domains=["acme.example"],
+            allow_cidrs=["203.0.113.0/24"],
+        )
+
+        # 1. Seed crtsh_lookup claim for sub1.acme.example and sub2.acme.example
+        store = svc._open_store(cid)
+        try:
+            art_crt = store.add_artifact_dict(
+                investigation_id=cid,
+                source_tool="crtsh_lookup",
+                invocation_params_hash="crtsh_seed_hash",
+                raw_evidence_snippet="crt.sh SAN entry",
+                raw_output_sha256="c" * 64,
+                parser_version="2.0.0",
+            ) if hasattr(store, "add_artifact_dict") else None
+            if art_crt is None:
+                from hub.models import EvidenceArtifact
+                art_obj = EvidenceArtifact(
+                    artifact_id="art_crtsh_lineage",
+                    investigation_id=cid,
+                    source_tool="crtsh_lookup",
+                    invocation_params_hash="crtsh_seed_hash",
+                    timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                    raw_evidence_snippet="crt.sh SAN entry",
+                    raw_output_sha256="c" * 64,
+                    parser_version="2.0.0",
+                )
+                store.add_artifact(art_obj)
+                art_crt_id = art_obj.artifact_id
+            else:
+                art_crt_id = art_crt
+            parsed_crt = crtsh_lookup.parse(
+                json.dumps({
+                    "domain": "acme.example",
+                    "subdomains": ["crtdup.acme.example", "unattr.acme.example", "cross.acme.example"],
+                    "issuer_orgs": [],
+                    "entries": [],
+                }),
+                target="acme.example",
+            )
+            EvidenceIngestor(store).ingest(
+                cid,
+                parsed_crt,
+                artifact_id=art_crt_id,
+                tool_id="crtsh_lookup",
+                accepted_types=[EntityType.SUBDOMAIN, EntityType.DOMAIN],
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+        finally:
+            store.close()
+
+        # 2. BBOT with module="crt" -> same canonical upstream:crt.sh -> must stay SINGLE_SOURCE_LEAD (<= 0.65)
+        bbot_crt = (
+            json.dumps({
+                "type": "DNS_NAME",
+                "data": "crtdup.acme.example",
+                "module": "crt",
+                "scope_distance": 0,
+            }).encode("utf-8")
+            + b"\n"
+        )
+        svc.ingest_case_scan(cid, bbot_crt, filename="bbot_crt.ndjson")
+
+        # 3. Unattributed BBOT (missing module) -> unattributed:bbot -> must NOT corroborate
+        bbot_unattr = (
+            json.dumps({
+                "type": "DNS_NAME",
+                "data": "unattr.acme.example",
+                "scope_distance": 0,
+            }).encode("utf-8")
+            + b"\n"
+        )
+        svc.ingest_case_scan(cid, bbot_unattr, filename="bbot_unattr.ndjson")
+
+        # 4. BBOT with distinct upstream module="urlscan" -> independent origin -> CORROBORATED
+        bbot_urlscan = (
+            json.dumps({
+                "type": "DNS_NAME",
+                "data": "cross.acme.example",
+                "module": "urlscan",
+                "scope_distance": 0,
+            }).encode("utf-8")
+            + b"\n"
+        )
+        svc.ingest_case_scan(cid, bbot_urlscan, filename="bbot_urlscan.ndjson")
+
+        store = svc._open_store(cid)
+        try:
+            for host in ("crtdup.acme.example", "unattr.acme.example"):
+                ent = store.get_entity_by_value(cid, EntityType.SUBDOMAIN, host)
+                assert ent is not None
+                id_claim = next(
+                    c for c in store.list_claims(cid, subject_id=ent.entity_id)
+                    if c.predicate == EdgeType.IDENTIFIED_AS.value
+                )
+                assert id_claim.status == EpistemicStatus.SINGLE_SOURCE_LEAD, host
+                assert id_claim.confidence <= 0.65, host
+
+            cross_ent = store.get_entity_by_value(cid, EntityType.SUBDOMAIN, "cross.acme.example")
+            assert cross_ent is not None
+            cross_claim = next(
+                c for c in store.list_claims(cid, subject_id=cross_ent.entity_id)
+                if c.predicate == EdgeType.IDENTIFIED_AS.value
+            )
+            assert cross_claim.status == EpistemicStatus.CORROBORATED
+        finally:
+            store.close()

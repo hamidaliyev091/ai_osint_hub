@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -678,6 +679,28 @@ def test_cli_prepare_and_verify_delivery(
     ver_out = json.loads(capsys.readouterr().out)
     assert ver_out["valid"] is True
     assert ver_out["overall_status"] == "valid_trusted"
+    assert ver_out["limitations_note"].startswith("The issuer recorded approval for this snapshot.")
+
+    # Non-JSON CLI output prints the signed limitations.note directly.
+    rc_ver_txt = cli_main([
+        "verify-delivery",
+        str(out_dir),
+        "--trusted-pubkey",
+        str(pub_path),
+    ])
+    assert rc_ver_txt == 0
+    txt_out = capsys.readouterr().out
+    assert "signed_note: The issuer recorded approval for this snapshot." in txt_out
+
+    # Tampered receipt signature must NOT display untrusted limitations.note.
+    bad_sig_dir = tmp_path / "cli_bad_sig"
+    shutil.copytree(out_dir, bad_sig_dir)
+    sig_file = next(bad_sig_dir.glob("*.receipt.sig"))
+    sig_file.write_text(base64.b64encode(b"\x00" * 64).decode("ascii") + "\n", encoding="ascii")
+    rc_bad = cli_main(["verify-delivery", str(bad_sig_dir), "--trusted-pubkey", str(pub_path)])
+    assert rc_bad == 1
+    bad_out = capsys.readouterr().out
+    assert "The issuer recorded approval" not in bad_out
 
     # Without trusted pubkey -> exit 1 (signer_unconfirmed).
     rc_unconf = cli_main(["verify-delivery", str(out_dir), "--json"])

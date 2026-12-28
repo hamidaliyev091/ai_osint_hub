@@ -203,8 +203,11 @@ def test_provider_aliases_and_unattributed_aggregators():
             pair = [direct, source("subfinder", 0.95, upstream_origin=label)]
             assert len(assess_detailed(pair)["qualifying_sources"]) == 1
             assert assess(pair[::-1])[0] == EpistemicStatus.SINGLE_SOURCE_LEAD
-    for tool in ("theharvester", "subfinder", "amass"):
+    for tool in ("theharvester", "subfinder", "amass", "bbot"):
         for name in ("", "unattributed", "unrecognized", "tool:other"):
             candidates = [source("urlscan_lookup"), source(tool, upstream_origin=name)]
             assert assess_detailed(candidates)["qualifying_sources"] == ["upstream:urlscan.io"]
+    bbot_crt_pair = [source("crtsh_lookup"), source("bbot", upstream_origin="crt")]
+    assert assess(bbot_crt_pair)[0] == EpistemicStatus.SINGLE_SOURCE_LEAD
+    assert assess_detailed(bbot_crt_pair)["independent_sources"] == ["upstream:crt.sh"]
     assert len(assess_detailed([source("crtsh_lookup"), source("urlscan_lookup")])["qualifying_sources"]) == 2

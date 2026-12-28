@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import idna
+
 from hub.models import EdgeType, Entity, EntityType, sha256_text
 
 # ── Public suffix handling used to decide Domain vs Subdomain ────────────
@@ -138,13 +140,13 @@ def _clean_ws(text: str) -> str:
 
 
 def _idna_domain(domain: str) -> str:
-    """Punycode-normalize a domain (best effort; returns lowercased fallback)."""
+    """IDNA 2008 punycode-normalize a domain (best effort; returns lowercased fallback)."""
     domain = domain.strip().lower().strip(".")
     if not domain or domain.isascii():
         return domain
     try:
-        return domain.encode("idna").decode("ascii").lower()
-    except UnicodeError:
+        return idna.encode(domain, uts46=True, transitional=False).decode("ascii").lower()
+    except (idna.IDNAError, UnicodeError):
         return domain
 
 

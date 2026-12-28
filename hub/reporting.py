@@ -41,37 +41,33 @@ from hub.models import (
     SCHEMA_VERSION,
     utc_now,
 )
-from hub.privacy import ExportRedaction, HANDLE_KEYS, LOCATION_KEYS, PRIVATE_TYPES
+from hub.privacy import (
+    DIGEST_KEYS,
+    EXIF_IDENTITY_KEYS,
+    ExportRedaction,
+    HANDLE_KEYS,
+    LOCATION_KEYS,
+    PATH_KEYS,
+    PRIVATE_TYPES,
+)
 from hub.security.quarantine import detect_injection, sanitize_untrusted
 from hub.security.redaction import scrub_proxy_credentials
 
 DOSSIER_VERSION = "2.0.0"
+REDACTION_LIMITATION_NOTICE = (
+    "Automated PII redaction is best-effort and requires human review before external release; "
+    "pattern- and entity-based scrubbing cannot guarantee zero leakage in arbitrary free text."
+)
 EE_REPORT_MEDIA_TYPES: dict[str, str] = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 _PRESERVED_DOSSIER_KEYS = frozenset({
-    "claim_id",
-    "artifact_id",
-    "cited_artifact_ids",
-    "artifact_ids",
-    "contradiction_id",
-    "excluded_claim_ids",
-    "snapshot_fingerprint",
-    "case_revision_fingerprint",
-    "report_affecting_content_hash",
-    "hypothesis_id",
     "rule_id",
-    "finding_id",
     "target_id",
     "roe_id",
     "signer_key_id",
-    "raw_output_sha256",
-    "sha256",
-    "invocation_params_hash",
     "sow_reference_sha256",
-    "phash",
-    "dhash",
     "type",
     "status",
     "epistemic_status",
@@ -79,7 +75,55 @@ _PRESERVED_DOSSIER_KEYS = frozenset({
     "predicate",
     "schema_version",
     "dossier_version",
+    "assessment_policy_version",
+    "stored_policy_version",
+    "policy_version",
+    "basis",
+    "delivery_status",
 })
+_REMAPPED_RECORD_ID_KEYS: dict[str, str] = {
+    "claim_id": "claim",
+    "claim_a": "claim",
+    "claim_b": "claim",
+    "target_claim_id": "claim",
+    "excluded_claim_ids": "claim",
+    "winning_claim_id": "claim",
+    "artifact_id": "art",
+    "artifact_ids": "art",
+    "cited_artifact_ids": "art",
+    "closing_artifact_id": "art",
+    "created_by_artifact": "art",
+    "contradiction_id": "con",
+    "unresolved_contradictions": "con",
+    "hypothesis_id": "hyp",
+    "finding_id": "find",
+    "insight_id": "ins",
+    "objective_id": "obj",
+    "event_id": "paudit",
+    "cluster_id": "vis",
+}
+_ENTITY_ID_KEYS = frozenset({
+    "entity_id",
+    "subject_id",
+    "object_id",
+    "target_entity_id",
+    "seed_entity_ids",
+    "entity_ids",
+    "matched_entity_ids",
+    "entity_a",
+    "entity_b",
+})
+_BLINDED_DIGEST_KEYS = DIGEST_KEYS
+_KEEP_DICT_KEYS = (
+    _PRESERVED_DOSSIER_KEYS
+    | frozenset(_REMAPPED_RECORD_ID_KEYS)
+    | _ENTITY_ID_KEYS
+    | _BLINDED_DIGEST_KEYS
+    | PATH_KEYS
+    | LOCATION_KEYS
+    | HANDLE_KEYS
+    | EXIF_IDENTITY_KEYS
+)
 
 
 class EEUnavailableError(RuntimeError):
@@ -97,7 +141,7 @@ _ABSOLUTE_LOCAL_PATH_RE = re.compile(
 _INTERNAL_LOCAL_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/-])(?:media|raw)/[A-Za-z0-9._-]+"
 )
-_REDACTED_PATH_KEYS = frozenset({"local_file", "local_artifact", "raw_output_path"})
+_REDACTED_PATH_KEYS = PATH_KEYS
 
 
 class _RedactedDossier(dict):
@@ -107,19 +151,74 @@ class _RedactedDossier(dict):
 def redact_dossier_pii(
     dossier: dict[str, Any], *, _privacy: ExportRedaction | None = None
 ) -> dict[str, Any]:
-    """Keep citations and digests intact while replacing live entity references."""
+    """Scrub PII/workstation paths and per-export-remap all record IDs and raw digests."""
     privacy = _privacy or ExportRedaction()
     copy_doc = copy.deepcopy(dossier)
     for ent in copy_doc.get("entities") or []:
         if ent.get("entity_id"):
-            privacy.entity_id(ent["entity_id"], ent["type"])
+            privacy.entity_id(ent["entity_id"], ent.get("type", ""))
+        if ent.get("type") == "hash" and ent.get("value"):
+            privacy.remember_digest(ent["value"], tag="sha256")
+
+    def _preregister(node: Any, key_hint: str = "") -> None:
+        low_key = key_hint.lower()
+        if isinstance(node, str):
+            if low_key in _REMAPPED_RECORD_ID_KEYS:
+                privacy.record_id(node, _REMAPPED_RECORD_ID_KEYS[low_key])
+            elif low_key in _ENTITY_ID_KEYS:
+                privacy.entity_id(node)
+            elif low_key in _BLINDED_DIGEST_KEYS:
+                privacy.remember_digest(node, tag=low_key)
+            return
+        if isinstance(node, list):
+            for item in node:
+                _preregister(item, key_hint)
+            return
+        if isinstance(node, dict):
+            if node.get("entity_id") and node.get("type"):
+                privacy.entity_id(str(node["entity_id"]), str(node["type"]))
+            for k, v in node.items():
+                _preregister(v, str(k))
+
+    _preregister(copy_doc)
     privacy.learn(copy_doc)
 
     def _scrub_value(val: Any, key_hint: str = "") -> Any:
         low_key = key_hint.lower()
         if low_key in _PRESERVED_DOSSIER_KEYS:
             return val
-        if low_key in LOCATION_KEYS | HANDLE_KEYS and val:
+        if low_key in _REMAPPED_RECORD_ID_KEYS:
+            prefix = _REMAPPED_RECORD_ID_KEYS[low_key]
+            if isinstance(val, str):
+                return privacy.record_id(val, prefix) if val else val
+            if isinstance(val, list):
+                return [
+                    privacy.record_id(item, prefix)
+                    if isinstance(item, str) and item
+                    else _scrub_value(item, key_hint)
+                    for item in val
+                ]
+        if low_key in _ENTITY_ID_KEYS:
+            if isinstance(val, str):
+                return privacy.entity_id(val) if val else val
+            if isinstance(val, list):
+                return [
+                    privacy.entity_id(item)
+                    if isinstance(item, str) and item
+                    else _scrub_value(item, key_hint)
+                    for item in val
+                ]
+        if low_key in _BLINDED_DIGEST_KEYS and val:
+            if isinstance(val, str):
+                return privacy.remember_digest(val, tag=low_key)
+            if isinstance(val, list):
+                return [
+                    privacy.remember_digest(item, tag=low_key)
+                    if isinstance(item, str)
+                    else _scrub_value(item, key_hint)
+                    for item in val
+                ]
+        if low_key in LOCATION_KEYS | HANDLE_KEYS | EXIF_IDENTITY_KEYS and val:
             return privacy.value(val, low_key)
         if low_key in _REDACTED_PATH_KEYS and val:
             return "[REDACTED:LOCAL_PATH]"
@@ -133,26 +232,49 @@ def redact_dossier_pii(
             out_dict = {
                 (
                     k
-                    if str(k).lower() in _PRESERVED_DOSSIER_KEYS
+                    if str(k).lower() in _KEEP_DICT_KEYS
                     else privacy.text(k)
                 ): _scrub_value(item, str(k))
                 for k, item in val.items()
             }
+            if out_dict.get("type") in PRIVATE_TYPES and "value" in out_dict:
+                mask = f"[REDACTED:{PRIVATE_TYPES[out_dict['type']]}]"
+                out_dict["value"] = mask
+                if "display_value" in out_dict:
+                    out_dict["display_value"] = mask
+                if out_dict.get("aliases"):
+                    out_dict["aliases"] = [mask]
+                if out_dict.get("raw_values"):
+                    out_dict["raw_values"] = [mask]
+            elif out_dict.get("type") == "hash" and isinstance(out_dict.get("value"), str):
+                out_dict["value"] = privacy.remember_digest(out_dict["value"], tag="sha256")
+                if isinstance(out_dict.get("display_value"), str):
+                    out_dict["display_value"] = out_dict["value"]
+            pred = str(out_dict.get("predicate") or "")
             if (
-                out_dict.get("predicate") == "HAS_ATTRIBUTE:local_file"
+                pred.upper().startswith("HAS_ATTRIBUTE:")
                 and isinstance(out_dict.get("object"), dict)
-                and out_dict["object"].get("literal")
+                and "literal" in out_dict["object"]
+                and out_dict["object"]["literal"]
             ):
-                out_dict["object"]["literal"] = "[REDACTED:LOCAL_PATH]"
+                attr_l = pred.split(":", 1)[1].strip().lower()
+                lit = out_dict["object"]["literal"]
+                if attr_l in _REDACTED_PATH_KEYS:
+                    out_dict["object"]["literal"] = "[REDACTED:LOCAL_PATH]"
+                elif attr_l in EXIF_IDENTITY_KEYS:
+                    out_dict["object"]["literal"] = "[REDACTED:METADATA]"
+                elif attr_l in LOCATION_KEYS:
+                    out_dict["object"]["literal"] = "[REDACTED:LOCATION]"
+                elif attr_l in HANDLE_KEYS:
+                    out_dict["object"]["literal"] = "[REDACTED:HANDLE]"
+                elif attr_l in _BLINDED_DIGEST_KEYS and isinstance(lit, str):
+                    out_dict["object"]["literal"] = privacy.remember_digest(lit, tag=attr_l)
             return out_dict
         return val
 
     redacted = _RedactedDossier(_scrub_value(copy_doc))
-    for ent in redacted.get("entities") or []:
-        if ent.get("type") in PRIVATE_TYPES:
-            mask = f"[REDACTED:{PRIVATE_TYPES[ent['type']]}]"
-            ent["value"] = ent["display_value"] = mask
-            ent["aliases"] = [mask] if ent.get("aliases") else []
+    if isinstance(redacted.get("summary"), dict):
+        redacted["summary"]["redacted"] = True
     return redacted
 
 
@@ -836,6 +958,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "> Evidence-cited OSINT report. Every finding below cites its immutable "
         "[artifact_id] and states its epistemic status. Single-source claims are "
         "leads, not facts.",
+        *([f"> **Privacy notice:** {REDACTION_LIMITATION_NOTICE}"]
+          if summary.get("redacted") else []),
         "",
         "| Field | Value |",
         "|---|---|",
@@ -1467,6 +1591,8 @@ footer {{
     parts.append(f"<h1>Intelligence Dossier — <code>{_h(target_id)}</code></h1>")
     if summary.get("delivery_status"):
         parts.append(f"<p>Delivery status <strong>{_h(summary['delivery_status'].upper())}</strong></p>")
+    if summary.get("redacted"):
+        parts.append(f'<p class="muted"><b>Privacy notice:</b> {_h(REDACTION_LIMITATION_NOTICE)}</p>')
     parts.append(
         f'<div class="meta">Generated {_h(generated_at)} · status '
         f'<b>{_h(investigation.get("status"))}</b> · stop reason '
@@ -1981,6 +2107,7 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
 
 __all__ = [
     "DOSSIER_VERSION",
+    "REDACTION_LIMITATION_NOTICE",
     "EE_REPORT_MEDIA_TYPES",
     "EEUnavailableError",
     "INTERNAL_INTAKE_ATTRIBUTE_KEYS",

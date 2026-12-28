@@ -26,6 +26,7 @@ dependencies = [
     "Pillow>=10.0",
     "cryptography>=43.0",
     "publicsuffix2>=2.2019",
+    "idna>=3.0",
 ]
 
 [project.optional-dependencies]

@@ -31,6 +31,7 @@ from datetime import datetime
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
+import idna
 from pydantic import BaseModel, ConfigDict
 
 from hub.models import (
@@ -235,6 +236,11 @@ def _normalise_host(value: Any) -> str:
     text = text.strip().strip("[]").strip().lower().rstrip(".")
     if not text or "/" in text or "@" in text or any(char.isspace() for char in text):
         return ""
+    if _as_ip(text) is None and (not text.isascii() or "xn--" in text):
+        try:
+            text = idna.encode(text, uts46=True, transitional=False).decode("ascii").lower()
+        except (idna.IDNAError, UnicodeError):
+            return ""
     return text
 
 

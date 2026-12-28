@@ -632,6 +632,10 @@ def test_opaque_entity_references_across_report_and_archive(tmp_path):
     try:
         live_ids = {row[0] for row in db.execute("SELECT entity_id FROM entities")}
         artifact_ids = {row[0] for row in db.execute("SELECT artifact_id FROM artifacts")}
+        claim_ids = {row[0] for row in db.execute("SELECT claim_id FROM claims")}
+        contradiction_ids = {row[0] for row in db.execute("SELECT contradiction_id FROM contradictions")}
+        hypothesis_ids = {row[0] for row in db.execute("SELECT hypothesis_id FROM hypotheses")}
+        raw_shas = {row[0] for row in db.execute("SELECT raw_output_sha256 FROM artifacts")}
     finally:
         db.close()
     raw = case / "raw" / "evance-sec.json"
@@ -640,11 +644,17 @@ def test_opaque_entity_references_across_report_and_archive(tmp_path):
     original = (case / "erkg.sqlite3").read_bytes()
     result = prepare_delivery(root, DEMO_TARGET_ID, fmt="json", strict=False, include_archive=True)
     report, archive = (f["content_bytes"] for f in result["files"])
-    report_ids = {e["entity_id"] for e in json.loads(report)["entities"]}
+    report_doc = json.loads(report)
+    report_ids = {e["entity_id"] for e in report_doc["entities"]}
+    report_art_ids = {a["artifact_id"] for a in report_doc["provenance_artifacts"]}
+    report_claim_ids = {c["claim_id"] for e in report_doc["entities"] for c in e["claims"]}
     assert report_ids and report_ids.isdisjoint(live_ids)
+    assert report_art_ids and report_art_ids.isdisjoint(artifact_ids)
+    assert report_claim_ids and report_claim_ids.isdisjoint(claim_ids)
     with zipfile.ZipFile(io.BytesIO(archive)) as zf:
         exported = b"\n".join([report, *[n.encode() + zf.read(n) for n in zf.namelist()]]).lower()
-        for term in (*live_ids, "evance", "aurora-ops", "gravatar.com", "elena", "vance",
+        for term in (*live_ids, *artifact_ids, *claim_ids, *contradiction_ids, *hypothesis_ids, *raw_shas,
+                     "evance", "aurora-ops", "aurora ops", "gravatar.com", "elena", "vance",
                      "toronto", "reykjavik", "utc-05", "utc+00"):
             assert term.lower().encode() not in exported, term
         db_path = tmp_path / "export.sqlite"
@@ -652,8 +662,13 @@ def test_opaque_entity_references_across_report_and_archive(tmp_path):
     db = sqlite3.connect(db_path)
     try:
         entities = {row[0] for row in db.execute("SELECT entity_id FROM entities")}
+        archived_artifacts = {row[0] for row in db.execute("SELECT artifact_id FROM artifacts")}
+        archived_claims = {row[0] for row in db.execute("SELECT claim_id FROM claims")}
         assert entities == report_ids
-        assert artifact_ids == {row[0] for row in db.execute("SELECT artifact_id FROM artifacts")}
+        assert archived_artifacts == report_art_ids
+        assert archived_artifacts.isdisjoint(artifact_ids)
+        assert report_claim_ids <= archived_claims
+        assert archived_claims.isdisjoint(claim_ids)
         assert set(json.loads(db.execute("SELECT seed_entity_ids_json FROM investigations").fetchone()[0])) <= entities
         for sql in ("SELECT entity_id FROM entity_aliases", "SELECT subject_id FROM claims",
                     "SELECT object_id FROM claims WHERE object_id IS NOT NULL",
@@ -688,3 +703,232 @@ def test_offline_demo_rendered_draft_privacy(tmp_path, fmt, renderer):
     assert "DRAFT" in text
     for term in ("elena", "vance", "evance-sec", "aurora-ops", "gravatar.com", "toronto", "reykjavik"):
         assert term not in text.lower().replace("\n", "")
+
+
+def _collect_delivery_corpus(pkg_dir: Path, tmp_scratch: Path) -> tuple[str, dict[str, set[str]], set[str]]:
+    """Extract all text, SQLite record IDs, and SQLite/report hashes from a delivery folder."""
+    texts: list[str] = []
+    ids: dict[str, set[str]] = {
+        "entity_id": set(),
+        "claim_id": set(),
+        "contradiction_id": set(),
+        "hypothesis_id": set(),
+        "artifact_id": set(),
+        "insight_id": set(),
+    }
+    internal_hashes: set[str] = set()
+
+    for path in sorted(pkg_dir.iterdir()):
+        if path.suffix == ".zip":
+            with zipfile.ZipFile(path, "r") as zf:
+                for member in zf.namelist():
+                    raw = zf.read(member)
+                    if member == "erkg.sqlite3":
+                        db_copy = tmp_scratch / f"{pkg_dir.name}_erkg.sqlite3"
+                        db_copy.write_bytes(raw)
+                        conn = sqlite3.connect(str(db_copy))
+                        try:
+                            for (tname,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                                rows = conn.execute(f"SELECT * FROM {tname}").fetchall()  # noqa: S608
+                                texts.append(json.dumps(rows, ensure_ascii=False, default=str))
+                            ids["entity_id"].update(r[0] for r in conn.execute("SELECT entity_id FROM entities"))
+                            ids["claim_id"].update(r[0] for r in conn.execute("SELECT claim_id FROM claims"))
+                            ids["contradiction_id"].update(
+                                r[0] for r in conn.execute("SELECT contradiction_id FROM contradictions")
+                            )
+                            ids["hypothesis_id"].update(
+                                r[0] for r in conn.execute("SELECT hypothesis_id FROM hypotheses")
+                            )
+                            ids["artifact_id"].update(r[0] for r in conn.execute("SELECT artifact_id FROM artifacts"))
+                            ids["insight_id"].update(r[0] for r in conn.execute("SELECT insight_id FROM ai_insights"))
+                            for sha, ph in conn.execute(
+                                "SELECT raw_output_sha256, invocation_params_hash FROM artifacts"
+                            ):
+                                internal_hashes.update((sha.lower(), ph.lower()))
+                        finally:
+                            conn.close()
+                    else:
+                        texts.append(raw.decode("utf-8", errors="replace"))
+        else:
+            texts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(texts), ids, internal_hashes
+
+
+def test_redacted_delivery_defeats_hash_oracle_and_cross_export_linkability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hub.models import canonical_json, short_id
+
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    inv_root = tmp_path / "investigations"
+    seed_demo_case(investigations_dir=inv_root, overwrite=True)
+
+    # Compute exact attacker hash-oracle guesses from public/unredacted naming rules.
+    guessed_person_id = "person:" + hashlib.sha256(b"person|elena vance").hexdigest()[:16]
+    guessed_org_id = "organization:" + hashlib.sha256(b"organization|aurora meridian logistics").hexdigest()[:16]
+    oracle_claim_ids = {
+        short_id("claim", DEMO_TARGET_ID, guessed_person_id, "HAS_ATTRIBUTE:timezone", canonical_json("UTC-05:00 (Toronto, CA)")),
+        short_id("claim", DEMO_TARGET_ID, guessed_person_id, "HAS_ATTRIBUTE:timezone", canonical_json("UTC+00:00 (Reykjavik, IS)")),
+        short_id("claim", DEMO_TARGET_ID, guessed_person_id, "OWNS", guessed_org_id),
+    }
+
+    live_conn = sqlite3.connect(str(inv_root / DEMO_TARGET_ID / "erkg.sqlite3"))
+    try:
+        live_con_ids = {r[0] for r in live_conn.execute("SELECT contradiction_id FROM contradictions")}
+        live_hyp_ids = {r[0] for r in live_conn.execute("SELECT hypothesis_id FROM hypotheses")}
+        live_art_ids = {r[0] for r in live_conn.execute("SELECT artifact_id FROM artifacts")}
+        live_art_shas = {r[0].lower() for r in live_conn.execute("SELECT raw_output_sha256 FROM artifacts")}
+        live_img_shas = {
+            r[0].lower() for r in live_conn.execute("SELECT canonical_value FROM entities WHERE type='hash'")
+        }
+    finally:
+        live_conn.close()
+
+    profile = {
+        "report_redact_pii": True,
+        "include_archive": True,
+        "archive_redact_pii": True,
+        "keep_stripped_media": False,
+    }
+    rev = case_review(inv_root, DEMO_TARGET_ID)
+    con_id = rev["snapshot"]["conflict_dispositions"][0]["contradiction_id"]
+    exclude_conflict(inv_root, DEMO_TARGET_ID, con_id, reason="Exclude disputed timezone for delivery")
+    raw_snap_fp = _approve_profile(inv_root, DEMO_TARGET_ID, profile)
+    priv, pub, _ = generate_keypair()
+
+    d1, d2 = tmp_path / "export_1", tmp_path / "export_2"
+    r1 = prepare_delivery(
+        inv_root, DEMO_TARGET_ID, out_dir=d1, fmt="md",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=True, archive_redact_pii=True,
+        sign_key=priv, trusted_pubkey=pub,
+    )
+    r2 = prepare_delivery(
+        inv_root, DEMO_TARGET_ID, out_dir=d2, fmt="md",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=True, archive_redact_pii=True,
+        sign_key=priv, trusted_pubkey=pub,
+    )
+    assert verify_delivery_package(d1, trusted_pubkey=pub).overall_status == "valid_trusted"
+    assert verify_delivery_package(d2, trusted_pubkey=pub).overall_status == "valid_trusted"
+
+    # Also test HTML report output against hash-oracle guesses.
+    html_profile = {**profile, "include_archive": False}
+    _approve_profile(inv_root, DEMO_TARGET_ID, html_profile)
+    html_dir = tmp_path / "export_html"
+    prepare_delivery(
+        inv_root, DEMO_TARGET_ID, out_dir=html_dir, fmt="html",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=False, sign_key=priv, trusted_pubkey=pub,
+    )
+    html_text = next(html_dir.glob("*-report.html")).read_text(encoding="utf-8")
+
+    corpus1, ids1, hashes1 = _collect_delivery_corpus(d1, tmp_path)
+    corpus2, ids2, hashes2 = _collect_delivery_corpus(d2, tmp_path)
+
+    # 1. Zero hash-oracle IDs, live IDs, raw snapshot_fingerprint, or pre-redaction hashes anywhere.
+    for target_blob in (corpus1, corpus2, html_text):
+        low_blob = target_blob.lower()
+        for probe in (
+            *oracle_claim_ids, guessed_person_id, *live_con_ids, *live_hyp_ids, *live_art_ids,
+            raw_snap_fp, *live_art_shas, *live_img_shas,
+        ):
+            assert probe.lower() not in low_blob, f"Oracle/pre-redaction leak: {probe}"
+
+    # 2. Zero shared IDs or internal hashes across two separate redacted deliveries.
+    for key in ids1:
+        assert ids1[key] and ids2[key]
+        assert ids1[key].isdisjoint(ids2[key]), f"Shared {key} across redacted deliveries"
+    assert hashes1 and hashes2 and hashes1.isdisjoint(hashes2)
+    assert r1["receipt"]["snapshot_fingerprint"] != r2["receipt"]["snapshot_fingerprint"]
+    assert r1["receipt"]["snapshot_fingerprint"] != raw_snap_fp
+    assert r2["receipt"]["snapshot_fingerprint"] != raw_snap_fp
+
+
+def test_redacted_delivery_scrubs_variants_freetext_and_exif_artist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    inv_root = tmp_path / "investigations"
+    seed_demo_case(investigations_dir=inv_root, overwrite=True)
+
+    case_dir = inv_root / DEMO_TARGET_ID
+    (case_dir / "raw" / "leak_variants.txt").write_text(
+        "Reviewer note: E. Vance and Ms Vance (also Mr. Vance / Dr. Vance) reachable at "
+        "050 123 45 67 or 050-123-45-67; alt bob.stone%40other.org; "
+        "https://linkedin.com/in/evancesec and https://evancesec.github.io/notes\n",
+        encoding="utf-8",
+    )
+
+    rev = case_review(inv_root, DEMO_TARGET_ID)
+    con_id = rev["snapshot"]["conflict_dispositions"][0]["contradiction_id"]
+    exclude_conflict(
+        inv_root,
+        DEMO_TARGET_ID,
+        con_id,
+        reason=(
+            "Hold per E. Vance and Ms Vance (phone 050 123 45 67, "
+            "mailto bob.stone%40other.org, linkedin.com/in/evancesec, evancesec.github.io)"
+        ),
+    )
+
+    store = ERKGStore(case_dir / "erkg.sqlite3", investigation_id=DEMO_TARGET_ID, auto_schema=False)
+    try:
+        store._write(
+            "UPDATE hypotheses SET rationale=? WHERE hypothesis_id=?",
+            ("Check Ms Vance contact 050-123-45-67 and linkedin.com/in/evancesec", "hyp_demo_corroborate_ops"),
+        )
+    finally:
+        store.close()
+
+    profile = {
+        "report_redact_pii": True,
+        "include_archive": True,
+        "archive_redact_pii": True,
+        "keep_stripped_media": False,
+    }
+    _approve_profile(inv_root, DEMO_TARGET_ID, profile)
+    priv, pub, _ = generate_keypair()
+
+    md_dir = tmp_path / "variants_md"
+    res_md = prepare_delivery(
+        inv_root, DEMO_TARGET_ID, out_dir=md_dir, fmt="md",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=True, archive_redact_pii=True,
+        sign_key=priv, trusted_pubkey=pub,
+    )
+    _approve_profile(inv_root, DEMO_TARGET_ID, {**profile, "include_archive": False})
+    html_dir = tmp_path / "variants_html"
+    prepare_delivery(
+        inv_root, DEMO_TARGET_ID, out_dir=html_dir, fmt="html",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=False, sign_key=priv, trusted_pubkey=pub,
+    )
+
+    md_text = next(md_dir.glob("*-report.md")).read_text(encoding="utf-8")
+    html_text = next(html_dir.glob("*-report.html")).read_text(encoding="utf-8")
+    corpus_md, _, _ = _collect_delivery_corpus(md_dir, tmp_path)
+
+    assert "best-effort and requires human review" in md_text.lower()
+    assert "best-effort and requires human review" in html_text.lower()
+
+    for leak in (
+        "E. Vance",
+        "Ms Vance",
+        "Mr. Vance",
+        "Dr. Vance",
+        "050 123 45 67",
+        "050-123-45-67",
+        "bob.stone%40other.org",
+        "bob.stone",
+        "other.org",
+        "linkedin.com/in/evancesec",
+        "evancesec.github.io",
+        "Aurora Ops",
+    ):
+        assert leak.lower() not in md_text.lower(), f"Leak {leak!r} in redacted MD"
+        assert leak.lower() not in html_text.lower(), f"Leak {leak!r} in redacted HTML"
+        assert leak.lower() not in corpus_md.lower(), f"Leak {leak!r} in redacted delivery/archive"
+    assert res_md["trust_status"] == "valid_trusted"

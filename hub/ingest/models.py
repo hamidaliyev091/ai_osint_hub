@@ -279,6 +279,7 @@ class ParsedAssetRecord(BaseModel):
     discovery_context: str = ""
     discovery_path: list[str] = Field(default_factory=list)
     parent_chain: list[str] = Field(default_factory=list)
+    source_module: str = ""
 
 
 class ParsedServiceRecord(BaseModel):
@@ -309,6 +310,7 @@ class ParsedServiceRecord(BaseModel):
     scope_distance: Optional[int] = None
     event_uuid: str = ""
     host_metadata: dict[str, Any] = Field(default_factory=dict)
+    source_module: str = ""
 
 
 class ParsedFindingRecord(BaseModel):
@@ -349,6 +351,7 @@ class ParsedFindingRecord(BaseModel):
     passive_only: bool = False
     is_exploit: bool = False
     event_uuid: str = ""
+    source_module: str = ""
 
 
 class ParsedScanMetadata(BaseModel):

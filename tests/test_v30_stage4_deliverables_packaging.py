@@ -414,8 +414,15 @@ class TestEEWhiteLabelPdfDocxAndSurfaces:
             assert secret_or_pii not in redacted_pdf_txt
             assert secret_or_pii not in redacted_pdf_txt.replace("\n", "")
             assert secret_or_pii not in redacted_docx_txt
-        assert ids["roe_id"] in redacted_pdf_txt and ids["a1"] in redacted_pdf_txt
-        assert ids["roe_id"] in redacted_docx_txt and ids["a1"] in redacted_docx_txt
+        assert ids["roe_id"] in redacted_pdf_txt
+        assert ids["roe_id"] in redacted_docx_txt
+        # Raw artifact ID must be remapped to an opaque art_<hex> token under --redact-pii
+        assert ids["a1"] not in redacted_pdf_txt.replace("\n", "")
+        assert ids["a1"] not in redacted_docx_txt
+        assert re.search(r"art_[0-9a-f]{16}", redacted_pdf_txt.replace("\n", ""))
+        assert re.search(r"\bart_[0-9a-f]{16}\b", redacted_docx_txt)
+        assert "best-effort and requires human review" in re.sub(r"\s+", " ", redacted_pdf_txt.lower())
+        assert "best-effort and requires human review" in re.sub(r"\s+", " ", redacted_docx_txt.lower())
 
         app = create_app(svc)
         with TestClient(app) as client:

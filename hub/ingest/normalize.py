@@ -7,6 +7,8 @@ import re
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+import idna
+
 from hub.ingest.models import Confidence, Severity
 
 __all__ = [
@@ -121,20 +123,35 @@ def normalize_hostname(raw: Optional[str]) -> str:
     return text.rstrip(".").lower()
 
 
+_ASCII_HOST_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
+
+
 def scope_hostname(raw: str) -> str:
-    """Compare DNS names in their ASCII form without changing stored evidence."""
+    """Compare DNS names in IDNA 2008 ASCII form without changing stored evidence."""
     name = normalize_hostname(raw)
     if not name or normalize_ip(name) is not None:
         return name
-    try:
-        ascii_name = name.encode("idna").lower()
-        # Encoding alone skips validation of labels already in ASCII.
-        if not re.fullmatch(rb"[a-z0-9_\.-]+", ascii_name):
+    if name.isascii() and "xn--" not in name:
+        labels = name.split(".")
+        if len(name) > 253 or not all(_ASCII_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
             return ""
-        if ascii_name.decode("idna").encode("idna") != ascii_name or len(ascii_name) > 253:
+        return name
+    try:
+        ascii_name = idna.encode(name, uts46=True, transitional=False).lower()
+        # Encoding alone skips validation of labels already in ASCII.
+        if not re.fullmatch(rb"[a-z0-9_.-]+", ascii_name) or len(ascii_name) > 253:
+            return ""
+        if (
+            idna.encode(
+                idna.decode(ascii_name, uts46=False),
+                uts46=True,
+                transitional=False,
+            ).lower()
+            != ascii_name
+        ):
             return ""
         return ascii_name.decode("ascii").rstrip(".")
-    except UnicodeError:
+    except (idna.IDNAError, UnicodeError):
         return ""
 
 

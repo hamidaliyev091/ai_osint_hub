@@ -54,10 +54,13 @@ _BASIS_RANK: dict[str, int] = {
 }
 
 _UPSTREAM_ALIASES: dict[str, str] = {
+    "crt": "upstream:crt.sh",
     "crt_sh": "upstream:crt.sh",
     "crtsh": "upstream:crt.sh",
     "virustotal.com": "upstream:virustotal",
+    "virustotal_api": "upstream:virustotal",
     "shodan.io": "upstream:shodan",
+    "shodan_dns": "upstream:shodan",
     "censys.io": "upstream:censys",
     "crt.sh": "upstream:crt.sh",
     "certspotter": "upstream:certspotter",
@@ -78,10 +81,44 @@ _UPSTREAM_ALIASES: dict[str, str] = {
     "securitytrails": "upstream:securitytrails",
     "dnsdumpster": "upstream:dnsdumpster",
     "anubis": "upstream:anubis",
+    "anubisdb": "upstream:anubis",
     "active_dns": "upstream:active_dns",
     "dns_resolve": "upstream:active_dns",
+    "dnsresolve": "upstream:active_dns",
+    "dnsbrute": "upstream:active_dns",
+    "dnscommonsrv": "upstream:active_dns",
     "active_tls": "upstream:active_tls",
     "tls_handshake": "upstream:active_tls",
+    "sslcert": "upstream:active_tls",
+    "httpx": "upstream:active_http",
+    "wappalyzer": "upstream:active_http",
+    "whatweb": "upstream:active_http",
+    "portscan": "upstream:active_portscan",
+    "masscan": "upstream:active_portscan",
+    "naabu": "upstream:active_portscan",
+    "nmap": "upstream:active_portscan",
+    "nuclei": "upstream:nuclei",
+    "chaos": "upstream:chaos",
+    "bevigil": "upstream:bevigil",
+    "binaryedge": "upstream:binaryedge",
+    "bufferover": "upstream:bufferover",
+    "c99": "upstream:c99",
+    "fullhunt": "upstream:fullhunt",
+    "github": "upstream:github",
+    "github_codesearch": "upstream:github",
+    "github_org": "upstream:github",
+    "hunter": "upstream:hunter.io",
+    "hunterio": "upstream:hunter.io",
+    "leakix": "upstream:leakix",
+    "netlas": "upstream:netlas",
+    "passivetotal": "upstream:passivetotal",
+    "riddler": "upstream:riddler",
+    "robtex": "upstream:robtex",
+    "threatminer": "upstream:threatminer",
+    "viewdns": "upstream:viewdns",
+    "buckets_aws": "upstream:cloud_buckets",
+    "buckets_azure": "upstream:cloud_buckets",
+    "buckets_gcp": "upstream:cloud_buckets",
     "rdap": "upstream:rdap",
     "whois": "upstream:whois",
 }
@@ -120,7 +157,7 @@ def _is_ai_inferred(source: ClaimSource) -> bool:
     return _normalized_tool(source) == _AI_INFERRED_LOWER
 
 
-_AGGREGATORS = frozenset({"theharvester", "subfinder", "amass"})
+_AGGREGATORS = frozenset({"theharvester", "subfinder", "amass", "bbot"})
 
 
 def _origin_label(raw: str) -> str:

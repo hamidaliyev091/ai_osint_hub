@@ -293,9 +293,45 @@ def test_approved_claims_complete_in_md_html_delivery_and_preview(
                 ids = [set(domain.findall(text)) for text in (preview_text, disk_report, http_prep_text)]
                 assert all(len(tokens) == 1 for tokens in ids)
                 assert len(set.union(*ids)) == 3
-                preview_text, disk_report, http_prep_text = (
-                    domain.sub("domain:<opaque>", text) for text in (preview_text, disk_report, http_prep_text)
+            # Each independent redacted export also uses fresh per-export artifact IDs and blinded digests.
+            art_re = re.compile(r"\bart_[0-9a-f]{16}\b")
+            art_sets = [set(art_re.findall(text)) for text in (preview_text, disk_report, http_prep_text)]
+            assert all(art_sets), "Expected artifact IDs in redacted report"
+            assert (
+                art_sets[0].isdisjoint(art_sets[1])
+                and art_sets[0].isdisjoint(art_sets[2])
+                and art_sets[1].isdisjoint(art_sets[2])
+            ), f"Artifact IDs leaked linkability across exports: {art_sets}"
+            hex16_re = re.compile(r"(`|<code>)([0-9a-f]{16,20})(…?)(?=`|</code>)")
+            hex16_sets = [
+                {m.group(2) for m in hex16_re.finditer(text)}
+                for text in (preview_text, disk_report, http_prep_text)
+            ]
+            assert all(hex16_sets), "Expected provenance digest tokens in redacted report"
+            assert (
+                hex16_sets[0].isdisjoint(hex16_sets[1])
+                and hex16_sets[0].isdisjoint(hex16_sets[2])
+                and hex16_sets[1].isdisjoint(hex16_sets[2])
+            ), f"Provenance digests leaked linkability across exports: {hex16_sets}"
+            sha_re = re.compile(r"\b[0-9a-f]{64}\b")
+            sha_sets = [set(sha_re.findall(text)) for text in (preview_text, disk_report, http_prep_text)]
+            if any(sha_sets):
+                assert (
+                    sha_sets[0].isdisjoint(sha_sets[1])
+                    and sha_sets[0].isdisjoint(sha_sets[2])
+                    and sha_sets[1].isdisjoint(sha_sets[2])
                 )
+            domain_re = re.compile(r"domain:[0-9a-f]{16}\b")
+            sha16_re = re.compile(r"\bsha256:[0-9a-f]{16}\b")
+            norm_texts = []
+            for text in (preview_text, disk_report, http_prep_text):
+                t = domain_re.sub("domain:<opaque>", text)
+                t = art_re.sub("art_<opaque>", t)
+                t = hex16_re.sub(r"\1<opaque_hex>\3", t)
+                t = sha_re.sub("<opaque_sha256>", t)
+                t = sha16_re.sub("sha256:<opaque16>", t)
+                norm_texts.append(t)
+            preview_text, disk_report, http_prep_text = norm_texts
             assert _strip_iso_timestamps(preview_text) == _strip_iso_timestamps(disk_report.replace(status, ""))
             assert _strip_iso_timestamps(http_prep_text) == _strip_iso_timestamps(disk_report)
     finally:

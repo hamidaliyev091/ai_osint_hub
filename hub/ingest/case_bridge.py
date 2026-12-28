@@ -40,6 +40,7 @@ from hub.ingest.scope import ScopeGate
 from hub.ingest.sniff import SNIFF_PREFIX_BYTES, sniff_format
 from hub.ingest.store import EngagementStore
 from hub.models import (
+    ClaimSource,
     EdgeType,
     EntityType,
     EpistemicStatus,
@@ -281,6 +282,26 @@ def _safe_locator(scanner: ScannerKind, asset: Asset, svc: Optional[Service], fi
     return redact_evidence_text(" ".join(parts))[:400]
 
 
+def _resolve_single_bbot_origin(modules: set[str]) -> str:
+    """Return BBOT module name when all records share one canonical upstream, else ''."""
+    cleaned = {str(m or "").strip().lower() for m in modules if str(m or "").strip()}
+    if not cleaned:
+        return ""
+    canonical_keys = {
+        epistemic.canonical_upstream(
+            ClaimSource(
+                source_tool="bbot",
+                upstream_origin=mod,
+                artifact_id="bbot_probe",
+            )
+        )
+        for mod in cleaned
+    }
+    if len(canonical_keys) == 1:
+        return sorted(cleaned)[0]
+    return ""
+
+
 def _build_erkg_parse_output(
     *,
     scanner: ScannerKind,
@@ -292,6 +313,9 @@ def _build_erkg_parse_output(
     findings: list[Finding],
     evidences_by_finding: dict[str, FindingEvidence],
     warnings: list[str],
+    parsed_assets: list[ParsedAssetRecord] = (),  # type: ignore[assignment]
+    parsed_services: list[ParsedServiceRecord] = (),  # type: ignore[assignment]
+    parsed_findings: list[ParsedFindingRecord] = (),  # type: ignore[assignment]
 ) -> ParseOutput:
     """Project normalized in-scope ledger entities into canonical ERKG candidates."""
     entities: list[EntityCandidate] = []
@@ -301,6 +325,72 @@ def _build_erkg_parse_output(
 
     assets_by_id = {a.id: a for a in assets}
     services_by_id = {s.id: s for s in services}
+
+    bbot_mods_by_host: dict[str, set[str]] = {}
+    bbot_mods_by_svc: dict[tuple[str, str, int], set[str]] = {}
+    bbot_mods_by_finding: dict[tuple[str, str], set[str]] = {}
+    if scanner == ScannerKind.BBOT:
+        for pa in parsed_assets:
+            mod = str(pa.source_module or "").strip().lower()
+            if not mod:
+                continue
+            for key in (pa.ip, *pa.hostnames, *pa.resolved_hosts, pa.raw_target):
+                norm = str(key or "").strip().lower()
+                if norm:
+                    bbot_mods_by_host.setdefault(norm, set()).add(mod)
+        for ps in parsed_services:
+            mod = str(ps.source_module or "").strip().lower()
+            if not mod:
+                continue
+            for key in (ps.ip, ps.host, *ps.hostnames, ps.raw_target):
+                norm = str(key or "").strip().lower()
+                if norm:
+                    bbot_mods_by_host.setdefault(norm, set()).add(mod)
+                    bbot_mods_by_svc.setdefault((norm, ps.protocol, ps.port), set()).add(mod)
+        for pf in parsed_findings:
+            mod = str(pf.source_module or "").strip().lower()
+            if not mod:
+                continue
+            for key in (pf.ip, pf.input_host, *pf.hostnames, pf.raw_target):
+                norm = str(key or "").strip().lower()
+                if norm:
+                    bbot_mods_by_host.setdefault(norm, set()).add(mod)
+                    bbot_mods_by_finding.setdefault((norm, pf.title.strip().lower()), set()).add(mod)
+
+    def _bbot_origin_for_asset(asset: Asset) -> str:
+        if scanner != ScannerKind.BBOT:
+            return ""
+        mods: set[str] = set()
+        for key in (asset.canonical_key, asset.canonical_ip, *asset.hostnames):
+            norm = str(key or "").strip().lower()
+            if norm:
+                mods.update(bbot_mods_by_host.get(norm, ()))
+        if not mods and isinstance(asset.host_metadata, dict):
+            raw_mods = asset.host_metadata.get("bbot_modules")
+            if isinstance(raw_mods, list):
+                mods.update(str(m or "").strip().lower() for m in raw_mods if m)
+        return _resolve_single_bbot_origin(mods)
+
+    def _bbot_origin_for_service(asset: Asset, svc: Service) -> str:
+        if scanner != ScannerKind.BBOT:
+            return ""
+        mods: set[str] = set()
+        for key in (asset.canonical_key, asset.canonical_ip, *asset.hostnames):
+            norm = str(key or "").strip().lower()
+            if norm:
+                mods.update(bbot_mods_by_svc.get((norm, svc.protocol, svc.port), ()))
+        return _resolve_single_bbot_origin(mods) or _bbot_origin_for_asset(asset)
+
+    def _bbot_origin_for_finding(asset: Asset, f: Finding) -> str:
+        if scanner != ScannerKind.BBOT:
+            return ""
+        mods: set[str] = set()
+        t_low = str(f.title or "").strip().lower()
+        for key in (asset.canonical_key, asset.canonical_ip, *asset.hostnames):
+            norm = str(key or "").strip().lower()
+            if norm:
+                mods.update(bbot_mods_by_finding.get((norm, t_low), ()))
+        return _resolve_single_bbot_origin(mods) or _bbot_origin_for_asset(asset)
 
     # Open services & active findings touched in this scan run determine the active host anchors
     run_services = [
@@ -389,6 +479,7 @@ def _build_erkg_parse_output(
         tls_sha = asset_tls_hashes.get(asset.id, "")
         os_cpe = str(asset.os_cpe_23 or "").strip()
         locator = _safe_locator(scanner, asset, None, None)
+        asset_origin = _bbot_origin_for_asset(asset)
 
         ip_val = asset.canonical_ip
         for htype, hval in hosts:
@@ -405,6 +496,7 @@ def _build_erkg_parse_output(
                     evidence=locator,
                     attributes=attrs,
                     direct=(scanner != ScannerKind.BBOT),
+                    upstream_origin=asset_origin,
                 )
             )
             if ip_val and htype != EntityType.IP:
@@ -418,6 +510,7 @@ def _build_erkg_parse_output(
                         confidence=0.90 if scanner != ScannerKind.BBOT else 0.78,
                         evidence=locator,
                         direct=(scanner != ScannerKind.BBOT),
+                        upstream_origin=asset_origin,
                     )
                 )
 
@@ -431,6 +524,7 @@ def _build_erkg_parse_output(
         port_val = f"{svc.port}/{svc.protocol}"
         svc_val = _service_label(svc)
         locator = _safe_locator(scanner, asset, svc, None)
+        svc_origin = _bbot_origin_for_service(asset, svc)
 
         # LF-11: keep PORT strictly lean (port, protocol, state only)
         port_attrs = {"port": svc.port, "protocol": svc.protocol, "state": svc.state}
@@ -443,6 +537,7 @@ def _build_erkg_parse_output(
                 attributes=dict(port_attrs),
                 evidence=locator,
                 direct=True,
+                upstream_origin=svc_origin,
             )
         )
 
@@ -483,6 +578,7 @@ def _build_erkg_parse_output(
                 attributes=svc_attrs,
                 evidence=locator,
                 direct=True,
+                upstream_origin=svc_origin,
             )
         )
 
@@ -498,6 +594,7 @@ def _build_erkg_parse_output(
                     confidence=0.90,
                     evidence=locator,
                     direct=True,
+                    upstream_origin=svc_origin,
                 )
             )
             _add_relation(
@@ -510,6 +607,7 @@ def _build_erkg_parse_output(
                     confidence=0.90,
                     evidence=locator,
                     direct=True,
+                    upstream_origin=svc_origin,
                 )
             )
         _add_relation(
@@ -522,6 +620,7 @@ def _build_erkg_parse_output(
                 confidence=0.90,
                 evidence=locator,
                 direct=True,
+                upstream_origin=svc_origin,
             )
         )
 
@@ -535,6 +634,7 @@ def _build_erkg_parse_output(
         svc = services_by_id.get(f.service_id) if f.service_id else None
         ev = evidences_by_finding.get(f.id)
         locator = _safe_locator(scanner, asset, svc, f)
+        finding_origin = _bbot_origin_for_finding(asset, f)
         direct_flag = _is_direct_finding(f)
         sev_lower = _normalize_vuln_severity(f.severity.value)
         clean_title = redact_evidence_text(f.title)
@@ -565,6 +665,7 @@ def _build_erkg_parse_output(
                         evidence=locator,
                         attributes=url_attrs,
                         direct=direct_flag,
+                        upstream_origin=finding_origin,
                     )
                 )
                 _add_relation(
@@ -577,6 +678,7 @@ def _build_erkg_parse_output(
                         confidence=0.85 if direct_flag else 0.70,
                         evidence=locator,
                         direct=direct_flag,
+                        upstream_origin=finding_origin,
                     )
                 )
 
@@ -624,6 +726,7 @@ def _build_erkg_parse_output(
                     attributes=vuln_attrs,
                     evidence=locator,
                     direct=direct_flag,
+                    upstream_origin=finding_origin,
                 )
             )
             for htype, hval in hosts:
@@ -637,6 +740,7 @@ def _build_erkg_parse_output(
                         confidence=0.90 if direct_flag else 0.72,
                         evidence=locator,
                         direct=direct_flag,
+                        upstream_origin=finding_origin,
                     )
                 )
             if url_candidate_ok:
@@ -650,6 +754,7 @@ def _build_erkg_parse_output(
                         confidence=0.90 if direct_flag else 0.72,
                         evidence=locator,
                         direct=direct_flag,
+                        upstream_origin=finding_origin,
                     )
                 )
 
@@ -942,6 +1047,9 @@ def ingest_scanner_into_case(
             findings=findings,
             evidences_by_finding=evidences_by_finding,
             warnings=import_res.warnings,
+            parsed_assets=p_assets,
+            parsed_services=p_services,
+            parsed_findings=p_findings,
         )
 
         with erkg_store.transaction():

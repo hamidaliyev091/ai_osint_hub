@@ -163,6 +163,10 @@ def render_docx(
     doc.add_paragraph(
         f"{cfg.tlp} — Case: {data['target_id']} | Generated: {data['generated_at']}{redacted_tag}"
     )
+    if data["redacted"]:
+        doc.add_paragraph(
+            "Privacy notice: Automated PII redaction is best-effort and requires human review before external release."
+        )
 
     _add_native_table(
         doc,

@@ -736,6 +736,10 @@ def cmd_verify_delivery(service: InvestigationService, args) -> int:
             print(f"  warning: {warn}")
         for err in report.get("errors") or []:
             print(f"  error: {err}")
+        signed_note = str(report.get("limitations_note") or "").strip()
+        if signed_note:
+            label = "signed_note" if report.get("signature_status") == "valid_trusted" else "receipt_note (unconfirmed signer)"
+            print(f"  {label}: {signed_note}")
         print(f"  note: {report.get('limitation_statement', '')}")
     return 0 if report.get("valid") else 1
 
