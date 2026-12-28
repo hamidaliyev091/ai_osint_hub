@@ -1,0 +1,38 @@
+{
+  "assessment_policy_version": "2.0.0",
+  "delivery_id": "dlv_1111111111111106",
+  "files": [
+    {
+      "bytes": 95,
+      "filename": "dlv_1111111111111106-report.md",
+      "format": "md",
+      "media_type": "text/markdown; charset=utf-8",
+      "role": "report",
+      "sha256": "07a330508059f64ddff530dc0d53e1f25b4d62c13c429c42607a3fc85180fc67"
+    }
+  ],
+  "format": "ai-osint-hub-delivery-receipt",
+  "issued_at_utc": "2026-12-27T00:00:00Z",
+  "limitations": {
+    "audit_event_count": 0,
+    "excluded_conflict_count": 0,
+    "legacy_assessment_count": 0,
+    "metadata_only_artifact_count": 0,
+    "note": "Signed by synthetic untrusted embedded key only.",
+    "original_evidence_included": false,
+    "roe_attached": false,
+    "truncated_artifact_count": 0
+  },
+  "privacy_policy": {
+    "archive_included": false,
+    "archive_redacted": false,
+    "audience": "client_redacted",
+    "media_policy": "omitted",
+    "report_redacted": true
+  },
+  "public_key_b64": "Y1jmGkpePGxaRNQyia6R2wYMniI7DhuXxGPdPzFVbVA=",
+  "receipt_version": "1.0.0",
+  "signature_algorithm": "ed25519",
+  "signer_key_id": "ed25519:64f368592aacff73",
+  "snapshot_fingerprint": "afd5a0f2a47407519f98aaa66559ae54fb5b5e4092d04ce99b7354fc87f2d5ab"
+}

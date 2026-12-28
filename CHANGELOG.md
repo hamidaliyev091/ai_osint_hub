@@ -2,6 +2,30 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.0a4] — 2026-12-27 (Private Candidate)
+
+Private candidate release consolidating external scanner ingestion (`hub/ingest/`), live-fire QA pass 4 (`LF-20`–`LF-28`), and Cards 01–08 epistemic, review, and security hardening while preserving all serialized schema/bundle/dossier constants (`SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, `PROOFPACK_FORMAT_VERSION = "3.0.0"`).
+
+### Added
+
+- **External Scanner Ingestion & Case Bridge (`hub/ingest/`, `hub/api/engagements.py`, `hub/api/cases.py`):** Added content-first sniffer (`sniff.py`), zero-dependency streaming `pyexpat` Nmap XML parser (`nmap_parser.py`), BOM-aware depth-guarded JSONL/array streamer (`json_stream.py`), Nuclei v3 & BBOT 2.x/3.0 parsers (`nuclei_parser.py`, `bbot_parser.py`), ingest-time secret redactor (`redact.py`), CPE 2.2→2.3 normalizer (`normalize.py`), default-deny `ScopeGate` (`scope.py`), 3-tier deduplication (`dedup.py`), case-linked SQLite WAL `EngagementStore` (`$AI_OSINT_HUB_HOME/investigations/engagements.sqlite3`), `case_bridge.py` projection with 10-rule correlation trigger & redacted raw artifact custody, SARIF/Markdown/Ghostwriter exporters (`exporters.py`), `POST /api/investigations/{target_id}/ingest`, `/api/v1/engagements/*`, `ingest` CLI subcommands, and Workbench `#scan-import-panel` (supporting 0-byte `.jsonl`/`.ndjson` runs with `#scan-import-scanner` hint).
+- **Epistemic Eligibility Policy v2.0.0 (`Card 04`, `hub/erkg/confidence.py`, `hub/erkg/store.py`, `hub/reporting.py`, `hub/service.py`):** Separated support eligibility from numerical scoring (`ASSESSMENT_POLICY_VERSION = "2.0.0"`). Corroboration now requires `>= 2` qualifying independent non-seed collectors with documented or `registry_default` reliability `>= 0.40` (known directness) and `>= 1` direct origin `>= 0.60` or `>= 2` indirect origins `>= 0.80`; `all_direct` evaluates every collector origin (including non-qualifying) so indirect evidence cannot be dropped to manufacture `CONFIRMED`. Legacy stored claim rows remain unmutated on read and are surfaced with `legacy_assessment=True` / `stored_policy_version="legacy/unknown"`.
+- **Cross-Surface Packaging & Isolated Wheel CI:** Added cross-surface version consistency checks across `pyproject.toml`, `hub.__version__`, `ee.EE_VERSION`, `hub/mcp_server.py`, `scripts/launch.ps1`, and `scripts/launch.sh`, plus an isolated clean-wheel installation step in `.github/workflows/ci.yml`.
+
+### Fixed
+
+- **Live-Fire Pass 4 (`LF-20`–`LF-28`):** Resolved EE DOCX/PDF Section 4 claim-object rendering and PDF wrapping (`LF-20`), added `dnspython` fallback and 1024-char TXT/SPF/DMARC parsing in `dns_lookup` (`LF-21`), extracted X.509 key bits/`sig_algorithm`/SHA-256 fingerprint and expiry vulnerability records in `tls_cert` (`LF-22`), surfaced `https_fallback` TLS warnings in `http_headers` (`LF-23`), accepted 0-byte `.jsonl`/`.ndjson` scan imports and reset import state on case switch (`LF-24`), aligned `default_ledger_path()` to `investigations/engagements.sqlite3` (`LF-25`), allowed explicit operator `step --action` overrides past `objectives_met` while isolating registrar/CA orgs (`LF-26`), fixed `normalize_organization` parenthetical stripping and compact sidebar spacing (`LF-27`), and isolated `AI_OSINT_HUB_HOME` in `locator.py` plus lazy `hub.web:app` initialization (`LF-28`).
+- **Deterministic Demo Artifacts & Origin Lineage (`Cards 01–02`):** Preserved exact cross-platform demo artifact byte identity (`hub/demo.py`) and unified canonical OTX upstream origin aliases (`otx` / `alienvault` / `alienvault_otx` -> `upstream:otx.alienvault.com`).
+- **Offline Synthetic Demo Review, Scoped Counts & Honest Downloads (`Card 06/07`, `hub/reporting.py`, `hub/service.py`, `hub/static/workbench/`):** Kept synthetic demo review offline, separated stored/reportable/open-conflict counts cleanly, and clarified unsigned archive downloads in the Workbench UI (`Export unsigned archive`).
+- **Security Hardening (`Card 08`, `hub/api/deps.py`, `ee/licensing.py`, `hub/ingest/{scope,case_bridge}.py`):** Enforced exact HTTP Host allowlist (`localhost`, `127.0.0.1`, `[::1]`, plus explicit `AI_OSINT_HUB_ALLOWED_HOSTS`, rejecting duplicate/malformed `Host` headers), pinned the bundled EE vendor Ed25519 verification key at production entry points (removed `AI_OSINT_HUB_EE_PUBLIC_KEY` env override), required an explicit domain allow rule in `ScopeGate.is_hostname_permitted()` before projecting ancillary imported hostnames, and enforced byte-level validation before acknowledging case import replays.
+- **Responsive Workbench Layout & Launcher/Doc Accuracy:** Collapsed viewport rails cleanly for half-screen auto-fit layouts, updated launcher Python version gates (`scripts/launch.ps1`, `scripts/launch.sh`) from 3.10 to **3.11+**, corrected vault docs from Fernet/PBKDF2 to **AES-256-GCM v2 envelope encryption** (`hub/security/vault.py`, legacy v1 compatible), and added the README Interface Capability Matrix and MCP tool reconciliation.
+
+### Changed
+
+- **Release Metadata:** Bumped active version strings (`pyproject.toml`, `hub/__init__.py`, `ee/__init__.py`, `hub/mcp_server.py`, `scripts/launch.{ps1,sh}`, and docs) to `3.0.0a4` (`SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, and `PROOFPACK_FORMAT_VERSION = "3.0.0"` unchanged).
+
+---
+
 ## [3.0.0a3] — 2026-12-08
 
 Live-fire hardening release incorporating all 19 friction fixes (`LF-01`–`LF-19`) validated against live target sweeps, Web Workbench, ProofPack v3 verification, and branded EE PDF/DOCX deliverables (`docs/live_fire_friction_log.md`).

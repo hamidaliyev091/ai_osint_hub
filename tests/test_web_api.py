@@ -328,3 +328,14 @@ class TestUnknownInvestigation:
             f"/api/investigations/{missing}/report?format=md").status_code == 404
         step = client.post(f"/api/investigations/{missing}/step", json={})
         assert step.status_code == 404
+
+
+def test_workbench_host_policy(workbench, monkeypatch):
+    client, _ = workbench
+    monkeypatch.delenv("AI_OSINT_HUB_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("AI_OSINT_HUB_API_TOKEN", raising=False)
+    assert client.get("/healthz", headers={"host": "localhost"}).status_code == 200
+    assert client.get("/healthz", headers={"host": "[::1]:8000"}).status_code == 200
+    assert client.get("/healthz", headers={"host": "operator.example"}).status_code == 400
+    monkeypatch.setenv("AI_OSINT_HUB_ALLOWED_HOSTS", "operator.example")
+    assert client.get("/healthz", headers={"host": "operator.example:8000"}).status_code == 200

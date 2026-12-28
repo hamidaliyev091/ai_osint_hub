@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23282828'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23af3a03' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23fbf1c7'/%3E%3Cpath d='M16 3v5M16 24v5M3 16h5M24 16h5' stroke='%23d5c4a1' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300675d'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='white' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='white'/%3E%3Cpath d='M16 5v5m0 12v5M5 16h5m12 0h5' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <title>AI OSINT Hub Intelligence Workbench</title>
 <!-- offline; replaces https://cdn.tailwindcss.com -->
 <style>
@@ -14,45 +14,143 @@
 <body>
 <div id="workbench">
   <header>
-    <button id="toggle-left-rail" class="secondary compact" type="button" title="Toggle Left Rail">Cases</button>
-    <span class="brand-wrap">
-      <h1>AI OSINT Hub</h1>
-      <span class="ver-pill mono">v__HUB_VERSION__</span>
-    </span>
-    <span id="status-pill" class="pill" aria-live="polite">idle</span>
-    <span id="target-label" class="muted">no active case</span>
-    <span id="stats-line" class="muted"></span>
-    <span class="spacer"></span>
-    <span class="header-group">
-      <button id="open-new-investigation" class="compact" type="button">+ New Investigation</button>
-      <button id="btn-load-demo" class="secondary compact" type="button">Load Demo</button>
+    <div class="page-width header-bar">
+      <div class="header-nav">
+        <span class="brand-wrap" title="AI OSINT Hub v__HUB_VERSION__">
+          <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="8" fill="var(--accent)"/>
+            <g fill="none" stroke="var(--accent-ink)" stroke-width="2" stroke-linecap="round">
+              <circle cx="16" cy="16" r="8"/>
+              <path d="M16 5v5m0 12v5M5 16h5m12 0h5"/>
+              <circle cx="16" cy="16" r="2" fill="var(--accent-ink)"/>
+            </g>
+          </svg>
+          AI OSINT Hub
+        </span>
+        <nav aria-label="Cases">
+          <button id="nav-cases" class="quiet" type="button" aria-current="page">Cases</button>
+          <span id="case-breadcrumb" hidden></span>
+        </nav>
+      </div>
+      <div class="header-actions">
+        <select id="theme-select" aria-label="Color theme" title="Switch workbench theme">
+          <option value="clean-light">Clean Light</option>
+          <option value="warm-paper">Warm Paper</option>
+          <option value="midnight-slate">Midnight Slate</option>
+          <option value="gruvbox-dark">Gruvbox Dark</option>
+          <option value="system">System preference</option>
+        </select>
+        <details id="settings-menu">
+          <summary title="Settings">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
+            </svg>
+            <span>Settings</span>
+          </summary>
+          <div class="settings-panel">
+            <button id="open-api-keys" class="quiet" type="button" aria-haspopup="dialog" aria-controls="api-keys-modal">API Keys</button>
+            <button id="open-tools-modal" class="quiet" type="button" aria-haspopup="dialog" aria-controls="tools-modal">Tools</button>
+            <button id="open-mcp-modal" class="quiet" type="button" aria-haspopup="dialog" aria-controls="mcp-setup-modal">MCP Setup</button>
+            <button id="open-cmd-palette" class="quiet" type="button" aria-haspopup="dialog" aria-controls="cmd-palette-modal" aria-keyshortcuts="Control+k Meta+k">Command Palette <kbd>Ctrl+K</kbd></button>
+            <button id="btn-load-demo" class="quiet" type="button">Load Aurora sample</button>
+            <button id="open-auth-token" class="quiet" type="button" aria-haspopup="dialog" aria-controls="auth-token-modal">Auth Token</button>
+            <button id="auth-lock-btn" class="quiet" type="button" hidden title="Clear stored Bearer token and lock Workbench">Lock</button>
+          </div>
+        </details>
+        <button id="open-new-investigation" type="button" aria-haspopup="dialog" aria-controls="new-investigation-modal">+ New case</button>
+      </div>
+    </div>
+  </header>
+  <div id="auth-locked-banner" class="page-width auth-banner" hidden>
+    <span id="auth-locked-msg">API authentication required.</span>
+    <button id="auth-banner-unlock-btn" class="compact" type="button">Unlock</button>
+  </div>
+  <p id="workbench-error" class="page-width" role="alert"></p>
+
+  <main id="inbox-view" class="page-width" aria-labelledby="inbox-heading">
+    <div class="inbox-heading-row">
+      <div>
+        <h1 id="inbox-heading" tabindex="-1">Case inbox</h1>
+        <p id="inbox-subtitle">Loading cases…</p>
+      </div>
+      <button id="inbox-resume" type="button" hidden>Resume review <span aria-hidden="true">→</span></button>
+    </div>
+    <div id="inbox-toolbar" hidden>
+      <div class="inbox-filters" role="group" aria-label="Filter cases by status">
+        <button type="button" data-filter="all" aria-pressed="true">All <span class="mono">0</span></button>
+        <button type="button" data-filter="review" aria-pressed="false">Needs review <span class="mono">0</span></button>
+        <button type="button" data-filter="ready" aria-pressed="false">Ready <span class="mono">0</span></button>
+        <button type="button" data-filter="attention" aria-pressed="false">In progress / Attention <span class="mono">0</span></button>
+      </div>
+      <div class="inbox-search-controls">
+        <div class="inbox-search-field">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="inbox-search" type="search" placeholder="Search by title or ID" aria-label="Search cases by title or ID" autocomplete="off">
+        </div>
+        <button id="inbox-reset" class="quiet" type="button">Reset filters</button>
+      </div>
+    </div>
+    <div class="inbox-meta">
+      <span id="inbox-caption" role="status" aria-live="polite" aria-atomic="true"></span>
+      <button id="inbox-refresh" class="quiet" type="button" aria-label="Refresh cases" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
+        Refresh
+      </button>
+    </div>
+    <table id="inbox-table" aria-label="Investigations" hidden>
+      <thead>
+        <tr>
+          <th scope="col">Case</th>
+          <th scope="col">Review status</th>
+          <th scope="col" aria-sort="descending">Last updated <span aria-hidden="true">↓</span></th>
+          <th scope="col">Next action</th>
+        </tr>
+      </thead>
+      <tbody id="inbox-rows"></tbody>
+    </table>
+    <section id="inbox-empty" class="inbox-notice" hidden>
+      <svg class="icon" viewBox="0 0 48 48" aria-hidden="true">
+        <path d="M5 37V12a3 3 0 0 1 3-3h11l5 5h14a3 3 0 0 1 3 3v4M5 37l5-16h35l-5 16a3 3 0 0 1-3 2H8a3 3 0 0 1-3-2Z"/>
+      </svg>
+      <h2>No investigations yet</h2>
+      <p>Start a new case or explore Aurora with synthetic evidence.</p>
+      <div class="row">
+        <button id="inbox-new-case" type="button" aria-haspopup="dialog" aria-controls="new-investigation-modal">+ New case</button>
+        <button class="secondary js-load-demo" type="button">Load Aurora sample</button>
+      </div>
+    </section>
+    <section id="inbox-no-match" class="inbox-notice" hidden>
+      <h2>No matching cases</h2>
+      <button id="inbox-clear" class="secondary" type="button">Clear filters</button>
+    </section>
+  </main>
+
+  <main id="workspace-view" aria-label="Case workspace" hidden>
+    <div class="workspace-bar page-width">
+      <button id="back-to-inbox" type="button" class="quiet"><span aria-hidden="true">←</span> Back to Case inbox</button>
+      <nav class="case-nav" aria-label="Case workspace">
+        <button type="button" class="tab" data-tab="review" aria-controls="tab-review" aria-pressed="false">Review</button>
+        <button type="button" id="nav-evidence" class="active" aria-controls="evidence-tabs" aria-pressed="true">Evidence</button>
+        <button type="button" class="tab" data-tab="dossier" aria-controls="tab-dossier" aria-pressed="false">Delivery</button>
+      </nav>
+      <div class="row">
+        <button id="toggle-left-rail" class="quiet" type="button" title="Toggle case list and settings" aria-controls="case-tools">Case tools</button>
+        <button id="toggle-right-rail" class="quiet" type="button" title="Toggle Artifact Inspector" aria-controls="inspector">Inspector</button>
+      </div>
+    </div>
+    <div class="workspace-context row">
+      <span id="status-pill" class="pill" aria-live="polite">idle</span>
+      <span id="target-label" class="muted">no active case</span>
+      <span id="stats-line" class="muted"></span>
+      <span class="spacer"></span>
       <button id="run-pivot" class="secondary compact" type="button">Run Next Pivot</button>
       <button id="run-batch-pivots" class="secondary compact" type="button">Step Batch (3x)</button>
-    </span>
-    <span class="header-group">
-      <select id="theme-select" aria-label="Color theme" title="Switch workbench theme">
-        <option value="clean-light">Clean Light</option>
-        <option value="warm-paper">Warm Paper</option>
-        <option value="midnight-slate">Midnight Slate</option>
-        <option value="gruvbox-dark">Gruvbox Dark</option>
-      </select>
-      <button id="open-tools-modal" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="tools-modal">Tools</button>
-      <button id="open-api-keys" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="api-keys-modal">API Keys</button>
-      <button id="open-mcp-modal" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="mcp-setup-modal">MCP</button>
-      <button id="open-cmd-palette" class="secondary compact" type="button" title="Command Palette (Ctrl+K / Cmd+K)">Cmd+K</button>
-      <button id="auth-lock-btn" class="secondary compact" type="button" hidden title="Clear stored Bearer token and lock Workbench">Lock</button>
-      <button id="toggle-right-rail" class="secondary compact" type="button" title="Toggle Inspector">Inspector</button>
-    </span>
-  </header>
+    </div>
 
-  <main>
-    <section class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
+    <div class="workspace-panels">
+    <section id="case-tools" class="panel intake-panel" aria-label="Cases, Tools &amp; AI">
       <h2>Cases &amp; Environment</h2>
       <div class="panel-body">
-        <div id="auth-locked-banner" class="auth-banner" hidden>
-          <span id="auth-locked-msg">API authentication required.</span>
-          <button id="auth-banner-unlock-btn" class="compact" type="button">Unlock</button>
-        </div>
         <div class="row">
           <input id="case-filter" type="search" placeholder="Filter cases…" aria-label="Filter cases" style="flex:1">
           <button id="refresh-cases-btn" class="secondary compact" type="button">Refresh</button>
@@ -65,7 +163,7 @@
         <div id="case-list" class="case-list" aria-label="Investigations list">
           <div class="muted" style="font-size:12px;padding:6px 2px">No cases loaded yet.</div>
         </div>
-        <select id="case-select" aria-label="Select investigation" hidden>
+        <select id="case-select" aria-label="Select investigation">
           <option value="">— current / new —</option>
         </select>
 
@@ -163,12 +261,12 @@
               <button id="run-diff-btn" class="secondary compact" type="button">Diff</button>
             </div>
             <div class="row" style="margin-top:8px">
-              <button id="export-bundle-btn" class="secondary compact" type="button" title="Export portable .osintcase.zip">Export .osintcase.zip</button>
+              <button id="export-bundle-btn" class="secondary compact" type="button">Export unsigned archive</button>
               <label class="graph-toggle" style="font-size:11px">
-                <input id="export-redact-pii" type="checkbox"> Redact PII
+                <input id="export-redact-pii" type="checkbox" checked> Redact PII in archive
               </label>
               <label class="graph-toggle" style="font-size:11px">
-                <input id="export-keep-stripped-media" type="checkbox"> Keep stripped media
+                <input id="export-keep-stripped-media" type="checkbox"> Include stripped media in redacted archive
               </label>
             </div>
             <div class="row" style="margin-top:6px">
@@ -184,14 +282,46 @@
     </section>
 
     <section class="panel visualization-panel" aria-label="Investigation Workspace">
-      <nav class="tabs" role="tablist">
-        <button class="tab active" type="button" data-tab="overview">Overview</button>
-        <button class="tab" type="button" data-tab="visuals">Visuals &amp; Photos</button>
-        <button class="tab" type="button" data-tab="graph">Graph</button>
-        <button class="tab" type="button" data-tab="timeline">Timeline</button>
-        <button class="tab" type="button" data-tab="dossier">Dossier</button>
-        <button class="tab" type="button" data-tab="telemetry">Logs &amp; Telemetry</button>
+      <nav class="tabs" id="evidence-tabs" aria-label="Evidence views">
+        <button class="tab active" type="button" data-tab="overview" aria-controls="tab-overview" aria-pressed="true">Overview</button>
+        <button class="tab" type="button" data-tab="visuals" aria-controls="tab-visuals" aria-pressed="false">Visuals &amp; Photos</button>
+        <button class="tab" type="button" data-tab="graph" aria-controls="tab-graph" aria-pressed="false">Graph</button>
+        <button class="tab" type="button" data-tab="timeline" aria-controls="tab-timeline" aria-pressed="false">Timeline</button>
+        <button class="tab" type="button" data-tab="telemetry" aria-controls="tab-telemetry" aria-pressed="false">Logs &amp; Telemetry</button>
       </nav>
+
+      <div id="tab-review" class="tab-panel" aria-labelledby="review-heading">
+        <div class="panel-body">
+          <div class="review-page page-width">
+            <div class="review-heading-row">
+              <h1 id="review-heading" tabindex="-1">Disagreement review</h1>
+              <div class="row">
+                <button type="button" class="quiet" id="review-cancel" hidden>Cancel</button>
+                <button type="button" class="secondary" id="review-refresh">Refresh</button>
+              </div>
+            </div>
+            <div id="review-status" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="review-content" hidden>
+              <div id="review-conflicts"></div>
+              <section id="review-ledger" aria-labelledby="ledger-heading">
+                <h2 id="ledger-heading">Claims support &amp; provenance ledger</h2>
+                <div class="ledger-toolbar">
+                  <input id="ledger-search" type="search" autocomplete="off" aria-label="Search claims" placeholder="Search claims, origins or tools">
+                  <select id="ledger-filter" aria-label="Filter claims">
+                    <option value="all">All claims</option>
+                    <option value="legacy">Legacy</option>
+                    <option value="direct">Direct</option>
+                    <option value="indirect">Indirect</option>
+                    <option value="excluded">Excluded</option>
+                  </select>
+                  <span id="ledger-count" class="muted" role="status"></span>
+                </div>
+                <div id="ledger-rows"></div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div id="tab-overview" class="tab-panel active">
         <div class="panel-body">
@@ -220,7 +350,7 @@
                 <div class="checklist-item" data-step="1"><span class="mono">[ ]</span> 1. Load Interactive Demo Case or launch a new investigation</div>
                 <div class="checklist-item" data-step="2"><span class="mono">[ ]</span> 2. Inspect entities, accounts, or perceptual-hash avatar matches</div>
                 <div class="checklist-item" data-step="3"><span class="mono">[ ]</span> 3. Press Ctrl/Cmd+K to jump between entities, pivots, and contradictions</div>
-                <div class="checklist-item" data-step="4"><span class="mono">[ ]</span> 4. Export an evidence-cited Dossier (Markdown/HTML/PDF) or .osintcase.zip</div>
+                <div class="checklist-item" data-step="downloadStarted"><span class="mono">[ ]</span> 4. Start a report or unsigned archive download</div>
               </div>
             </div>
           </div>
@@ -338,24 +468,143 @@
         </div>
       </div>
 
-      <div id="tab-dossier" class="tab-panel">
-        <div class="dl-row">
-          <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
-          <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
-          <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
-          <button id="dossier-export-bundle" class="secondary compact" type="button">Export .osintcase.zip</button>
-          <span class="spacer"></span>
-          <div class="seg-toggle" role="group" aria-label="Dossier view mode">
-            <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
-            <button id="dossier-mode-raw" type="button">Raw</button>
-          </div>
-          <button id="dossier-print-btn" class="secondary compact" type="button">Print / Save PDF</button>
-        </div>
+      <div id="tab-dossier" class="tab-panel" aria-labelledby="delivery-heading">
         <div class="panel-body">
-          <article id="dossier-rendered" class="dossier-rendered" aria-label="Rendered intelligence dossier">
-            <p class="muted">No dossier yet. Load the Demo Case or start an investigation.</p>
-          </article>
-          <pre id="dossier-text" class="dossier-pre" hidden>No dossier yet.</pre>
+          <div class="delivery-page page-width">
+            <div class="delivery-controls delivery-heading-row">
+              <h1 id="delivery-heading" tabindex="-1">Preview &amp; delivery</h1>
+              <div class="row">
+                <button id="jump-preview" class="quiet" type="button">Report preview ↓</button>
+                <button id="jump-verify" class="secondary" type="button">Verify files ↓</button>
+              </div>
+            </div>
+            <div class="delivery-controls delivery-grid">
+              <section class="delivery-card" aria-labelledby="settings-heading">
+                <h2 id="settings-heading">Report settings</h2>
+                <fieldset id="delivery-settings">
+                  <div class="delivery-fields">
+                    <div>
+                      <label for="delivery-audience">Audience</label>
+                      <select id="delivery-audience">
+                        <option value="client_redacted">Client redacted</option>
+                        <option value="internal_review">Internal review</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="delivery-format">Report format</label>
+                      <select id="delivery-format">
+                        <option value="md">Markdown</option>
+                        <option value="html">HTML</option>
+                        <option value="json">JSON</option>
+                        <option value="pdf">White-label PDF (EE)</option>
+                        <option value="docx">White-label DOCX (EE)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label for="report-redact-pii"><input id="report-redact-pii" type="checkbox" checked> Redact PII in report and preview</label>
+                  <p id="report-privacy-warning" class="delivery-warning" hidden>The report may contain personal information, even for a client audience.</p>
+                  <h3>Evidence archive</h3>
+                  <label for="delivery-include-archive"><input id="delivery-include-archive" type="checkbox"> Include evidence archive</label>
+                  <div class="delivery-fields archive-fields">
+                    <label for="delivery-archive-redact-pii"><input id="delivery-archive-redact-pii" type="checkbox" checked disabled> Redact archive PII</label>
+                    <div>
+                      <label for="delivery-media-policy">Media policy</label>
+                      <select id="delivery-media-policy" aria-describedby="media-policy-note" disabled>
+                        <option value="omitted">Omitted</option>
+                        <option value="stripped">Stripped</option>
+                        <option value="original" disabled>Original</option>
+                      </select>
+                    </div>
+                  </div>
+                  <p id="media-policy-note" class="muted">Report only. No archive or media included.</p>
+                </fieldset>
+              </section>
+
+              <section class="delivery-card" aria-labelledby="approval-heading">
+                <div class="delivery-heading-row">
+                  <h2 id="approval-heading">Approval &amp; preparation</h2>
+                  <button type="button" id="delivery-refresh" class="quiet">Refresh</button>
+                </div>
+                <div id="delivery-snapshot" aria-live="polite" hidden></div>
+                <h3>Signer status</h3>
+                <fieldset id="delivery-signing" class="row">
+                  <label for="delivery-sign"><input id="delivery-sign" type="checkbox"> Request server signing</label>
+                  <label for="delivery-allow-draft"><input id="delivery-allow-draft" type="checkbox"> Allow unsigned draft</label>
+                </fieldset>
+                <p id="delivery-signer-status" class="muted"></p>
+                <div class="row delivery-actions">
+                  <button type="button" id="delivery-approve" class="secondary" disabled>Approve current selection</button>
+                  <button type="button" id="delivery-prepare" disabled>Prepare delivery package</button>
+                </div>
+                <p id="delivery-status" role="status" aria-live="polite"></p>
+              </section>
+            </div>
+
+            <section id="delivery-package" class="delivery-controls delivery-card" aria-labelledby="package-heading" hidden>
+              <h2 id="package-heading" tabindex="-1">Prepared files</h2>
+              <p id="package-summary"></p>
+              <ul id="delivery-files"></ul>
+              <p id="package-limits" class="muted"></p>
+              <p>Starting a download never proves recipient verification. Check that each file finished saving in your browser.</p>
+              <p id="package-download-status" role="status"></p>
+            </section>
+
+            <section class="delivery-card report-paper" aria-labelledby="preview-heading">
+              <div class="delivery-heading-row">
+                <h2 id="preview-heading" tabindex="-1">Report preview</h2>
+                <div class="dl-row">
+                  <div class="seg-toggle" role="group" aria-label="Dossier view mode">
+                    <button id="dossier-mode-rendered" class="active" type="button">Rendered</button>
+                    <button id="dossier-mode-raw" type="button">Raw</button>
+                  </div>
+                  <button id="dossier-print-btn" class="secondary" type="button">Print / Save PDF</button>
+                </div>
+              </div>
+              <p id="preview-source" class="muted"></p>
+              <article id="dossier-rendered" class="dossier-rendered" aria-label="Rendered intelligence dossier">
+                <p class="muted">No dossier yet. Load the Demo Case or start an investigation.</p>
+              </article>
+              <pre id="dossier-text" class="dossier-pre" hidden>No dossier yet.</pre>
+            </section>
+
+            <section class="delivery-card delivery-controls" aria-labelledby="direct-heading">
+              <h2 id="direct-heading">Direct downloads</h2>
+              <p class="muted">These files are generated separately without a receipt. Set archive options in Case tools.</p>
+              <div class="dl-row">
+                <a id="download-md" class="dl-link" href="#" download>Download Markdown</a>
+                <a id="download-json" class="dl-link" href="#" download>Download JSON</a>
+                <a id="download-html" class="dl-link" href="#" download>Download HTML</a>
+                <button id="dossier-export-bundle" class="secondary" type="button">Export unsigned archive…</button>
+              </div>
+              <p id="direct-download-status" role="status"></p>
+            </section>
+
+            <section class="delivery-card verify-panel" aria-labelledby="verify-heading">
+              <h2 id="verify-heading" tabindex="-1">Verify a delivery</h2>
+              <p class="muted">Check the exact files against their receipt on this Hub server. Offline verification needs no external services.</p>
+              <label for="verify-files-input">Package files including the receipt JSON and signature</label>
+              <input type="file" id="verify-files-input" multiple>
+              <div class="delivery-fields">
+                <div>
+                  <label for="verify-trusted-pubkey">Trusted signer public key</label>
+                  <textarea id="verify-trusted-pubkey" rows="2" spellcheck="false" autocomplete="off" placeholder="Paste a public key from a trusted source"></textarea>
+                  <label for="verify-trusted-pubkey-file">Load a public key (.pub)</label>
+                  <input id="verify-trusted-pubkey-file" type="file" accept=".pub">
+                </div>
+                <div>
+                  <label for="verify-roe-pubkey">Trusted RoE public key (optional)</label>
+                  <textarea id="verify-roe-pubkey" rows="2" spellcheck="false" autocomplete="off" placeholder="Rules of engagement public key"></textarea>
+                  <p class="muted">Use independently obtained public keys. Never upload a private key.</p>
+                </div>
+              </div>
+              <div class="row delivery-actions">
+                <button type="button" id="verify-package">Verify package</button>
+                <button type="button" class="secondary" id="verify-last" disabled>Verify last prepared package</button>
+              </div>
+              <p id="verify-status" role="status"></p>
+              <div id="verify-results" tabindex="-1" hidden></div>
+            </section>
+          </div>
         </div>
       </div>
 
@@ -385,7 +634,7 @@
           <span id="epistemic-badge" class="badge">—</span>
           <span id="inspector-title" class="muted" style="font-size:12px">select a node, card, or image</span>
         </div>
-        <div class="row" style="margin-top:8px">
+        <div class="row inspector-actions" style="margin-top:8px">
           <button id="inspect-pivot-btn" class="compact" type="button" disabled>Pivot Entity</button>
           <button id="set-path-source-btn" class="secondary compact" type="button" disabled>Set Path Source</button>
           <button id="find-path-btn" class="secondary compact" type="button" disabled>Shortest Path</button>
@@ -394,7 +643,7 @@
         <dl>
           <dt>SHA-256</dt><dd id="artifact-sha">—</dd>
           <dt>Source tool</dt><dd id="artifact-tool">—</dd>
-          <dt>Confidence</dt><dd id="artifact-confidence">—</dd>
+          <dt>Artifact confidence</dt><dd id="artifact-confidence">—</dd>
           <dt>Evidence snippet</dt><dd><pre id="artifact-snippet">Select a graph node, overview card, or visual asset to inspect its cited evidence artifact.</pre></dd>
         </dl>
         <div id="inspector-quarantine"></div>
@@ -402,13 +651,14 @@
         <div id="inspector-claims"></div>
       </div>
     </aside>
+    </div>
   </main>
 
   <div id="new-investigation-modal" class="modal-backdrop" hidden role="dialog"
        aria-modal="true" aria-labelledby="new-inv-title">
     <div class="modal-card wide">
       <div class="row" style="margin-bottom:10px">
-        <h2 id="new-inv-title" style="margin:0">New Investigation</h2>
+        <h2 id="new-inv-title" style="margin:0">New case</h2>
         <span class="spacer"></span>
         <button id="close-new-investigation" class="secondary compact" type="button">Close</button>
       </div>

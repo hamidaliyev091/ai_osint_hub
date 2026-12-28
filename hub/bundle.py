@@ -207,7 +207,29 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-def _scrub_sqlite_copy(db_path: Path) -> tuple[str, ...]:
+def _scrub_raw_output_path(raw_path: Optional[str], *, omit_media: bool = False) -> Optional[str]:
+    """Normalize safe relative case paths and drop absolute/temp paths or omitted media."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    norm = text.replace("\\", "/")
+    match = re.search(r"(?:^|/)(raw|media)/([A-Za-z0-9._-]+)$", norm)
+    if match:
+        subdir, name = match.group(1), match.group(2)
+        if _SAFE_RAW_NAME_RE.match(name) and name not in {".", ".."}:
+            if omit_media and Path(name).suffix.lower() in _SAFE_MEDIA_EXTENSIONS:
+                return None
+            return f"{subdir}/{name}"
+    if "/" in norm or ":" in norm or norm.startswith("~"):
+        return None
+    if _SAFE_RAW_NAME_RE.match(norm) and norm not in {".", ".."}:
+        if omit_media and Path(norm).suffix.lower() in _SAFE_MEDIA_EXTENSIONS:
+            return None
+        return norm
+    return None
+
+
+def _scrub_sqlite_copy(db_path: Path, *, omit_media: bool = False) -> tuple[str, ...]:
     """Scrub PII and secrets across all ERKG tables inside a temporary DB copy."""
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -260,11 +282,28 @@ def _scrub_sqlite_copy(db_path: Path) -> tuple[str, ...]:
                     ),
                 )
 
-        for row in conn.execute("SELECT artifact_id, raw_evidence_snippet FROM artifacts").fetchall():
-            conn.execute(
-                "UPDATE artifacts SET raw_evidence_snippet=? WHERE artifact_id=?",
-                (redact_pii_text(row["raw_evidence_snippet"], person_names=person_names), row["artifact_id"]),
-            )
+        art_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(artifacts)").fetchall()
+        }
+        if "raw_output_path" in art_cols:
+            for row in conn.execute(
+                "SELECT artifact_id, raw_evidence_snippet, raw_output_path FROM artifacts"
+            ).fetchall():
+                clean_path = _scrub_raw_output_path(row["raw_output_path"], omit_media=omit_media)
+                conn.execute(
+                    "UPDATE artifacts SET raw_evidence_snippet=?, raw_output_path=? WHERE artifact_id=?",
+                    (
+                        redact_pii_text(row["raw_evidence_snippet"], person_names=person_names),
+                        clean_path,
+                        row["artifact_id"],
+                    ),
+                )
+        else:
+            for row in conn.execute("SELECT artifact_id, raw_evidence_snippet FROM artifacts").fetchall():
+                conn.execute(
+                    "UPDATE artifacts SET raw_evidence_snippet=? WHERE artifact_id=?",
+                    (redact_pii_text(row["raw_evidence_snippet"], person_names=person_names), row["artifact_id"]),
+                )
 
         # Preserve UNIQUE (investigation_id, type, canonical_value) if multiple entities redact.
         seen_canonical: set[tuple[str, str, str]] = set()
@@ -690,7 +729,10 @@ def export_case_bundle(
 
         person_names: tuple[str, ...] = ()
         if redact_pii:
-            person_names = _scrub_sqlite_copy(staged_db)
+            person_names = _scrub_sqlite_copy(
+                staged_db,
+                omit_media=not keep_stripped_media,
+            )
             if audit_events:
                 audit_events, audit_chain_redacted = _scrub_and_rechain_audit_rows(
                     staged_db, audit_events, person_names
@@ -739,8 +781,19 @@ def export_case_bundle(
                     continue
                 if not _SAFE_RAW_NAME_RE.match(child.name) or child.name in {".", ".."}:
                     continue
+                is_media_ext = child.suffix.lower() in _SAFE_MEDIA_EXTENSIONS
+                if is_media_ext and redact_pii and not keep_stripped_media:
+                    omitted_media_count += 1
+                    continue
                 raw_bytes = child.read_bytes()
-                if redact_pii and child.suffix.lower() in _TEXT_RAW_EXTENSIONS:
+                if is_media_ext and redact_pii and keep_stripped_media:
+                    try:
+                        raw_bytes = strip_image_metadata(raw_bytes)
+                        stripped_media_count += 1
+                    except ValueError:
+                        omitted_media_count += 1
+                        continue
+                elif redact_pii and child.suffix.lower() in _TEXT_RAW_EXTENSIONS:
                     text = raw_bytes.decode("utf-8", errors="replace")
                     raw_bytes = redact_pii_text(text, person_names=person_names).encode("utf-8")
                 arc_name = f"raw/{child.name}"

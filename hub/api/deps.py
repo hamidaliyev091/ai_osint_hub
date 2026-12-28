@@ -203,6 +203,25 @@ class ResolveContradictionRequest(BaseModel):
     note: str = ""
 
 
+class ConflictExclusionRequest(BaseModel):
+    """Reporting-only exclusion request for an unresolved contradiction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contradiction_id: str = Field(..., min_length=1, max_length=200)
+    reason: str = Field(..., min_length=1, max_length=1000)
+
+
+class ApproveReviewRequest(BaseModel):
+    """Approve an exact current snapshot fingerprint for delivery preparation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_snapshot_fingerprint: str = Field(..., min_length=1, max_length=128)
+    audience: Optional[str] = None
+    redaction_profile: Optional[dict[str, Any]] = None
+
+
 class ReportExportRequest(BaseModel):
     """Branded/redacted report export payload (OSS md/json/html or EE pdf/docx)."""
 
@@ -256,10 +275,11 @@ def _parse_origin_tuple(raw_origin: str) -> tuple[str, str, int] | None:
 
 def _request_origin_tuple(request: Request) -> tuple[str, str, int] | None:
     scheme = (request.url.scheme or "").strip().lower()
-    raw_host = (request.headers.get("host") or "").strip()
+    hosts = request.headers.getlist("host")
+    raw_host = hosts[0] if len(hosts) == 1 else ""
     if scheme not in {"http", "https"} or not raw_host or "://" in raw_host:
         return None
-    if any(ch.isspace() for ch in raw_host):
+    if any(ch.isspace() or ch in "/\\?#," for ch in raw_host):
         return None
     return _normalize_origin_parts(f"{scheme}://{raw_host}")
 
@@ -271,13 +291,25 @@ def install_security_middleware(app: FastAPI) -> None:
     async def security_guard(request: Request, call_next):
         path = request.url.path or "/"
         is_api = path.startswith("/api/")
+        request_origin = _request_origin_tuple(request)
+        allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+        allowed_hosts.update(
+            host.strip().lower().removeprefix("[").removesuffix("]")
+            for host in os.environ.get("AI_OSINT_HUB_ALLOWED_HOSTS", "").split(",")
+            if host.strip()
+        )
+        if request_origin is None or request_origin[1] not in allowed_hosts:
+            return JSONResponse(
+                {"status": "error", "errors": ["request Host is not allowed"]},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
 
         if is_api and request.method in _MUTATING_METHODS:
             origin = request.headers.get("origin")
             if origin is not None:
                 origin_tuple = _parse_origin_tuple(origin)
-                req_tuple = _request_origin_tuple(request)
-                if origin_tuple is None or req_tuple is None or origin_tuple != req_tuple:
+                if origin_tuple != request_origin:
                     return JSONResponse(
                         {"status": "error", "errors": ["cross-origin request blocked by CSRF policy"]},
                         status_code=403,

@@ -55,6 +55,15 @@ class TestNormalization:
 
 
 class TestScopeGate:
+    def test_cidr_does_not_authorize_ancillary_hostnames(self):
+        gate = ScopeGate([
+            ScopeRule(rule_type=ScopeRuleType.ALLOW, target_kind=ScopeTargetKind.CIDR, value="203.0.113.0/24")
+        ])
+        assert gate.evaluate_target("203.0.113.10", ip="203.0.113.10").allowed
+        assert not gate.is_hostname_permitted("observer.example")
+        assert not gate.is_url_permitted("https://observer.example/")
+        assert gate.is_url_permitted("http://203.0.113.10/")
+
     def test_exclude_overrides_allow_and_default_deny(self):
         rules = [
             ScopeRule(rule_type=ScopeRuleType.ALLOW, target_kind=ScopeTargetKind.CIDR, value="10.0.0.0/24"),

@@ -4,7 +4,7 @@ Thank you for helping improve AI OSINT Hub! Please follow these guidelines so th
 
 ## Development Setup
 
-Python **3.10+** is required (CI tests Python 3.11 and 3.13 across Linux, Windows, and macOS).
+Python **3.11+** is required (CI tests Python 3.11 and 3.13 across Linux, Windows, and macOS).
 
 ### Linux / macOS
 

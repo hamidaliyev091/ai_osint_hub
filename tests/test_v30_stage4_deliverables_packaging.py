@@ -248,6 +248,8 @@ class TestEELicensingAndBranding:
             licensing.require_feature("white_label_pdf")
 
         lic_path, pub_b64 = _make_signed_license_file(tmp_path)
+        monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+        assert licensing.verify_license(lic_path).valid is False
         ok_status = licensing.verify_license(lic_path, public_key=pub_b64)
         assert ok_status.valid is True
         assert ok_status.mode == "ee"
@@ -317,7 +319,7 @@ class TestEEWhiteLabelPdfDocxAndSurfaces:
         svc, tid, ids = _seed_consultancy_case(tmp_hub_home, monkeypatch)
         lic_path, pub_b64 = _make_signed_license_file(tmp_path)
         monkeypatch.setenv("AI_OSINT_HUB_EE_LICENSE", str(lic_path))
-        monkeypatch.setenv("AI_OSINT_HUB_EE_PUBLIC_KEY", pub_b64)
+        monkeypatch.setattr("ee.licensing.DEFAULT_EE_PUBLIC_KEY_B64", pub_b64)
 
         logo_b64 = base64.b64encode(_png_bytes(100, 36)).decode("ascii")
         branding_dict = {
@@ -451,7 +453,7 @@ class TestOpenCoreLicensingContainersAndCI:
         assert (REPO_ROOT / "ee" / "LICENSE-COMMERCIAL.md").is_file()
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        assert pyproject["project"]["version"] == "3.0.0a3"
+        assert pyproject["project"]["version"] == "3.0.0a5.dev0"
         assert pyproject["project"]["license"] == "Apache-2.0"
         assert pyproject["project"]["license-files"] == ["LICENSE", "NOTICE"]
         assert "ee" in pyproject["project"]["optional-dependencies"]
@@ -488,3 +490,33 @@ class TestOpenCoreLicensingContainersAndCI:
             assert re.search(r"uses:\s+[^@]+@[0-9a-f]{40}\b", uline), (
                 f"GitHub Action must be pinned to a full 40-char commit SHA: {uline}"
             )
+
+    def test_cross_surface_version_consistency(self):
+        import ee
+        import hub
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        expected = pyproject["project"]["version"]
+        assert expected == "3.0.0a5.dev0"
+        assert hub.__version__ == expected
+        assert ee.EE_VERSION == expected
+
+        mcp_text = (REPO_ROOT / "hub" / "mcp_server.py").read_text(encoding="utf-8")
+        mcp_match = re.search(
+            r'appInfo:\s*\{\s*name:\s*"AI OSINT Hub Workbench",\s*version:\s*"([^"]+)"\s*\}',
+            mcp_text,
+        )
+        assert mcp_match is not None, "Missing appInfo version in hub/mcp_server.py"
+        assert mcp_match.group(1) == expected
+
+        ps1_text = (REPO_ROOT / "scripts" / "launch.ps1").read_text(encoding="utf-8")
+        ps1_match = re.search(r"Launching v([^\s]+) Web Workbench", ps1_text)
+        assert ps1_match is not None, "Missing version banner in scripts/launch.ps1"
+        assert ps1_match.group(1) == expected
+        assert "-ge 11" in ps1_text and "Python 3.10+" not in ps1_text
+
+        sh_text = (REPO_ROOT / "scripts" / "launch.sh").read_text(encoding="utf-8")
+        sh_match = re.search(r"Launching v([^\s]+) Web Workbench", sh_text)
+        assert sh_match is not None, "Missing version banner in scripts/launch.sh"
+        assert sh_match.group(1) == expected
+        assert "(3, 11)" in sh_text and "Python 3.10+" not in sh_text

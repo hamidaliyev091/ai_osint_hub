@@ -40,7 +40,6 @@ from hub.models import (
     ScopeConfig,
     canonical_json,
     param_hash,
-    sha256_text,
     short_id,
 )
 
@@ -121,17 +120,9 @@ def _resolve_investigations_root(
 
 def _write_raw(raw_dir: Path, filename: str, content: str | bytes) -> tuple[Path, str, int]:
     path = raw_dir / filename
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-        import hashlib
-
-        digest = hashlib.sha256(content).hexdigest()
-        size = len(content)
-    else:
-        path.write_text(content, encoding="utf-8")
-        digest = sha256_text(content)
-        size = len(content.encode("utf-8"))
-    return path, digest, size
+    raw_bytes = content if isinstance(content, bytes) else content.encode("utf-8")
+    path.write_bytes(raw_bytes)
+    return path, hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
 
 
 def seed_demo_case(
@@ -193,10 +184,7 @@ def seed_demo_case(
     (media_dir / "aurora_gravatar.png").write_bytes(grav_asset["bytes"])
     (media_dir / "aurora_site_favicon.png").write_bytes(fav_asset["bytes"])
 
-    png_bytes = gh_asset["bytes"]
-    png_path, png_sha256, png_size = _write_raw(
-        paths.raw, "011_evance_avatar.png", png_bytes
-    )
+    _, png_sha256, _ = _write_raw(paths.raw, "011_evance_avatar.png", gh_asset["bytes"])
 
     synthetic_outputs: dict[str, tuple[str, str, str]] = {
         "seed": (
@@ -381,9 +369,6 @@ def seed_demo_case(
             artifacts: dict[str, EvidenceArtifact] = {}
             for tool_id, (fname, ts, content) in synthetic_outputs.items():
                 raw_path, digest, byte_len = _write_raw(paths.raw, fname, content)
-                if tool_id == "media_forensics":
-                    digest = png_sha256
-                    byte_len = png_size
                 art = EvidenceArtifact(
                     artifact_id=short_id("art", DEMO_TARGET_ID, tool_id, digest),
                     investigation_id=DEMO_TARGET_ID,
@@ -648,6 +633,7 @@ def seed_demo_case(
             store.create_investigation(
                 InvestigationState(
                     target_id=DEMO_TARGET_ID,
+                    title=DEMO_TITLE,
                     raw_input=config.raw_input,
                     created_at=_BASE_TS,
                     updated_at="2026-11-20T09:03:45+00:00",

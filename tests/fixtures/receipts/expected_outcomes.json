@@ -1,0 +1,306 @@
+{
+  "fixtures": [
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "valid_trusted"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "valid_trusted",
+        "report_result_status": "valid_trusted",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": true
+      },
+      "fixture": "01_valid_report_only",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "valid_trusted",
+        "audit_events_supplied": true,
+        "authorization_document_supplied": true,
+        "conditions": [
+          "valid_trusted"
+        ],
+        "original_evidence_unavailable": false,
+        "overall_status": "valid_trusted",
+        "report_result_status": "valid_trusted",
+        "required_notices": [],
+        "signature_status": "valid_trusted",
+        "valid": true
+      },
+      "fixture": "02_valid_report_and_archive",
+      "roe_trusted_pubkey_file": "trusted_signer.pub",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "changed_files": [
+          "dlv_1111111111111103-report.md"
+        ],
+        "conditions": [
+          "changed_file"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "changed_file",
+        "report_result_status": "changed_file",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": false
+      },
+      "fixture": "03_tampered_report",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "changed_files": [
+          "dlv_1111111111111104-report.html"
+        ],
+        "conditions": [
+          "changed_file"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "changed_file",
+        "report_result_status": "changed_file",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": false
+      },
+      "fixture": "04_edited_html_report",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "changed_files": [
+          "dlv_1111111111111105-report.docx"
+        ],
+        "conditions": [
+          "changed_file"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "changed_file",
+        "report_result_status": "changed_file",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": false
+      },
+      "fixture": "05_edited_docx_report",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "also_verify_with_trusted_pubkey_file": "trusted_signer.pub",
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "signer_unconfirmed"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "signer_unconfirmed",
+        "report_result_status": "signer_unconfirmed",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "self_signed_consistent": true,
+        "signature_status": "signer_unconfirmed",
+        "trusted_key_verified": false,
+        "valid": false
+      },
+      "fixture": "06_embedded_key_only_untrusted",
+      "trusted_pubkey_file": null
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "invalid_signature"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "invalid_signature",
+        "report_result_status": "invalid",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "invalid_signature",
+        "valid": false
+      },
+      "fixture": "07_invalid_signature",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "invalid_signature"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "invalid_signature",
+        "report_result_status": "invalid",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "invalid_signature",
+        "valid": false
+      },
+      "fixture": "07b_tampered_receipt_payload",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "missing_file",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "missing_file"
+        ],
+        "missing_files": [
+          "dlv_1111111111111108.osintcase.zip"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "missing_file",
+        "report_result_status": "valid_trusted",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": false
+      },
+      "fixture": "08_missing_listed_file",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "unexpected_extra_file"
+        ],
+        "extra_files": [
+          "unlisted-notes.txt"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "unexpected_extra_file",
+        "report_result_status": "valid_trusted",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": false
+      },
+      "fixture": "09_unexpected_extra_file",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "unsupported_version"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "unsupported_version",
+        "report_result_status": "invalid",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "valid": false
+      },
+      "fixture": "10_unsupported_version",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "valid_trusted",
+        "audit_events_supplied": true,
+        "authorization_document_supplied": true,
+        "conditions": [
+          "missing_receipt"
+        ],
+        "note": "Archive verification MUST NOT transfer to separate unreceipted loose-report.md.",
+        "original_evidence_unavailable": true,
+        "overall_status": "missing_receipt",
+        "report_result_status": "unreceipted",
+        "required_notices": [],
+        "valid": false
+      },
+      "fixture": "11_archive_valid_unreceipted_report",
+      "roe_trusted_pubkey_file": "trusted_signer.pub",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    },
+    {
+      "expected": {
+        "archive_result_status": "not_included",
+        "audit_events_supplied": false,
+        "authorization_document_supplied": false,
+        "conditions": [
+          "valid_trusted"
+        ],
+        "original_evidence_unavailable": true,
+        "overall_status": "valid_trusted",
+        "report_result_status": "valid_trusted",
+        "required_notices": [
+          "No audit events supplied",
+          "Authorization document absent"
+        ],
+        "signature_status": "valid_trusted",
+        "valid": true
+      },
+      "fixture": "12_valid_crlf_reformatted_receipt",
+      "trusted_pubkey_file": "trusted_signer.pub"
+    }
+  ],
+  "keys": {
+    "trusted_signer.pub": {
+      "key_id": "ed25519:366c2a9c59209732",
+      "public_key_format": "raw-ed25519-base64",
+      "synthetic_test_only": true
+    },
+    "untrusted_signer.pub": {
+      "key_id": "ed25519:64f368592aacff73",
+      "public_key_format": "raw-ed25519-base64",
+      "synthetic_test_only": true
+    }
+  },
+  "receipt_format": "ai-osint-hub-delivery-receipt",
+  "schema_version": "1.0.0",
+  "supported_receipt_version": "1.0.0",
+  "synthetic_test_only": true
+}

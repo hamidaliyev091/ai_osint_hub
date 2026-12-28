@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 from pathlib import Path
 
 import httpx
@@ -294,6 +295,12 @@ class TestReverseImageConsentAndMetadataStripping:
             assert c["direct"] is False
 
         # Analyst links helper rejects loopback/private URLs and allows public HTTPS URLs.
-        assert build_analyst_reverse_links("http://127.0.0.1/private.png") == {}
-        pub_links = build_analyst_reverse_links("https://example.org/avatar.png")
+        def resolve_example(host, port, *, type):
+            assert host == "example.org"
+            return [(socket.AF_INET, type, socket.IPPROTO_TCP, "", ("93.184.216.34", 0))]
+
+        with monkeypatch.context() as resolver:
+            resolver.setattr(socket, "getaddrinfo", resolve_example)
+            assert build_analyst_reverse_links("http://127.0.0.1/private.png") == {}
+            pub_links = build_analyst_reverse_links("https://example.org/avatar.png")
         assert set(pub_links) == {"google_lens", "tineye", "bing_visual"}

@@ -10,5 +10,5 @@ Architecture:
   * ``hub.service`` / ``hub.cli`` / ``hub.mcp_server`` — transport parity.
 """
 
-__version__ = "3.0.0a3"
+__version__ = "3.0.0a5.dev0"
 __all__ = ["__version__"]

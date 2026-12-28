@@ -1,0 +1,46 @@
+{
+  "assessment_policy_version": "2.0.0",
+  "delivery_id": "dlv_1111111111111102",
+  "files": [
+    {
+      "bytes": 8925,
+      "filename": "dlv_1111111111111102.osintcase.zip",
+      "format": "osintcase.zip",
+      "media_type": "application/zip",
+      "role": "archive",
+      "sha256": "9c570371fd6bd29109a00ad65520c459aab87279193192f785969ce5a2f55d0c"
+    },
+    {
+      "bytes": 95,
+      "filename": "dlv_1111111111111102-report.md",
+      "format": "md",
+      "media_type": "text/markdown; charset=utf-8",
+      "role": "report",
+      "sha256": "07a330508059f64ddff530dc0d53e1f25b4d62c13c429c42607a3fc85180fc67"
+    }
+  ],
+  "format": "ai-osint-hub-delivery-receipt",
+  "issued_at_utc": "2026-12-27T00:00:00Z",
+  "limitations": {
+    "audit_event_count": 1,
+    "excluded_conflict_count": 0,
+    "legacy_assessment_count": 0,
+    "metadata_only_artifact_count": 0,
+    "note": "Synthetic report plus signed ProofPack v3.0.0 fixture archive.",
+    "original_evidence_included": true,
+    "roe_attached": true,
+    "truncated_artifact_count": 0
+  },
+  "privacy_policy": {
+    "archive_included": true,
+    "archive_redacted": false,
+    "audience": "client_redacted",
+    "media_policy": "original",
+    "report_redacted": true
+  },
+  "public_key_b64": "9nXX2x33qijAwyoc056XVmD7KP9wa1AsF6wRD48GbgY=",
+  "receipt_version": "1.0.0",
+  "signature_algorithm": "ed25519",
+  "signer_key_id": "ed25519:366c2a9c59209732",
+  "snapshot_fingerprint": "dd4dd5064146f8d7e66cac7d9fed31c508e19363ae619f5e7733ceb40ac1ab0a"
+}

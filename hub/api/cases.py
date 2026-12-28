@@ -25,6 +25,8 @@ from hub.api.deps import (
     STREAM_POLL_INTERVAL_SEC,
     TERMINAL_STATUSES,
     _STATUS_ORDER,
+    ApproveReviewRequest,
+    ConflictExclusionRequest,
     InvestigateRequest,
     RenameInvestigationRequest,
     ReportExportRequest,
@@ -623,6 +625,93 @@ def build_cases_router(
             )
         return JSONResponse(jsonable_encoder(result))
 
+    @router.get("/api/investigations/summaries")
+    def list_investigation_summaries() -> Any:
+        try:
+            result = svc.list_case_summaries()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                {**_error_payload(f"summaries failed: {type(exc).__name__}: {exc}"), "count": 0, "cases": []},
+                status_code=500,
+            )
+        return JSONResponse(jsonable_encoder(result))
+
+    @router.get("/api/investigations/{target_id}/review")
+    def get_investigation_review(
+        target_id: str,
+        audience: Optional[str] = None,
+        report_redact_pii: Optional[bool] = None,
+        include_archive: Optional[bool] = None,
+        archive_redact_pii: Optional[bool] = None,
+        keep_stripped_media: Optional[bool] = None,
+    ) -> Any:
+        profile_override: Optional[dict[str, Any]] = None
+        if any(
+            v is not None
+            for v in (report_redact_pii, include_archive, archive_redact_pii, keep_stripped_media)
+        ):
+            profile_override = {
+                "report_redact_pii": True if report_redact_pii is None else bool(report_redact_pii),
+                "include_archive": False if include_archive is None else bool(include_archive),
+                "archive_redact_pii": True if archive_redact_pii is None else bool(archive_redact_pii),
+                "keep_stripped_media": False if keep_stripped_media is None else bool(keep_stripped_media),
+            }
+        result = svc.case_review(
+            target_id,
+            audience=audience,
+            redaction_profile=profile_override,
+        )
+        if isinstance(result, dict) and result.get("status") == "error":
+            status_code = int(result.get("http_status") or 400)
+            message = "; ".join(str(err) for err in result.get("errors", []))
+            raise HTTPException(status_code=status_code, detail=message)
+        return JSONResponse(jsonable_encoder(result))
+
+    @router.post("/api/investigations/{target_id}/review/exclusions")
+    def create_conflict_exclusion_route(
+        target_id: str,
+        payload: ConflictExclusionRequest,
+    ) -> Any:
+        result = svc.exclude_conflict(
+            target_id,
+            payload.contradiction_id,
+            reason=payload.reason,
+        )
+        if isinstance(result, dict) and result.get("status") == "error":
+            status_code = int(result.get("http_status") or 400)
+            message = "; ".join(str(err) for err in result.get("errors", []))
+            raise HTTPException(status_code=status_code, detail=message)
+        return JSONResponse(jsonable_encoder(result))
+
+    @router.delete("/api/investigations/{target_id}/review/exclusions/{contradiction_id}")
+    def delete_conflict_exclusion_route(
+        target_id: str,
+        contradiction_id: str,
+    ) -> Any:
+        result = svc.clear_conflict_exclusion(target_id, contradiction_id)
+        if isinstance(result, dict) and result.get("status") == "error":
+            status_code = int(result.get("http_status") or 400)
+            message = "; ".join(str(err) for err in result.get("errors", []))
+            raise HTTPException(status_code=status_code, detail=message)
+        return JSONResponse(jsonable_encoder(result))
+
+    @router.post("/api/investigations/{target_id}/review/approve")
+    def approve_review_route(
+        target_id: str,
+        payload: ApproveReviewRequest,
+    ) -> Any:
+        result = svc.approve_review_snapshot(
+            target_id,
+            expected_snapshot_fingerprint=payload.expected_snapshot_fingerprint,
+            audience=payload.audience,
+            redaction_profile=payload.redaction_profile,
+        )
+        if isinstance(result, dict) and result.get("status") == "error":
+            status_code = int(result.get("http_status") or 400)
+            message = "; ".join(str(err) for err in result.get("errors", []))
+            raise HTTPException(status_code=status_code, detail=message)
+        return JSONResponse(jsonable_encoder(result))
+
     @router.get("/api/investigations/{target_id}")
     def get_investigation(target_id: str) -> Any:
         try:
@@ -745,13 +834,16 @@ def build_cases_router(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:  # noqa: BLE001
             return JSONResponse(_error_payload(f"report failed: {type(exc).__name__}: {exc}"), status_code=500)
-        if not isinstance(result, dict) or result.get("status") == "error":
+        if isinstance(result, dict) and result.get("status") == "error":
+            http_status = int(result.get("http_status") or 500)
             message = "; ".join(
                 str(err) for err in (result.get("errors", []) if isinstance(result, dict) else ["report failed"])
             )
             if "not found" in message:
                 raise HTTPException(status_code=404, detail=f"investigation not found: {target_id}")
-            return JSONResponse(_error_payload(message), status_code=500)
+            if http_status == 409:
+                raise HTTPException(status_code=409, detail=message)
+            return JSONResponse(_error_payload(message), status_code=http_status)
 
         content = result.get("content") or ""
         if report_format == "html":

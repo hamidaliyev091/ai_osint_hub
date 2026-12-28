@@ -2,25 +2,32 @@
 
 
 from hub.erkg.confidence import (
+    ASSESSMENT_POLICY_VERSION,
     CONTRADICTED_CONFIDENCE,
+    LEGACY_ASSESSMENT_POLICY_VERSION,
+    MIN_DIRECT_QUALIFYING_RELIABILITY,
+    MIN_INDIRECT_QUALIFYING_RELIABILITY,
+    MIN_QUALIFYING_RELIABILITY,
     SEED_RELIABILITY,
     assess,
+    assess_detailed,
     confidence_explanation,
     corroborated_confidence,
     is_satisfied,
     is_unverified,
     reliability_for_tool,
+    reliability_for_tool_with_basis,
     single_source_confidence,
     status_rank,
 )
 from hub.models import ClaimSource, EpistemicStatus
 
 
-def source(tool, reliability=None, artifact="art_x", direct=True):
+def source(tool, reliability=None, artifact="art_x", direct=True, upstream_origin=""):
     if reliability is None:
         reliability = reliability_for_tool(tool)
     return ClaimSource(source_tool=tool, reliability=reliability,
-                       artifact_id=artifact, direct=direct)
+                       artifact_id=artifact, direct=direct, upstream_origin=upstream_origin)
 
 
 class TestSingleSource:
@@ -45,6 +52,30 @@ class TestSingleSource:
 
 
 class TestCorroboration:
+    def test_otx_origins_count_once_and_preserve_citations(self):
+        sources = [
+            source("otx_lookup", 0.7, artifact="art_fallback"),
+            source("mirror", 0.9, artifact="art_otx", upstream_origin="otx"),
+            source("mirror", 0.8, artifact="art_alienvault", upstream_origin="alienvault"),
+            source("mirror", 0.8, artifact="art_hostname", upstream_origin="otx.alienvault.com"),
+            source("mirror", 0.8, artifact="art_legacy", upstream_origin=" Upstream:AlienVault_OTX "),
+        ]
+        original_citations = [citation.model_dump() for citation in sources]
+        expected = (EpistemicStatus.SINGLE_SOURCE_LEAD, 0.64)
+
+        assert assess(sources) == expected
+        assert assess(sources[::-1]) == expected
+        assert confidence_explanation(sources)["independent_sources"] == [
+            "upstream:otx.alienvault.com"
+        ]
+
+        independent = source("crtsh_lookup", 0.6, artifact="art_crtsh")
+        assert assess([*sources, independent])[0] == EpistemicStatus.CORROBORATED
+        assert confidence_explanation([*sources, independent])["independent_sources"] == [
+            "upstream:crt.sh", "upstream:otx.alienvault.com"
+        ]
+        assert [citation.model_dump() for citation in sources] == original_citations
+
     def test_two_independent_sources_floor_085(self):
         status, confidence = assess([source("holehe", 0.6), source("maigret", 0.6)])
         assert status in (EpistemicStatus.CORROBORATED, EpistemicStatus.CONFIRMED)
@@ -131,5 +162,28 @@ class TestHelpers:
         a = confidence_explanation([source("holehe")])
         b = confidence_explanation([source("holehe")])
         assert a == b
+        assert a["policy_version"] == ASSESSMENT_POLICY_VERSION == "2.0.0"
+        assert LEGACY_ASSESSMENT_POLICY_VERSION == "1.0.0"
+        assert (
+            MIN_QUALIFYING_RELIABILITY,
+            MIN_DIRECT_QUALIFYING_RELIABILITY,
+            MIN_INDIRECT_QUALIFYING_RELIABILITY,
+        ) == (0.40, 0.60, 0.80)
         assert a["rule"] == "single_source_cap_0.65"
         assert a["status"] == "SINGLE_SOURCE_LEAD"
+
+    def test_reliability_with_basis_and_explanation_context(self):
+        assert reliability_for_tool_with_basis("seed") == (SEED_RELIABILITY, "registry_default")
+        assert reliability_for_tool_with_basis("holehe") == (0.85, "registry_default")
+        assert reliability_for_tool_with_basis("bbot") == (0.78, "registry_default")
+        assert reliability_for_tool_with_basis("nuclei") == (0.90, "registry_default")
+        assert reliability_for_tool_with_basis("unknown_tool_xyz") == (0.60, "unknown")
+        assert reliability_for_tool_with_basis("AI_INFERRED") == (0.60, "unknown")
+
+        sources = [source("nmap", 0.95), source("amass", 0.90)]
+        expl = confidence_explanation(sources, contradicted=True)
+        detail = assess_detailed(sources, contradicted=True)
+        assert expl == detail
+        assert expl["status"] == EpistemicStatus.CONTRADICTED.value
+        assert expl["confidence"] == CONTRADICTED_CONFIDENCE == 0.30
+        assert expl["contradicted"] is True

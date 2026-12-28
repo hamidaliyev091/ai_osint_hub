@@ -21,7 +21,7 @@ function Find-SystemPython {
                 $ver = & $found.Source -3 -c "import sys; print('{}.{}'.format(sys.version_info[0], sys.version_info[1]))" 2>$null
                 if ($LASTEXITCODE -eq 0 -and $ver) {
                     $parts = $ver.Trim().Split(".")
-                    if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10)) {
+                    if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
                         return @($found.Source, "-3")
                     }
                 }
@@ -29,7 +29,7 @@ function Find-SystemPython {
                 $ver = & $found.Source -c "import sys; print('{}.{}'.format(sys.version_info[0], sys.version_info[1]))" 2>$null
                 if ($LASTEXITCODE -eq 0 -and $ver) {
                     $parts = $ver.Trim().Split(".")
-                    if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10)) {
+                    if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
                         return @($found.Source)
                     }
                 }
@@ -48,14 +48,14 @@ if (-not (Test-Path $VenvPython)) {
     if ($UvCmd) {
         & $UvCmd.Source venv $VenvDir
         if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to create .venv with uv. Verify uv is working or install Python 3.10+ from https://www.python.org/downloads/."
+            Write-Error "Failed to create .venv with uv. Verify uv is working or install Python 3.11+ from https://www.python.org/downloads/."
             exit 1
         }
     } else {
         $SysPy = Find-SystemPython
         if (-not $SysPy) {
             Write-Host ""
-            Write-Host "ERROR: Neither 'uv' nor Python 3.10+ was found on PATH." -ForegroundColor Red
+            Write-Host "ERROR: Neither 'uv' nor Python 3.11+ was found on PATH." -ForegroundColor Red
             Write-Host "Install uv:     powershell -ExecutionPolicy ByPass -c `"irm https://astral.sh/uv/install.ps1 | iex`""
             Write-Host "Or install Python 3.11+: https://www.python.org/downloads/"
             exit 1
@@ -87,6 +87,6 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-Write-Host "[ai-osint-hub] Launching v3.0.0a3 Web Workbench ..."
+Write-Host "[ai-osint-hub] Launching v3.0.0a5.dev0 Web Workbench ..."
 & $VenvPython -m hub.cli web --open @args
 exit $LASTEXITCODE

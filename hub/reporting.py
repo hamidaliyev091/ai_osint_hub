@@ -14,17 +14,24 @@ from __future__ import annotations
 import copy
 import importlib
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hub import __version__ as HUB_VERSION
-from hub.erkg.confidence import unique_sources
+from hub.erkg.confidence import (
+    ASSESSMENT_POLICY_VERSION,
+    confidence_explanation,
+    has_unknown_collector_provenance,
+    unique_sources,
+)
 from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.models import (
     Claim,
     ClaimSource,
+    Contradiction,
     Entity,
     EntityType,
     EpistemicStatus,
@@ -49,6 +56,10 @@ _PRESERVED_DOSSIER_KEYS = frozenset({
     "cited_artifact_ids",
     "artifact_ids",
     "contradiction_id",
+    "excluded_claim_ids",
+    "snapshot_fingerprint",
+    "case_revision_fingerprint",
+    "report_affecting_content_hash",
     "hypothesis_id",
     "rule_id",
     "finding_id",
@@ -79,6 +90,16 @@ class EEUnavailableError(RuntimeError):
         self.http_status = http_status
 
 
+_ABSOLUTE_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)[^\s\"'<>|,)\];]+"
+    r"|(?<![A-Za-z0-9_.:/])/(?:Users|home|tmp|var|opt|root|mnt|srv|private)/[^\s\"'<>|,)\];]+"
+)
+_INTERNAL_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])(?:media|raw)/[A-Za-z0-9._-]+"
+)
+_REDACTED_PATH_KEYS = frozenset({"local_file", "local_artifact", "raw_output_path"})
+
+
 def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
     """Scrub PII, secrets, GPS coordinates, and proxy creds from a built dossier copy.
 
@@ -102,12 +123,16 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
             return val
         if low_key in {"gps", "coords", "gps_coords"} and val:
             return "[REDACTED:LOCATION]"
+        if low_key in _REDACTED_PATH_KEYS and val:
+            return "[REDACTED:LOCAL_PATH]"
         if isinstance(val, str):
-            return redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = redact_pii_text(scrub_proxy_credentials(val), person_names=person_names)
+            scrubbed = _ABSOLUTE_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
+            return _INTERNAL_LOCAL_PATH_RE.sub("[REDACTED:LOCAL_PATH]", scrubbed)
         if isinstance(val, list):
             return [_scrub_value(item, key_hint) for item in val]
         if isinstance(val, dict):
-            return {
+            out_dict = {
                 (
                     k
                     if str(k).lower() in _PRESERVED_DOSSIER_KEYS
@@ -115,6 +140,13 @@ def redact_dossier_pii(dossier: dict[str, Any]) -> dict[str, Any]:
                 ): _scrub_value(item, str(k))
                 for k, item in val.items()
             }
+            if (
+                out_dict.get("predicate") == "HAS_ATTRIBUTE:local_file"
+                and isinstance(out_dict.get("object"), dict)
+                and out_dict["object"].get("literal")
+            ):
+                out_dict["object"]["literal"] = "[REDACTED:LOCAL_PATH]"
+            return out_dict
         return val
 
     redacted = _scrub_value(copy_doc)
@@ -190,6 +222,19 @@ def is_visible_finding_claim(predicate: str) -> bool:
     """True when a claim belongs in client-facing Findings and status summaries."""
     pred = str(predicate or "")
     return pred != "IDENTIFIED_AS" and not is_internal_intake_claim(pred)
+
+
+def review_counts(claims: list[Claim], contradictions: list[Contradiction]) -> dict[str, int]:
+    """Count stored claims, dossier findings, and open disagreements."""
+    open_conflicts = [item for item in contradictions if not item.resolved]
+    return {
+        "stored_claim_count": len(claims),
+        "reportable_claim_count": sum(is_visible_finding_claim(claim.predicate) for claim in claims),
+        "open_conflict_count": len(open_conflicts),
+        "open_conflict_claim_count": len({
+            claim_id for item in open_conflicts for claim_id in (item.claim_a, item.claim_b)
+        }),
+    }
 
 
 def _extract_roe_attestation(investigation: dict[str, Any]) -> Optional[dict[str, str]]:
@@ -281,12 +326,27 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         if sources_list
         else list(claim.independent_sources)
     )
+    stored_status = claim.status.value
+    stored_confidence = round(claim.confidence, 3)
+    explanation = confidence_explanation(
+        sources_list,
+        contradicted=(claim.status == EpistemicStatus.CONTRADICTED),
+        hypothesis=(claim.status == EpistemicStatus.HYPOTHESIS),
+        hypothesis_confidence=claim.confidence,
+        collection_failure=(claim.status == EpistemicStatus.COLLECTION_FAILURE),
+    )
+    has_unknown_provenance = has_unknown_collector_provenance(sources_list)
+    differs_from_stored = (
+        explanation["status"] != stored_status
+        or round(float(explanation["confidence"]), 3) != stored_confidence
+    )
+    legacy_assessment = bool(differs_from_stored or has_unknown_provenance)
     return {
         "claim_id": claim.claim_id,
         "predicate": claim.predicate,
         "object": object_payload,
-        "status": claim.status.value,
-        "confidence": round(claim.confidence, 3),
+        "status": stored_status,
+        "confidence": stored_confidence,
         "independent_sources": claim.independent_sources,
         "independent_origins": independent_origins,
         "contributing_tools": contributing_tools,
@@ -303,11 +363,39 @@ def _claim_payload(claim: Claim, entity_index: dict[str, Entity],
         "direct": claim.direct,
         "first_seen": claim.first_seen,
         "updated_at": claim.updated_at,
+        "stored_policy_version": "legacy/unknown",
+        "assessment_policy_version": ASSESSMENT_POLICY_VERSION,
+        "legacy_assessment": legacy_assessment,
+        "assessment_has_unknown_provenance": has_unknown_provenance,
+        "assessment_differs_from_stored": differs_from_stored,
+        "assessment_explanation": explanation,
     }
 
 
+def _normalize_excluded_conflicts(
+    excluded_conflicts: Optional[Iterable[Any]],
+) -> Optional[dict[str, dict[str, Any]]]:
+    if excluded_conflicts is None:
+        return None
+    mapping: dict[str, dict[str, Any]] = {}
+    for item in excluded_conflicts:
+        raw = item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+        cid = str(raw.get("contradiction_id") or "").strip()
+        if not cid:
+            continue
+        mapping[cid] = {
+            "contradiction_id": cid,
+            "reason": str(raw.get("reason") or "").strip(),
+            "excluded_claim_ids": sorted({str(x) for x in (raw.get("excluded_claim_ids") or []) if x}),
+            "recorded_at": str(raw.get("recorded_at") or ""),
+            "basis": str(raw.get("basis") or "reporting_exclusion"),
+        }
+    return mapping
+
+
 def build_dossier(store: ERKGStore, target_id: str, *,
-                  generated_at: Optional[str] = None) -> dict[str, Any]:
+                  generated_at: Optional[str] = None,
+                  excluded_conflicts: Optional[Iterable[Any]] = None) -> dict[str, Any]:
     """Build the full structured dossier. Raises KeyError for unknown target."""
     investigation = store.get_investigation(target_id)
     if investigation is None:
@@ -321,10 +409,43 @@ def build_dossier(store: ERKGStore, target_id: str, *,
     contradictions = store.list_contradictions(target_id)
     entity_index = {entity.entity_id: entity for entity in entities}
     artifact_index = {artifact.artifact_id: artifact for artifact in artifacts}
+    claim_index = {claim.claim_id: claim for claim in claims}
     sources_by_claim = {
         claim.claim_id: store.get_claim_sources(claim.claim_id)
         for claim in claims
     }
+
+    excl_map = _normalize_excluded_conflicts(excluded_conflicts)
+    excluded_claim_ids: set[str] = set()
+    active_excluded_disagreements: list[dict[str, Any]] = []
+    if excl_map is not None:
+        for contradiction in sorted(contradictions, key=lambda c: c.contradiction_id):
+            if contradiction.resolved or contradiction.contradiction_id not in excl_map:
+                continue
+            decision = excl_map[contradiction.contradiction_id]
+            pair = sorted([contradiction.claim_a, contradiction.claim_b])
+            excluded_claim_ids.update(pair)
+            subj = entity_index.get(contradiction.subject_id)
+            ca = claim_index.get(contradiction.claim_a)
+            cb = claim_index.get(contradiction.claim_b)
+            active_excluded_disagreements.append({
+                "contradiction_id": contradiction.contradiction_id,
+                "basis": "reporting_exclusion",
+                "reason": _safe(decision["reason"], 1000),
+                "recorded_at": decision["recorded_at"],
+                "excluded_claim_ids": pair,
+                "subject": subj.summary() if subj else {"entity_id": contradiction.subject_id},
+                "predicate": contradiction.predicate,
+                "claim_a": (
+                    _claim_payload(ca, entity_index, artifact_index, sources_by_claim.get(ca.claim_id))
+                    if ca else None
+                ),
+                "claim_b": (
+                    _claim_payload(cb, entity_index, artifact_index, sources_by_claim.get(cb.claim_id))
+                    if cb else None
+                ),
+            })
+
     claims_by_subject: dict[str, list[Claim]] = defaultdict(list)
     for claim in claims:
         claims_by_subject[claim.subject_id].append(claim)
@@ -334,7 +455,10 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             _ENTITY_ORDER.index(e.type.value) if e.type.value in _ENTITY_ORDER else 99,
             e.canonical_value)):
         subject_claims = sorted(
-            claims_by_subject.get(entity.entity_id, []),
+            [
+                c for c in claims_by_subject.get(entity.entity_id, [])
+                if c.claim_id not in excluded_claim_ids
+            ],
             key=lambda c: (_STATUS_ORDER.get(c.status, 9), c.predicate, c.claim_id),
         )
         attributes = {}
@@ -364,7 +488,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
 
     relationships = []
     for claim in claims:
-        if claim.object_id is None:
+        if claim.object_id is None or claim.claim_id in excluded_claim_ids:
             continue
         subject = entity_index.get(claim.subject_id)
         obj = entity_index.get(claim.object_id)
@@ -383,12 +507,11 @@ def build_dossier(store: ERKGStore, target_id: str, *,
                                       r["object"]["entity_id"]))
 
     contradiction_payloads = []
-    claim_index = {claim.claim_id: claim for claim in claims}
     for contradiction in contradictions:
         claim_a = claim_index.get(contradiction.claim_a)
         claim_b = claim_index.get(contradiction.claim_b)
         subject = entity_index.get(contradiction.subject_id)
-        contradiction_payloads.append({
+        con_payload: dict[str, Any] = {
             "contradiction_id": contradiction.contradiction_id,
             "subject": subject.summary() if subject else {"entity_id": contradiction.subject_id},
             "predicate": contradiction.predicate,
@@ -412,7 +535,14 @@ def build_dossier(store: ERKGStore, target_id: str, *,
                 )
                 if claim_b else None
             ),
-        })
+        }
+        if excl_map is not None:
+            is_excl = (not contradiction.resolved) and (contradiction.contradiction_id in excl_map)
+            con_payload["excluded_from_report"] = is_excl
+            con_payload["exclusion_reason"] = (
+                _safe(excl_map[contradiction.contradiction_id]["reason"], 1000) if is_excl else ""
+            )
+        contradiction_payloads.append(con_payload)
 
     failed_runs = [entry for entry in ledger
                    if entry.status in (ExecutionStatus.ERROR, ExecutionStatus.TIMEOUT)]
@@ -594,7 +724,32 @@ def build_dossier(store: ERKGStore, target_id: str, *,
     if scope_payload.get("proxy_url"):
         scope_payload["proxy_url"] = scrub_proxy_credentials(scope_payload["proxy_url"])
 
-    return {
+    summary_payload: dict[str, Any] = {
+        "entity_count": len(entities),
+        "entity_types": entity_type_counts,
+        "claim_count": len(visible_claims),
+        "total_claim_count": len(claims),
+        "claim_statuses": claim_status_counts,
+        "relationship_count": len(relationships),
+        "artifact_count": len(artifacts),
+        "contradiction_count": len(contradictions),
+        **review_counts(claims, contradictions),
+        "vulnerability_count": len(vulnerabilities),
+        "correlated_finding_count": len(correlated_findings),
+        "visual_asset_count": len(visual_assets),
+        "ledger_statuses": ledger_status_counts,
+        "hypothesis_statuses": hypothesis_status_counts,
+        "graph": graph.summary(),
+        "objectives": [objective.model_dump(mode="json")
+                       for objective in investigation.objectives],
+    }
+    if excl_map is not None:
+        included_count = sum(1 for c in visible_claims if c.claim_id not in excluded_claim_ids)
+        summary_payload["included_claim_count"] = included_count
+        summary_payload["excluded_conflict_claim_count"] = len(excluded_claim_ids)
+        summary_payload["excluded_conflict_count"] = len(active_excluded_disagreements)
+
+    dossier_payload: dict[str, Any] = {
         "dossier_version": DOSSIER_VERSION,
         "schema_version": SCHEMA_VERSION,
         "generated_at": generated_at or utc_now(),
@@ -612,24 +767,7 @@ def build_dossier(store: ERKGStore, target_id: str, *,
             "pivot_weights": investigation.config.weights.model_dump(mode="json"),
             "min_pivot_threshold": investigation.config.min_pivot_threshold,
         },
-        "summary": {
-            "entity_count": len(entities),
-            "entity_types": entity_type_counts,
-            "claim_count": len(visible_claims),
-            "total_claim_count": len(claims),
-            "claim_statuses": claim_status_counts,
-            "relationship_count": len(relationships),
-            "artifact_count": len(artifacts),
-            "contradiction_count": len(contradictions),
-            "vulnerability_count": len(vulnerabilities),
-            "correlated_finding_count": len(correlated_findings),
-            "visual_asset_count": len(visual_assets),
-            "ledger_statuses": ledger_status_counts,
-            "hypothesis_statuses": hypothesis_status_counts,
-            "graph": graph.summary(),
-            "objectives": [objective.model_dump(mode="json")
-                           for objective in investigation.objectives],
-        },
+        "summary": summary_payload,
         "entities": entity_payloads,
         "relationships": relationships,
         "contradictions": contradiction_payloads,
@@ -653,6 +791,9 @@ def build_dossier(store: ERKGStore, target_id: str, *,
         "visual_assets": visual_assets,
         "visual_correlations": visual_correlations,
     }
+    if excl_map is not None:
+        dossier_payload["excluded_disagreements"] = active_excluded_disagreements
+    return dossier_payload
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -695,15 +836,17 @@ def render_markdown(dossier: dict[str, Any]) -> str:
         "| Field | Value |",
         "|---|---|",
         f"| Target | `{target_id}` |",
-        f"| Status | **{investigation['status']}** |",
+        f"| Run status | **{investigation['status']}** |",
         f"| Stop reason | `{investigation['stop_reason'] or 'n/a'}` |",
         f"| Generated | {dossier['generated_at']} |",
         f"| Iterations / tool calls | {investigation['iterations']} / "
         f"{investigation['tool_calls']} |",
-        f"| Entities / claims / edges | {summary['entity_count']} / "
-        f"{summary['claim_count']} / {summary['relationship_count']} |",
+        f"| Entities / edges | {summary['entity_count']} / {summary['relationship_count']} |",
+        f"| Stored claims | {summary['stored_claim_count']} |",
+        f"| Reportable claims | {summary['reportable_claim_count']} |",
         f"| Evidence artifacts | {summary['artifact_count']} |",
-        f"| Contradictions | {summary['contradiction_count']} |",
+        f"| Open conflicts | {summary['open_conflict_count']} |",
+        f"| Claims in open conflicts | {summary['open_conflict_claim_count']} |",
         f"| Scope (allowed domains) | {_md_value(scoped_domains)} |",
         "",
     ]
@@ -783,9 +926,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             }
             attribute_text = ""
             if attributes:
+                attr_items = list(attributes.items())
                 attribute_text = " — " + ", ".join(
                     f"`{_md_value(key)}={_md_value(value, 60)}`"
-                    for key, value in list(attributes.items())[:6])
+                    for key, value in attr_items[:6])
+                if len(attr_items) > 6:
+                    attribute_text += f" (+{len(attr_items) - 6} more)"
             lines.append(f"- **`{_md_value(entity['value'])}`** "
                          f"(`{entity['entity_id']}`){attribute_text}")
             visible_claims = [
@@ -793,7 +939,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                 for claim in entity.get("claims", [])
                 if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
-            for claim in visible_claims[:25]:
+            for claim in visible_claims:
                 if "entity" in claim["object"] and claim["object"].get("entity"):
                     object_text = (f"{claim['object']['entity']['type']}:"
                                    f"{_md_value(claim['object']['entity']['value'])}")
@@ -806,9 +952,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"**{claim['status']}** (confidence {claim['confidence']:.2f}; "
                     f"sources: {', '.join(claim['independent_sources']) or 'none'}) "
                     f"{_cite(claim['artifact_ids'])}")
-            remaining = len(visible_claims) - 25
-            if remaining > 1:
-                lines.append(f"  - _… {remaining} more claim(s) in JSON dossier_")
+        if len(group) > 50:
+            rem = len(group) - 50
+            lines.append(
+                f"- _… {rem} more {entity_type.replace('_', ' ')} "
+                f"entit{'y' if rem == 1 else 'ies'} in JSON dossier_"
+            )
         lines.append("")
 
     # ── 3. Relationships ──
@@ -862,6 +1011,44 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"{_cite(claim['artifact_ids'])}")
             lines.append("")
     lines.append("")
+
+    excluded_disagreements = dossier.get("excluded_disagreements") or []
+    if excluded_disagreements:
+        lines += [
+            f"## {next_sec()}. Excluded Disagreements & Limitations",
+            "",
+            "> Reporting exclusion removes both sides of a disagreement from active Findings "
+            "and Relationships. It is a reporting choice and does not adjudicate truth or make "
+            "either claim true.",
+            "",
+        ]
+        for excl in excluded_disagreements:
+            subject = excl.get("subject") or {}
+            subject_text = (
+                f"{subject.get('type', '?')}:"
+                f"{_md_value(subject.get('value', subject.get('entity_id', '')))}"
+            )
+            lines += [
+                f"### `{excl['contradiction_id']}` — Excluded (`{excl.get('basis', 'reporting_exclusion')}`)",
+                "",
+                f"Subject: `{subject_text}` · predicate `{excl.get('predicate')}` · "
+                f"Excluded claim IDs: {', '.join(f'`{c}`' for c in excl.get('excluded_claim_ids') or [])}",
+                "",
+                f"**Reason:** {_md_value(excl.get('reason') or '', 1000)}",
+                "",
+            ]
+            for label in ("claim_a", "claim_b"):
+                claim = excl.get(label)
+                if not claim:
+                    continue
+                values = claim["object"].get("literal")
+                if values is None and claim["object"].get("entity"):
+                    values = claim["object"]["entity"].get("value")
+                lines.append(
+                    f"- {label} (`{claim['claim_id']}`): `{_md_value(values, 120)}` — "
+                    f"**{claim['status']}** {_cite(claim['artifact_ids'])}"
+                )
+            lines.append("")
 
     # ── 5. Gaps / dead ends / unverified hypotheses ──
     gaps = dossier["collection_gaps"]
@@ -977,7 +1164,13 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             "|---|---|---|---|---|",
         ]
         for vuln in vulnerabilities:
-            targets = ", ".join(_md_value(t, 60) for t in (vuln.get("affected_targets") or [])[:5]) or _md_value(vuln.get("matched_at") or "—", 60)
+            raw_targets = vuln.get("affected_targets") or []
+            if raw_targets:
+                targets = ", ".join(_md_value(t, 60) for t in raw_targets[:5])
+                if len(raw_targets) > 5:
+                    targets += f" (+{len(raw_targets) - 5} more)"
+            else:
+                targets = _md_value(vuln.get("matched_at") or "—", 60)
             lines.append(
                 f"| `{_md_value(vuln.get('value'), 80)}` | {_md_value(vuln.get('severity', 'info'), 20)} "
                 f"| {vuln.get('status')} | {targets} | {_cite(vuln.get('artifact_ids') or [])} |"
@@ -1002,6 +1195,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"| `{_md_value(asset.get('phash') or '—', 20)}` "
                     f"| {gps_txt} | {sig_txt} | {_cite(asset.get('artifact_ids') or [])} |"
                 )
+            if len(visual_assets) > 50:
+                lines.append(f"\n_… {len(visual_assets) - 50} more visual asset(s) in JSON dossier._")
             lines.append("")
         if visual_corr:
             lines += [
@@ -1016,6 +1211,10 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     f"- `{_md_value(corr.get('cluster_id'), 40)}` ({match_types}): "
                     f"{len(corr.get('entity_ids') or [])} asset(s) — "
                     f"max score={corr.get('max_score', 0.0)}"
+                )
+            if len(visual_corr) > 30:
+                lines.append(
+                    f"- _… {len(visual_corr) - 30} more visual similarity cluster(s) in JSON dossier_"
                 )
             lines.append("")
 
@@ -1295,10 +1494,12 @@ footer {{
     # Summary cards.
     counters = [
         ("Entities", summary.get("entity_count", 0)),
-        ("Claims", summary.get("claim_count", 0)),
+        ("Stored claims", summary.get("stored_claim_count", 0)),
+        ("Reportable claims", summary.get("reportable_claim_count", 0)),
         ("Relationships", summary.get("relationship_count", 0)),
         ("Evidence artifacts", summary.get("artifact_count", 0)),
-        ("Contradictions", summary.get("contradiction_count", 0)),
+        ("Open conflicts", summary.get("open_conflict_count", 0)),
+        ("Claims in open conflicts", summary.get("open_conflict_claim_count", 0)),
     ]
     parts.append(f'<h2>{next_sec()}. Executive Summary</h2><div class="grid">')
     for label, value in counters:
@@ -1345,9 +1546,12 @@ footer {{
             }
             attr_text = ""
             if attributes:
+                attr_items = list(attributes.items())
                 attr_text = " — " + ", ".join(
                     f"<code>{_h(k, 60)}={_h(v, 80)}</code>"
-                    for k, v in list(attributes.items())[:6])
+                    for k, v in attr_items[:6])
+                if len(attr_items) > 6:
+                    attr_text += f' <span class="muted">(+{len(attr_items) - 6} more)</span>'
             parts.append(f"<div><b>{_h(entity.get('value'))}</b>"
                          f"{attr_text}</div>")
             visible_claims = [
@@ -1355,7 +1559,7 @@ footer {{
                 for claim in (entity.get("claims") or [])
                 if is_visible_finding_claim(str(claim.get("predicate") or ""))
             ]
-            for claim in visible_claims[:40]:
+            for claim in visible_claims:
                 obj = claim.get("object") or {}
                 if isinstance(obj.get("entity"), dict):
                     object_text = (f"{_h(obj['entity'].get('type'))}:"
@@ -1364,9 +1568,12 @@ footer {{
                     object_text = f"<code>{_h(obj.get('literal'), 120)}</code>"
                 else:
                     object_text = _h(obj.get("entity_id", "?"))
+                claim_ev = claim.get("evidence") or []
                 artifacts = ", ".join(
                     f"<code>{_h(a.get('artifact_id'))}</code>"
-                    for a in (claim.get("evidence") or [])[:4])
+                    for a in claim_ev[:4])
+                if len(claim_ev) > 4:
+                    artifacts += f" (+{len(claim_ev) - 4} more)"
                 parts.append(
                     f'<div class="claim">↳ <code>{_h(claim.get("predicate"))}</code> '
                     f'→ {object_text} <span class="badge {_h(claim.get("status"))}">'
@@ -1374,6 +1581,12 @@ footer {{
                     f'<span class="muted">conf {_h(claim.get("confidence"))} · '
                     f'sources {_h(", ".join(claim.get("independent_sources") or []))}</span> '
                     f'<span class="artifact">{artifacts}</span></div>')
+        if len(group) > 100:
+            rem = len(group) - 100
+            parts.append(
+                f'<p class="muted">… {rem} more {_h(entity_type.replace("_", " "))} '
+                f'entit{"y" if rem == 1 else "ies"} in JSON dossier.</p>'
+            )
 
     # Relationships.
     parts.append(f"<h2>{next_sec()}. Relationship Map</h2>")
@@ -1386,8 +1599,10 @@ footer {{
         for relationship in relationships[:250]:
             subject = relationship.get("subject") or {}
             obj = relationship.get("object") or {}
-            cites = ", ".join(f"<code>{_h(a)}</code>"
-                              for a in (relationship.get("artifact_ids") or [])[:3])
+            rel_aids = relationship.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(a)}</code>" for a in rel_aids[:3])
+            if len(rel_aids) > 3:
+                cites += f" (+{len(rel_aids) - 3} more)"
             parts.append(
                 f"<tr><td>{_h(subject.get('value'), 120)}</td>"
                 f"<td><code>{_h(relationship.get('predicate'))}</code></td>"
@@ -1397,6 +1612,10 @@ footer {{
                 f"<td>{_h(relationship.get('confidence'))}</td>"
                 f"<td>{cites}</td></tr>")
         parts.append("</table>")
+        if len(relationships) > 250:
+            parts.append(
+                f'<p class="muted">… {len(relationships) - 250} more edge(s) in JSON dossier.</p>'
+            )
 
     # Contradictions.
     parts.append(f"<h2>{next_sec()}. Contradictions</h2>")
@@ -1414,12 +1633,51 @@ footer {{
             value = obj.get("literal")
             if value is None and isinstance(obj.get("entity"), dict):
                 value = obj["entity"].get("value")
-            cites = ", ".join(f"<code>{_h(a)}</code>"
-                              for a in (claim.get("artifact_ids") or [])[:3])
+            claim_aids = claim.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(a)}</code>" for a in claim_aids[:3])
+            if len(claim_aids) > 3:
+                cites += f" (+{len(claim_aids) - 3} more)"
             parts.append(
                 f'<div class="claim">{_h(label)}: <code>{_h(value, 160)}</code> '
                 f'<span class="badge CONTRADICTED">CONTRADICTED</span> '
                 f'<span class="artifact">{cites}</span></div>')
+
+    excluded_disagreements = dossier.get("excluded_disagreements") or []
+    if excluded_disagreements:
+        parts.append(f"<h2>{next_sec()}. Excluded Disagreements &amp; Limitations</h2>")
+        parts.append(
+            '<p class="muted">Reporting exclusion removes both sides of a disagreement '
+            "from active Findings and Relationships. It is a reporting choice and does "
+            "not adjudicate truth or make either claim true.</p>"
+        )
+        for excl in excluded_disagreements:
+            subject = excl.get("subject") or {}
+            excl_ids = ", ".join(
+                f"<code>{_h(cid)}</code>" for cid in (excl.get("excluded_claim_ids") or [])
+            )
+            parts.append(
+                f"<h3><code>{_h(excl.get('contradiction_id'))}</code> — "
+                f"{_h(subject.get('value', subject.get('entity_id')))} · "
+                f"<code>{_h(excl.get('predicate'))}</code></h3>"
+                f"<p><b>Excluded claim IDs:</b> {excl_ids}<br>"
+                f"<b>Basis:</b> <code>{_h(excl.get('basis', 'reporting_exclusion'))}</code><br>"
+                f"<b>Reason:</b> {_h(excl.get('reason') or '', 1000)}</p>"
+            )
+            for label in ("claim_a", "claim_b"):
+                claim = excl.get(label) or {}
+                obj = claim.get("object") or {}
+                value = obj.get("literal")
+                if value is None and isinstance(obj.get("entity"), dict):
+                    value = obj["entity"].get("value")
+                claim_aids = claim.get("artifact_ids") or []
+                cites = ", ".join(f"<code>{_h(a)}</code>" for a in claim_aids[:3])
+                if len(claim_aids) > 3:
+                    cites += f" (+{len(claim_aids) - 3} more)"
+                parts.append(
+                    f'<div class="claim">{_h(label)} (<code>{_h(claim.get("claim_id"))}</code>): '
+                    f'<code>{_h(value, 160)}</code> <span class="badge CONTRADICTED">CONTRADICTED</span> '
+                    f'<span class="artifact">{cites}</span></div>'
+                )
 
     # Gaps.
     gaps = dossier.get("collection_gaps") or {}
@@ -1483,6 +1741,10 @@ footer {{
                 f'<td><div class="snippet">{_h(artifact.get("raw_evidence_snippet"), 300)}'
                 f"</div></td></tr>")
         parts.append("</table>")
+        if len(artifacts) > 300:
+            parts.append(
+                f'<p class="muted">… {len(artifacts) - 300} more artifact(s) in JSON dossier.</p>'
+            )
 
     parts.append(
         f"<h2>{next_sec()}. Method &amp; Epistemic Model</h2>"
@@ -1510,11 +1772,13 @@ footer {{
         )
         for insight in ai_insights:
             prov = insight.get("epistemic_provenance") or "AI_INFERRED"
+            valid_cites = [aid for aid in (insight.get("cited_artifact_ids") or []) if aid]
             cites = ", ".join(
                 f"<code>{_h(aid)}</code>"
-                for aid in (insight.get("cited_artifact_ids") or [])[:12]
-                if aid
+                for aid in valid_cites[:12]
             )
+            if len(valid_cites) > 12:
+                cites += f" (+{len(valid_cites) - 12} more)"
             parts.append('<div class="ai-item">')
             parts.append(
                 f'<div><span class="badge AI_INFERRED">{_h(prov, 40)}</span> '
@@ -1537,8 +1801,17 @@ footer {{
         parts.append(f"<h2>{next_sec()}. Security &amp; Vulnerability Findings</h2>")
         parts.append("<table><tr><th>Finding</th><th>Severity</th><th>Status</th><th>Targets</th><th>Evidence</th></tr>")
         for vuln in vulnerabilities:
-            targets = ", ".join(_h(t, 80) for t in (vuln.get("affected_targets") or [])[:5]) or _h(vuln.get("matched_at") or "—", 80)
-            cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (vuln.get("artifact_ids") or [])[:8])
+            raw_targets = vuln.get("affected_targets") or []
+            if raw_targets:
+                targets = ", ".join(_h(t, 80) for t in raw_targets[:5])
+                if len(raw_targets) > 5:
+                    targets += f" (+{len(raw_targets) - 5} more)"
+            else:
+                targets = _h(vuln.get("matched_at") or "—", 80)
+            vuln_aids = vuln.get("artifact_ids") or []
+            cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in vuln_aids[:8])
+            if len(vuln_aids) > 8:
+                cites += f" (+{len(vuln_aids) - 8} more)"
             parts.append(
                 f"<tr><td><code>{_h(vuln.get('value'), 120)}</code></td>"
                 f"<td>{_h(vuln.get('severity', 'info'), 24)}</td>"
@@ -1556,7 +1829,10 @@ footer {{
             for asset in visual_assets[:50]:
                 gps_txt = _h(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 60)
                 sig_txt = _h(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 120)
-                cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in (asset.get("artifact_ids") or [])[:6])
+                asset_aids = asset.get("artifact_ids") or []
+                cites = ", ".join(f"<code>{_h(aid)}</code>" for aid in asset_aids[:6])
+                if len(asset_aids) > 6:
+                    cites += f" (+{len(asset_aids) - 6} more)"
                 parts.append(
                     f"<tr><td><code>{_h(asset.get('filename') or asset.get('entity_id'), 80)}</code></td>"
                     f"<td><code>{_h(str(asset.get('sha256', ''))[:16])}…</code></td>"
@@ -1564,6 +1840,10 @@ footer {{
                     f"<td>{gps_txt}</td><td>{sig_txt}</td><td>{cites}</td></tr>"
                 )
             parts.append("</table>")
+            if len(visual_assets) > 50:
+                parts.append(
+                    f'<p class="muted">… {len(visual_assets) - 50} more visual asset(s) in JSON dossier.</p>'
+                )
         if visual_corr:
             parts.append('<p class="muted">Visual similarity correlations (pHash / CLIP cosine) are investigative leads requiring analyst verification.</p><ul>')
             for corr in visual_corr[:30]:
@@ -1574,6 +1854,10 @@ footer {{
                     f"max score={_h(corr.get('max_score', 0.0))}</li>"
                 )
             parts.append("</ul>")
+            if len(visual_corr) > 30:
+                parts.append(
+                    f'<p class="muted">… {len(visual_corr) - 30} more visual similarity cluster(s) in JSON dossier.</p>'
+                )
 
     correlated = dossier.get("correlated_findings") or []
     if correlated:
@@ -1583,9 +1867,12 @@ footer {{
             "<th>Status</th><th>Summary</th><th>Evidence</th></tr>"
         )
         for cf in correlated:
+            cf_aids = cf.get("cited_artifact_ids") or []
             cites = ", ".join(
-                f"<code>{_h(aid)}</code>" for aid in (cf.get("cited_artifact_ids") or [])[:8]
+                f"<code>{_h(aid)}</code>" for aid in cf_aids[:8]
             )
+            if len(cf_aids) > 8:
+                cites += f" (+{len(cf_aids) - 8} more)"
             parts.append(
                 f"<tr><td><code>{_h(cf.get('rule_id'), 50)}</code></td>"
                 f"<td>{_h(cf.get('title'), 100)}</td>"
@@ -1610,9 +1897,15 @@ def write_report(store: ERKGStore, target_id: str, *, fmt: str = "md",
                  branding: Any = None,
                  redact_pii: bool = False,
                  license_path: Optional[str] = None,
-                 license_pubkey: Optional[str] = None) -> dict[str, Any]:
+                 license_pubkey: Optional[str] = None,
+                 excluded_conflicts: Optional[Iterable[Any]] = None) -> dict[str, Any]:
     """Build and optionally persist a dossier (OSS md/json/html or EE pdf/docx)."""
-    dossier = build_dossier(store, target_id, generated_at=generated_at)
+    dossier = build_dossier(
+        store,
+        target_id,
+        generated_at=generated_at,
+        excluded_conflicts=excluded_conflicts,
+    )
     if redact_pii:
         dossier = redact_dossier_pii(dossier)
 

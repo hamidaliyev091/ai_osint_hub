@@ -41,6 +41,7 @@ from hub.models import (
     InvestigationState,
     IterationRecord,
     Objective,
+    PROVENANCE_AI_INFERRED,
     PolicyAuditEvent,
     RunStatus,
     ScopeConfig,
@@ -898,13 +899,14 @@ class ERKGStore:
         if existing is not None:
             claim_id = existing["claim_id"]
             if artifact_id:
-                self._write(
+                cursor = self._write(
                     """INSERT OR IGNORE INTO claim_artifacts
                        (claim_id, artifact_id, source_tool, upstream_origin, snippet, direct)
                        VALUES (?,?,?,?,?,?)""",
                     (claim_id, artifact_id, source_tool, upstream_origin, snippet[:2000], int(direct)),
                 )
-            self._recompute_claim(claim_id)
+                if cursor.rowcount > 0:
+                    self._recompute_claim(claim_id)
             return self.get_claim(claim_id)  # type: ignore[return-value]
 
         # New claim: check for a functional conflict with a different object.
@@ -921,18 +923,26 @@ class ERKGStore:
                             object_id if object_id is not None else literal_json)
         sources: list[ClaimSource] = []
         if artifact_id is not None:
+            if confidence_hint is not None:
+                rel, rel_basis = confidence_hint, "confidence_hint"
+            else:
+                rel, rel_basis = epistemic.reliability_for_tool_with_basis(source_tool)
             sources = [ClaimSource(
                 source_tool=source_tool,
                 upstream_origin=upstream_origin,
-                reliability=(confidence_hint if confidence_hint is not None
-                             else epistemic.reliability_for_tool(source_tool)),
+                reliability=rel,
+                reliability_basis=rel_basis,
                 artifact_id=artifact_id,
                 direct=direct,
                 snippet=snippet[:500],
             )]
         status, confidence = epistemic.assess(
             sources,
-            hypothesis_confidence=confidence_hint or epistemic.HYPOTHESIS_CONFIDENCE,
+            hypothesis_confidence=(
+                confidence_hint
+                if confidence_hint is not None
+                else epistemic.HYPOTHESIS_CONFIDENCE
+            ),
         )
         deduped = epistemic.unique_sources([s for s in sources if s.artifact_id])
         self._write(
@@ -1025,11 +1035,10 @@ class ERKGStore:
                  epistemic.CONTRADICTED_CONFIDENCE, timestamp, claim_id),
             )
 
-    def _recompute_claim(self, claim_id: str) -> None:
-        claim_row = self._query_one("SELECT * FROM claims WHERE claim_id=?", (claim_id,))
-        if claim_row is None:
-            return
-        sources = self.get_claim_sources(claim_id)
+    def _claim_adjudication_flags(
+        self, claim_row: sqlite3.Row, sources: list[ClaimSource]
+    ) -> dict[str, Any]:
+        claim_id = claim_row["claim_id"]
         contradicted = self._query_one(
             """SELECT 1 FROM contradictions
                WHERE (claim_a=? OR claim_b=?)
@@ -1040,11 +1049,36 @@ class ERKGStore:
                LIMIT 1""",
             (claim_id, claim_id, claim_id),
         ) is not None
-        hypothesis = claim_row["status"] == EpistemicStatus.HYPOTHESIS.value and not sources
-        status, confidence = epistemic.assess(
-            sources, contradicted=contradicted,
-            hypothesis_confidence=claim_row["confidence"] if hypothesis else 0.30,
+        all_ai_inferred = bool(sources) and all(
+            (s.source_tool or "").strip().lower() == PROVENANCE_AI_INFERRED.lower()
+            for s in sources
         )
+        hypothesis = (
+            claim_row["status"] == EpistemicStatus.HYPOTHESIS.value
+            and (not sources or all_ai_inferred)
+        )
+        collection_failure = (
+            claim_row["status"] == EpistemicStatus.COLLECTION_FAILURE.value
+            and not sources
+        )
+        return {
+            "contradicted": contradicted,
+            "hypothesis": hypothesis,
+            "hypothesis_confidence": (
+                claim_row["confidence"]
+                if hypothesis
+                else epistemic.HYPOTHESIS_CONFIDENCE
+            ),
+            "collection_failure": collection_failure,
+        }
+
+    def _recompute_claim(self, claim_id: str) -> None:
+        claim_row = self._query_one("SELECT * FROM claims WHERE claim_id=?", (claim_id,))
+        if claim_row is None:
+            return
+        sources = self.get_claim_sources(claim_id)
+        flags = self._claim_adjudication_flags(claim_row, sources)
+        status, confidence = epistemic.assess(sources, **flags)
         direct_flag = int(any(s.direct for s in sources)) if sources else int(claim_row["direct"])
         deduped = epistemic.unique_sources(sources)
         self._write(
@@ -1056,6 +1090,73 @@ class ERKGStore:
                 direct_flag, utc_now(), claim_id,
             ),
         )
+
+    def reassess_claim(self, claim_id: str) -> dict[str, Any]:
+        """Read-only before/after epistemic reassessment for a single stored claim."""
+        claim_row = self._query_one("SELECT * FROM claims WHERE claim_id=?", (claim_id,))
+        if claim_row is None:
+            raise KeyError(f"claim not found: {claim_id}")
+        sources = self.get_claim_sources(claim_id)
+        flags = self._claim_adjudication_flags(claim_row, sources)
+        explanation = epistemic.assess_detailed(sources, **flags)
+        stored_status = str(claim_row["status"])
+        stored_confidence = round(float(claim_row["confidence"]), 3)
+        reassessed_status = str(explanation["status"])
+        reassessed_confidence = round(float(explanation["confidence"]), 3)
+        differs_from_stored = (
+            reassessed_status != stored_status
+            or reassessed_confidence != stored_confidence
+        )
+        has_unknown_provenance = epistemic.has_unknown_collector_provenance(sources)
+        legacy_assessment = bool(differs_from_stored or has_unknown_provenance)
+        return {
+            "claim_id": claim_id,
+            "investigation_id": claim_row["investigation_id"],
+            "subject_id": claim_row["subject_id"],
+            "predicate": claim_row["predicate"],
+            "stored_status": stored_status,
+            "stored_confidence": stored_confidence,
+            "stored_policy_version": "legacy/unknown",
+            "legacy_assessment": legacy_assessment,
+            "assessment_has_unknown_provenance": has_unknown_provenance,
+            "assessment_differs_from_stored": differs_from_stored,
+            "reassessed_status": reassessed_status,
+            "reassessed_confidence": reassessed_confidence,
+            "policy_version": epistemic.ASSESSMENT_POLICY_VERSION,
+            "changed": differs_from_stored,
+            "explanation": explanation,
+        }
+
+    def reassess_case(self, investigation_id: str) -> dict[str, Any]:
+        """Read-only before/after epistemic reassessment for all claims in a case."""
+        if not self.investigation_exists(investigation_id):
+            raise KeyError(f"investigation not found: {investigation_id}")
+        rows = self._query_all(
+            "SELECT claim_id FROM claims WHERE investigation_id=? ORDER BY claim_id",
+            (investigation_id,),
+        )
+        results = [self.reassess_claim(row["claim_id"]) for row in rows]
+        legacy_count = sum(1 for item in results if item["legacy_assessment"])
+        return {
+            "target_id": investigation_id,
+            "investigation_id": investigation_id,
+            "policy_version": epistemic.ASSESSMENT_POLICY_VERSION,
+            "stored_policy_version": "legacy/unknown",
+            "legacy_assessment": legacy_count > 0,
+            "legacy_assessment_count": legacy_count,
+            "read_only": True,
+            "total_claims": len(results),
+            "changed_count": sum(1 for item in results if item["changed"]),
+            "status_changed_count": sum(
+                1 for item in results if item["reassessed_status"] != item["stored_status"]
+            ),
+            "confidence_changed_count": sum(
+                1
+                for item in results
+                if item["reassessed_confidence"] != item["stored_confidence"]
+            ),
+            "claims": results,
+        }
 
     def get_claim(self, claim_id: str) -> Optional[Claim]:
         row = self._query_one("SELECT * FROM claims WHERE claim_id=?", (claim_id,))
@@ -1131,10 +1232,12 @@ class ERKGStore:
         )
         sources: list[ClaimSource] = []
         for row in rows:
+            rel, rel_basis = epistemic.reliability_for_tool_with_basis(row["source_tool"])
             sources.append(ClaimSource(
                 source_tool=row["source_tool"],
                 upstream_origin=row["upstream_origin"] if "upstream_origin" in row.keys() else "",
-                reliability=epistemic.reliability_for_tool(row["source_tool"]),
+                reliability=rel,
+                reliability_basis=rel_basis,
                 artifact_id=row["artifact_id"],
                 direct=bool(row["direct"]),
                 snippet=row["snippet"],

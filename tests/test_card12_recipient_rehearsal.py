@@ -1,0 +1,622 @@
+"""Card 12 regression tests: recipient rehearsal packs, offline verify, EE refusal & DOCX tamper."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import shutil
+import sqlite3
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from docx import Document
+from fastapi.testclient import TestClient
+
+from ee import licensing
+from hub.bundle import export_case_bundle
+from hub.cli import main as cli_main
+from hub.demo import DEMO_TARGET_ID, seed_demo_case
+from hub.erkg.store import ERKGStore
+from hub.models import (
+    BudgetConfig,
+    Entity,
+    EntityType,
+    EvidenceArtifact,
+    InvestigationConfig,
+    InvestigationState,
+    OperationalProfile,
+    RunStatus,
+    ScopeConfig,
+)
+from hub.receipt import prepare_delivery, verify_delivery_package
+from hub.reporting import EEUnavailableError, redact_dossier_pii
+from hub.review import approve_review_snapshot, case_review, exclude_conflict
+from hub.security.signing import generate_keypair
+from hub.service import InvestigationService
+from hub.web import create_app
+
+ISSUED_AT = "2026-12-27T09:00:00Z"
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _iter_json_strings(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+    elif isinstance(obj, dict):
+        for key, val in obj.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_json_strings(val)
+
+
+def _assert_no_leaks_in_json(raw_text: str, forbidden: tuple[str, ...]) -> None:
+    parsed = json.loads(raw_text)
+    decoded_strings = list(_iter_json_strings(parsed))
+    for item in forbidden:
+        assert item not in raw_text, f"Raw JSON leak {item!r}"
+        for s in decoded_strings:
+            assert item not in s, f"Decoded JSON value leak {item!r} in {s!r}"
+            if "\\" in item or "/" in item:
+                norm_item = item.replace("\\", "/").lower()
+                assert norm_item not in s.replace("\\", "/").lower(), (
+                    f"Normalized path leak {item!r} in {s!r}"
+                )
+
+
+def _seed_reviewed_case(inv_root: Path, target_id: str = "case_northstar_eval") -> Path:
+    case_dir = inv_root / target_id
+    raw_dir = case_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    crtsh_bytes = json.dumps(
+        {
+            "synthetic": True,
+            "source": "crtsh_lookup",
+            "common_name": "northstar-eval.invalid",
+            "observed_ip": "198.51.100.42",
+        },
+        indent=2,
+    ).encode("utf-8")
+    dns_bytes = json.dumps(
+        {
+            "synthetic": True,
+            "source": "dns_lookup",
+            "domain": "northstar-eval.invalid",
+            "records": {"A": ["198.51.100.42"]},
+        },
+        indent=2,
+    ).encode("utf-8")
+    (raw_dir / "crtsh_01.json").write_bytes(crtsh_bytes)
+    (raw_dir / "dns_01.json").write_bytes(dns_bytes)
+
+    scope = ScopeConfig(
+        profile=OperationalProfile.STANDARD,
+        allow_domains=["northstar-eval.invalid"],
+    )
+    cfg = InvestigationConfig(
+        target_id=target_id,
+        raw_input="northstar-eval.invalid",
+        scope=scope,
+        budgets=BudgetConfig(max_iterations=2, max_tool_calls=4),
+    )
+    state = InvestigationState(
+        target_id=target_id,
+        raw_input="northstar-eval.invalid",
+        title="Northstar Evaluation Synthetic Case",
+        status=RunStatus.COMPLETED,
+        config=cfg,
+        created_at=ISSUED_AT,
+        updated_at=ISSUED_AT,
+    )
+
+    store = ERKGStore(case_dir / "erkg.sqlite3", investigation_id=target_id)
+    try:
+        store.create_investigation(state)
+        art_crtsh = EvidenceArtifact(
+            artifact_id="art_crtsh_01",
+            investigation_id=target_id,
+            source_tool="crtsh_lookup",
+            invocation_params_hash=_sha256(b"crtsh_lookup:northstar-eval.invalid"),
+            timestamp_utc=ISSUED_AT,
+            raw_evidence_snippet="SAN northstar-eval.invalid -> 198.51.100.42",
+            raw_output_sha256=_sha256(crtsh_bytes),
+            parser_version="2.0.0",
+            raw_output_path="raw/crtsh_01.json",
+            stdout_bytes=len(crtsh_bytes),
+            truncated=False,
+        )
+        art_dns = EvidenceArtifact(
+            artifact_id="art_dns_01",
+            investigation_id=target_id,
+            source_tool="dns_lookup",
+            invocation_params_hash=_sha256(b"dns_lookup:northstar-eval.invalid"),
+            timestamp_utc=ISSUED_AT,
+            raw_evidence_snippet="A northstar-eval.invalid -> 198.51.100.42",
+            raw_output_sha256=_sha256(dns_bytes),
+            parser_version="2.0.0",
+            raw_output_path="raw/dns_01.json",
+            stdout_bytes=len(dns_bytes),
+            truncated=False,
+        )
+        store.add_artifact(art_crtsh)
+        store.add_artifact(art_dns)
+
+        dom = Entity(
+            entity_id="ent_ns_domain",
+            investigation_id=target_id,
+            type=EntityType.DOMAIN,
+            canonical_value="northstar-eval.invalid",
+            display_value="northstar-eval.invalid",
+            first_seen=ISSUED_AT,
+            last_seen=ISSUED_AT,
+            created_by_artifact=art_crtsh.artifact_id,
+        )
+        ip_ent = Entity(
+            entity_id="ent_ns_ip",
+            investigation_id=target_id,
+            type=EntityType.IP,
+            canonical_value="198.51.100.42",
+            display_value="198.51.100.42",
+            first_seen=ISSUED_AT,
+            last_seen=ISSUED_AT,
+            created_by_artifact=art_dns.artifact_id,
+        )
+        store.insert_entity(target_id, dom)
+        store.insert_entity(target_id, ip_ent)
+
+        store.upsert_claim(
+            target_id,
+            dom.entity_id,
+            "RESOLVES_TO",
+            object_id=ip_ent.entity_id,
+            artifact_id=art_crtsh.artifact_id,
+            source_tool="crtsh_lookup",
+            timestamp=ISSUED_AT,
+            direct=True,
+            snippet="crtsh_lookup: northstar-eval.invalid -> 198.51.100.42",
+        )
+        store.upsert_claim(
+            target_id,
+            dom.entity_id,
+            "RESOLVES_TO",
+            object_id=ip_ent.entity_id,
+            artifact_id=art_dns.artifact_id,
+            source_tool="dns_lookup",
+            timestamp=ISSUED_AT,
+            direct=True,
+            snippet="dns_lookup: northstar-eval.invalid -> 198.51.100.42",
+        )
+    finally:
+        store.close()
+    return case_dir
+
+
+def _approve_profile(
+    inv_root: Path,
+    target_id: str,
+    profile: dict[str, Any],
+) -> str:
+    rev = case_review(
+        inv_root,
+        target_id,
+        audience="client_redacted",
+        redaction_profile=profile,
+    )
+    snap_fp = rev["snapshot"]["snapshot_fingerprint"]
+    approved = approve_review_snapshot(
+        inv_root,
+        target_id,
+        expected_snapshot_fingerprint=snap_fp,
+        audience="client_redacted",
+        redaction_profile=profile,
+    )
+    return approved["snapshot"]["snapshot_fingerprint"]
+
+
+def _make_signed_ee_license(tmp_path: Path) -> tuple[Path, str]:
+    priv_pem, pub_b64, _kid = generate_keypair()
+    now = datetime.now(timezone.utc)
+    signed = licensing.sign_license(
+        {
+            "license_id": "lic-card12-test-001",
+            "licensee": "Synthetic Card 12 Test Org",
+            "tier": "consultancy",
+            "features": ["white_label_pdf", "white_label_docx"],
+            "issued_at": (now - timedelta(days=1)).isoformat(),
+            "expires_at": (now + timedelta(days=30)).isoformat(),
+        },
+        priv_pem,
+    )
+    lic_path = tmp_path / "synthetic_ee_license.json"
+    lic_path.write_text(signed.model_dump_json(indent=2), encoding="utf-8")
+    return lic_path, pub_b64
+
+
+def test_aurora_disagreement_rehearsal_and_isolated_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    gen_home = tmp_path / "gen_hub_home"
+    inv_root = gen_home / "investigations"
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(gen_home))
+
+    priv, pub, _kid = generate_keypair()
+    priv_path = tmp_path / "aurora_signer.pem"
+    pub_path = tmp_path / "aurora_trusted_signer.pub"
+    priv_path.write_bytes(priv)
+    pub_path.write_text(pub + "\n", encoding="ascii")
+
+    seed_demo_case(gen_home, overwrite=True)
+    initial_rev = case_review(inv_root, DEMO_TARGET_ID)
+    open_cons = [c for c in initial_rev["snapshot"]["conflict_dispositions"] if not c.get("resolved")]
+    assert len(open_cons) == 1
+    exclude_conflict(
+        inv_root,
+        DEMO_TARGET_ID,
+        open_cons[0]["contradiction_id"],
+        reason="Excluded unresolved timezone disagreement from synthetic rehearsal delivery.",
+    )
+
+    profile = {
+        "report_redact_pii": True,
+        "include_archive": True,
+        "archive_redact_pii": True,
+        "keep_stripped_media": False,
+    }
+    _approve_profile(inv_root, DEMO_TARGET_ID, profile)
+    pkg_dir = tmp_path / "aurora_package"
+    res = prepare_delivery(
+        inv_root,
+        DEMO_TARGET_ID,
+        out_dir=pkg_dir,
+        fmt="html",
+        audience="client_redacted",
+        report_redact_pii=True,
+        include_archive=True,
+        archive_redact_pii=True,
+        keep_stripped_media=False,
+        sign_key=priv_path,
+        trusted_pubkey=pub,
+    )
+    assert res["receipt_issued"] is True
+    assert res["trust_status"] == "valid_trusted"
+    assert res["receipt"]["limitations"]["excluded_conflict_count"] == 1
+    assert res["receipt"]["privacy_policy"] == {
+        "audience": "client_redacted",
+        "report_redacted": True,
+        "archive_included": True,
+        "archive_redacted": True,
+        "media_policy": "omitted",
+    }
+
+    receipt_text = (pkg_dir / res["receipt_filename"]).read_text(encoding="utf-8")
+    _assert_no_leaks_in_json(
+        receipt_text,
+        (
+            DEMO_TARGET_ID,
+            "Elena Vance",
+            "e.vance@aurora-meridian.example",
+            "aurora-meridian.example",
+            "Aurora Meridian",
+            str(gen_home),
+            str(tmp_path),
+            "PRIVATE KEY",
+        ),
+    )
+
+    # Report HTML must not leak internal media/, raw/, or workstation paths when redacted.
+    delivered_html = next(pkg_dir.glob("*-report.html")).read_text(encoding="utf-8")
+    assert not re.search(r"(?<![A-Za-z0-9_.:/-])(?:media|raw)/[A-Za-z0-9._-]+", delivered_html)
+    assert not re.search(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)", delivered_html)
+    assert "[REDACTED:LOCAL_PATH]" in delivered_html
+
+    # Direct absolute vs URL regression for redact_dossier_pii (forward-slash, backslash, Unix, HTTPS).
+    probe_dossier = {
+        "notes": (
+            "win_fwd=C:/Users/analyst/temp/raw/file.json "
+            "win_back=C:\\Users\\analyst\\temp\\raw\\file.json "
+            "unix=/home/analyst/work/media/shot.png "
+            "rel=media/aurora_github.png "
+            "url=https://example.com/raw/public.json"
+        ),
+        "raw_output_path": "C:/Users/analyst/cases/case1/raw/001.txt",
+    }
+    red_probe = redact_dossier_pii(probe_dossier)
+    assert "C:/Users" not in red_probe["notes"]
+    assert "C:\\Users" not in red_probe["notes"]
+    assert "/home/analyst" not in red_probe["notes"]
+    assert "media/aurora_github.png" not in red_probe["notes"]
+    assert "https://example.com/raw/public.json" in red_probe["notes"]
+    assert red_probe["raw_output_path"] == "[REDACTED:LOCAL_PATH]"
+
+    # Redacted archive with media_policy="omitted" must exclude raw & media images, scrub raw_output_path,
+    # and strip/scrub all PII across every text member and SQLite table.
+    archive_file = next(pkg_dir.glob("*.osintcase.zip"))
+    with zipfile.ZipFile(archive_file, "r") as zf:
+        names = zf.namelist()
+        image_members = [
+            n
+            for n in names
+            if Path(n).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico"}
+        ]
+        assert image_members == [], f"Unexpected media files in omitted-media archive: {image_members}"
+        for member in names:
+            if member.endswith((".txt", ".json", ".jsonl")):
+                text_payload = zf.read(member).decode("utf-8", errors="replace")
+                assert "Elena Vance" not in text_payload, f"PII leak in archive member {member}"
+                assert "e.vance@aurora-meridian.example" not in text_payload
+
+        archived_db = tmp_path / "inspected_aurora_archive.sqlite3"
+        archived_db.write_bytes(zf.read("erkg.sqlite3"))
+        conn = sqlite3.connect(str(archived_db))
+        try:
+            paths_rows = conn.execute("SELECT artifact_id, raw_output_path FROM artifacts").fetchall()
+            for _aid, rpath in paths_rows:
+                if rpath is not None:
+                    assert ":" not in rpath and "\\" not in rpath and "~" not in rpath, (
+                        f"Leaked absolute/Windows raw_output_path in archive DB: {rpath!r}"
+                    )
+                    assert not rpath.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico")), (
+                        f"Omitted media raw_output_path lingered in DB: {rpath!r}"
+                    )
+            for table in (
+                "investigations",
+                "artifacts",
+                "entities",
+                "claims",
+                "claim_artifacts",
+                "contradictions",
+                "hypotheses",
+                "iterations",
+            ):
+                rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+                blob = json.dumps(rows, ensure_ascii=False)
+                assert "Elena Vance" not in blob, f"PII leak in archived SQLite table {table}"
+                assert "e.vance@aurora-meridian.example" not in blob
+        finally:
+            conn.close()
+
+    # Keep stripped media option must strip EXIF Artist PII from raw/011_evance_avatar.png as well as media/.
+    stripped_zip, stripped_manifest = export_case_bundle(
+        inv_root,
+        DEMO_TARGET_ID,
+        redact_pii=True,
+        keep_stripped_media=True,
+    )
+    assert stripped_manifest["stripped_media_count"] >= 4
+    with zipfile.ZipFile(io.BytesIO(stripped_zip), "r") as zf:
+        avatar_bytes = zf.read("raw/011_evance_avatar.png")
+        assert b"Elena Vance" not in avatar_bytes
+        for mname in zf.namelist():
+            if mname.startswith(("media/", "raw/")) and mname.endswith(".png"):
+                assert b"Elena Vance" not in zf.read(mname)
+
+    # Delete generating DB and private key before isolated outside-DB verification.
+    shutil.rmtree(gen_home)
+    priv_path.unlink()
+    empty_home = tmp_path / "empty_verify_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(empty_home))
+
+    # 1) Trusted key -> exit 0, valid_trusted
+    rc_ok = cli_main(["verify-delivery", str(pkg_dir), "--trusted-pubkey", str(pub_path), "--json"])
+    assert rc_ok == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["valid"] is True
+    assert ok_out["overall_status"] == "valid_trusted"
+    assert ok_out["report_result"]["status"] == "valid_trusted"
+    assert ok_out["archive_result"]["status"] == "valid_trusted"
+
+    # 2) No trusted key -> exit 1, signer_unconfirmed
+    rc_no_key = cli_main(["verify-delivery", str(pkg_dir), "--json"])
+    assert rc_no_key == 1
+    unconf_out = json.loads(capsys.readouterr().out)
+    assert unconf_out["valid"] is False
+    assert unconf_out["overall_status"] == "signer_unconfirmed"
+
+    # 3) Edited HTML draft -> changed_file
+    tamper_html = tmp_path / "tamper_html"
+    shutil.copytree(pkg_dir, tamper_html)
+    html_file = next(tamper_html.glob("*-report.html"))
+    html_file.write_bytes(html_file.read_bytes() + b"\n<!-- post-signing edit -->\n")
+    ver_html = verify_delivery_package(tamper_html, trusted_pubkey=pub_path)
+    assert ver_html.valid is False
+    assert ver_html.overall_status == "changed_file"
+    assert ver_html.report_result.status == "changed_file"
+    assert html_file.name in ver_html.changed_files
+
+    # 4) Extra unlisted file -> unexpected_extra_file
+    extra_dir = tmp_path / "extra_file_pkg"
+    shutil.copytree(pkg_dir, extra_dir)
+    (extra_dir / "unlisted_notes.txt").write_text("stray note\n", encoding="utf-8")
+    ver_extra = verify_delivery_package(extra_dir, trusted_pubkey=pub_path)
+    assert ver_extra.valid is False
+    assert ver_extra.overall_status == "unexpected_extra_file"
+    assert "unlisted_notes.txt" in ver_extra.extra_files
+
+
+def test_reviewed_case_report_only_html_and_md_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    gen_home = tmp_path / "rev_gen_home"
+    inv_root = gen_home / "investigations"
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(gen_home))
+
+    priv, pub, _kid = generate_keypair()
+    _seed_reviewed_case(inv_root, "case_northstar_eval")
+    rev = case_review(inv_root, "case_northstar_eval")
+    assert not rev["snapshot"]["conflict_dispositions"]
+    assert any(
+        c["canonical_origin_count"] >= 2 and c["status"] in {"CORROBORATED", "CONFIRMED"}
+        for c in rev["claims"]
+    )
+
+    profile = {
+        "report_redact_pii": True,
+        "include_archive": False,
+        "archive_redact_pii": True,
+        "keep_stripped_media": False,
+    }
+    _approve_profile(inv_root, "case_northstar_eval", profile)
+
+    html_dir = tmp_path / "reviewed_html"
+    md_dir = tmp_path / "reviewed_md"
+    res_html = prepare_delivery(
+        inv_root,
+        "case_northstar_eval",
+        out_dir=html_dir,
+        fmt="html",
+        audience="client_redacted",
+        report_redact_pii=True,
+        include_archive=False,
+        sign_key=priv,
+        trusted_pubkey=pub,
+    )
+    res_md = prepare_delivery(
+        inv_root,
+        "case_northstar_eval",
+        out_dir=md_dir,
+        fmt="md",
+        audience="client_redacted",
+        report_redact_pii=True,
+        include_archive=False,
+        sign_key=priv,
+        trusted_pubkey=pub,
+    )
+
+    for pkg_dir, res in ((html_dir, res_html), (md_dir, res_md)):
+        rtxt = (pkg_dir / res["receipt_filename"]).read_text(encoding="utf-8")
+        _assert_no_leaks_in_json(
+            rtxt,
+            ("case_northstar_eval", "northstar-eval.invalid", str(gen_home), str(tmp_path)),
+        )
+
+    # Isolate verification away from generating DB.
+    shutil.rmtree(gen_home)
+    empty_home = tmp_path / "rev_verify_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(empty_home))
+
+    for pkg_dir in (html_dir, md_dir):
+        v = verify_delivery_package(pkg_dir, trusted_pubkey=pub)
+        assert v.valid is True
+        assert v.overall_status == "valid_trusted"
+        assert v.report_result.status == "valid_trusted"
+        assert v.archive_result.status == "not_included"
+
+    # Edited Markdown report -> changed_file
+    tamper_md = tmp_path / "tamper_md"
+    shutil.copytree(md_dir, tamper_md)
+    md_file = next(tamper_md.glob("*-report.md"))
+    md_file.write_bytes(md_file.read_bytes() + b"\nPost-signing edit.\n")
+    v_bad = verify_delivery_package(tamper_md, trusted_pubkey=pub)
+    assert v_bad.valid is False
+    assert v_bad.overall_status == "changed_file"
+    assert v_bad.report_result.status == "changed_file"
+    assert md_file.name in v_bad.changed_files
+
+
+def test_unlicensed_ee_refusal_and_scoped_docx_tamper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    monkeypatch.delenv("AI_OSINT_HUB_EE_LICENSE", raising=False)
+    monkeypatch.delenv("AI_OSINT_HUB_EE_LICENSE_FILE", raising=False)
+    monkeypatch.delenv("AI_OSINT_HUB_EE_PUBLIC_KEY", raising=False)
+
+    hub_home = tmp_path / "ee_home"
+    inv_root = hub_home / "investigations"
+    monkeypatch.setenv("AI_OSINT_HUB_HOME", str(hub_home))
+
+    priv, pub, _kid = generate_keypair()
+    key_path = tmp_path / "ee_signer.pem"
+    key_path.write_bytes(priv)
+
+    _seed_reviewed_case(inv_root, "case_ee_eval")
+    _approve_profile(
+        inv_root,
+        "case_ee_eval",
+        {
+            "report_redact_pii": True,
+            "include_archive": False,
+            "archive_redact_pii": True,
+            "keep_stripped_media": False,
+        },
+    )
+
+    # 1) Unlicensed PDF/DOCX raises EEUnavailableError (402) in-process.
+    for fmt in ("pdf", "docx"):
+        with pytest.raises(EEUnavailableError) as exc_info:
+            prepare_delivery(
+                inv_root,
+                "case_ee_eval",
+                out_dir=tmp_path / f"unlic_{fmt}",
+                fmt=fmt,
+                sign_key=priv,
+                trusted_pubkey=pub,
+            )
+        assert exc_info.value.http_status == 402
+
+    # 2) Unlicensed PDF/DOCX returns HTTP 402 via REST without license bypass.
+    monkeypatch.setenv("AI_OSINT_HUB_SIGNING_KEY_PATH", str(key_path))
+    svc = InvestigationService()
+    app = create_app(svc)
+    with TestClient(app) as client:
+        for fmt in ("pdf", "docx"):
+            resp = client.post(
+                "/api/investigations/case_ee_eval/delivery/prepare",
+                json={"fmt": fmt, "sign": True, "trusted_pubkey": pub},
+            )
+            assert resp.status_code == 402, f"{fmt}: {resp.status_code} {resp.text}"
+
+    # 3) Test-scoped synthetic EE license (no global key patch!) -> valid_trusted DOCX, then python-docx tamper -> changed_file.
+    lic_path, lic_pub = _make_signed_ee_license(tmp_path)
+    docx_dir = tmp_path / "scoped_docx_pkg"
+    docx_res = prepare_delivery(
+        inv_root,
+        "case_ee_eval",
+        out_dir=docx_dir,
+        fmt="docx",
+        audience="client_redacted",
+        report_redact_pii=True,
+        include_archive=False,
+        sign_key=priv,
+        trusted_pubkey=pub,
+        license_path=str(lic_path),
+        license_pubkey=lic_pub,
+    )
+    assert docx_res["receipt_issued"] is True
+    assert docx_res["trust_status"] == "valid_trusted"
+
+    v_ok = verify_delivery_package(docx_dir, trusted_pubkey=pub)
+    assert v_ok.valid is True
+    assert v_ok.overall_status == "valid_trusted"
+    assert v_ok.report_result.status == "valid_trusted"
+
+    # Edit paragraph text with python-docx and verify receipt detects tampering.
+    docx_file = next(docx_dir.glob("*-report.docx"))
+    doc = Document(str(docx_file))
+    doc.add_paragraph("Unauthorized post-signing DOCX edit.")
+    doc.save(str(docx_file))
+
+    v_tampered = verify_delivery_package(docx_dir, trusted_pubkey=pub)
+    assert v_tampered.valid is False
+    assert v_tampered.overall_status == "changed_file"
+    assert v_tampered.report_result.status == "changed_file"
+    assert docx_file.name in v_tampered.changed_files

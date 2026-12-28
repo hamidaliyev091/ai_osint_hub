@@ -6,7 +6,7 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 
 | Version | Supported | Notes |
 |---|---|---|
-| `3.0.x` (`3.0.0a3`) | Yes | Current Open-Core release (`Apache-2.0` core + commercial `ee/`, 42 tools, signed Ed25519 RoE, ProofPack v3, Fernet vault, `_PinnedIPBackend`, active-tool scope & third-party guardrails, zero-copyleft containers) |
+| `3.0.x` (`3.0.0a4`) | Yes | Current Open-Core release (`Apache-2.0` core + commercial `ee/`, 42 tools, signed Ed25519 RoE, ProofPack v3, AES-256-GCM v2 envelope vault, `_PinnedIPBackend`, exact Host allowlist, pinned EE vendor key, strict hostname scope, byte-level import replay check, zero-copyleft containers) |
 | `2.2.x` | Security fixes only | Prior v2.2 release (36 tools) |
 | `2.1.x` | No | Prior v2.1 release |
 | `< 2.0.0` | No | Legacy `hub.orchestrate` JSON-file orchestrator (removed compatibility shim) |
@@ -36,12 +36,13 @@ AI OSINT Hub is an autonomous OSINT and authorized reconnaissance engine designe
 ### 4. Web Workbench Authentication, CSRF & Media Safety (`hub/api/deps.py`, `hub/cli.py`, `hub/reporting.py`)
 
 - Non-loopback web binding (`cli serve`/`web --host <non-loopback>`) is refused unless `AI_OSINT_HUB_API_TOKEN` is set or `--unsafe-no-auth` is explicitly passed; the Workbench prompts with an interactive Bearer token unlock modal (`sessionStorage`) on `401`. `/healthz` stays unauthenticated for container liveness checks without exposing data.
+- The web app accepts `localhost`, `127.0.0.1` and `[::1]` by default. To serve a documented deployment through another hostname, set `AI_OSINT_HUB_ALLOWED_HOSTS` to a comma-separated list of exact hostnames or IP literals without ports. The check covers every HTTP route, including `/healthz`. Health probes must send an allowed Host. Configure authentication and origin checks independently for the deployment.
 - `install_security_middleware` enforces Host/Origin CSRF checks (`403` on mismatched `Origin` for mutating `/api/*`), constant-time Bearer token validation (`hmac.compare_digest`), strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and streaming upload byte caps (`5 MB` images / `50 MB` zip). `POST /api/doctor` with `provision=true` is disabled unless `AI_OSINT_HUB_ENABLE_WEB_PROVISION=1`.
 - UIs and HTML dossiers use zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`, enforce `http:`/`https:`/`mailto:` link allowlists, and emit standalone HTML CSP headers (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`).
 
-### 5. Fernet Encrypted Vault, Redaction & ProofPack v3 Bundles (`hub/security/vault.py`, `hub/credentials.py`, `hub/bundle.py`)
+### 5. AES-256-GCM v2 Envelope Vault, Redaction & ProofPack v3 Bundles (`hub/security/vault.py`, `hub/credentials.py`, `hub/bundle.py`)
 
-- Credentials live encrypted at rest via Fernet/PBKDF2 in `$AI_OSINT_HUB_HOME/credentials.json` (`0600`, `vault.key` / `AI_OSINT_HUB_VAULT_KEY`) and are scrubbed via `hub/security/redaction.py` without clearing unrelated `ai_*` secrets. Never harvested from `~/.dsh/.credentials.yaml`, `~/.claude/`, or `~/.codex/`.
+- Credentials live encrypted at rest via AES-256-GCM v2 envelope encryption (`hub/security/vault.py`, `0600` `$AI_OSINT_HUB_HOME/credentials.json` + `vault.key` or `AI_OSINT_HUB_VAULT_KEY`; legacy v1 plaintext JSON vaults remain readable unless `AI_OSINT_HUB_REQUIRE_ENCRYPTED_VAULT=1` and auto-upgrade on next write) and are scrubbed via `hub/security/redaction.py` without clearing unrelated `ai_*` secrets. Never harvested from `~/.dsh/.credentials.yaml`, `~/.claude/`, or `~/.codex/`.
 - ProofPack v3 (`.osintcase.zip` with Ed25519 `manifest.sig`, backward-compatible `BUNDLE_FORMAT_VERSION = "2.0.0"`) exports with `redact_pii=True` operate only on a temporary SQLite copy (`VACUUM`), scrub `PERSON`, GPS `LOCATION`, `EMAIL`, `PHONE`, secrets, and titles, and omit raw `media/` files unless `keep_stripped_media=True` (Pillow metadata stripping). Imports enforce Zip-Slip, symlink, ratio, SHA-256, `PRAGMA trusted_schema = OFF`, Pillow validation on `media/*`, and fail-closed `chain_valid=False` on early validation errors.
 
 ---

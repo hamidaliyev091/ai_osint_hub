@@ -465,10 +465,24 @@ class ClaimSource(BaseModel):
     source_tool: str
     upstream_origin: str = ""
     reliability: float = Field(default=0.6, ge=0.0, le=1.0)
+    reliability_basis: Optional[
+        Literal["documented", "registry_default", "confidence_hint", "unknown"]
+    ] = None
+    directness_basis: Optional[Literal["documented", "unknown"]] = None
     artifact_id: str
     direct: bool = True
     snippet: str = ""
     observed_at: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _infer_basis(self) -> "ClaimSource":
+        if self.reliability_basis is None:
+            self.reliability_basis = (
+                "documented" if "reliability" in self.model_fields_set else "unknown"
+            )
+        if self.directness_basis is None:
+            self.directness_basis = "documented"
+        return self
 
 
 class Contradiction(BaseModel):

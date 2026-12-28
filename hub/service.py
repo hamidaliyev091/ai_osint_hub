@@ -26,7 +26,7 @@ from hub.erkg.graph import GraphView
 from hub.erkg.store import ERKGStore
 from hub.investigation.engine import EngineError, InvestigationEngine
 from hub.models import EpistemicStatus, utc_now
-from hub.reporting import EEUnavailableError, build_dossier, write_report
+from hub.reporting import EEUnavailableError, build_dossier, review_counts, write_report
 from hub.tools import capabilities as cap_registry
 
 REFLECTION_NOTE = (
@@ -389,7 +389,18 @@ class InvestigationService:
                branding: Any = None,
                redact_pii: bool = False,
                license_path: Optional[str] = None,
-               license_pubkey: Optional[str] = None) -> dict[str, Any]:
+               license_pubkey: Optional[str] = None,
+               excluded_conflicts: Any = None) -> dict[str, Any]:
+        from hub.review import ReviewDecisionsError, load_case_exclusions
+
+        effective_exclusions = excluded_conflicts
+        if effective_exclusions is None:
+            try:
+                case_dir = self.engine().paths(target_id).root
+                if case_dir.is_dir():
+                    effective_exclusions = load_case_exclusions(case_dir)
+            except (EngineError, ReviewDecisionsError) as exc:
+                return {"status": "error", "http_status": 409, "errors": [str(exc)]}
         try:
             store = self._open_store(target_id)
         except EngineError as exc:
@@ -407,6 +418,7 @@ class InvestigationService:
                     redact_pii=redact_pii,
                     license_path=license_path,
                     license_pubkey=license_pubkey,
+                    excluded_conflicts=effective_exclusions,
                 )
             except EEUnavailableError as exc:
                 return {
@@ -489,6 +501,239 @@ class InvestigationService:
             finally:
                 store.close()
         return {"status": "ok", "count": len(items), "investigations": items}
+
+    # ── 5b. review projections & single-revision freeze (Card 10) ──
+
+    def list_case_summaries(self) -> dict[str, Any]:
+        """Read-only inbox summaries without DB schema migrations or overview calls."""
+        from hub.review import list_case_summaries as _list_case_summaries
+
+        return _list_case_summaries(self.engine().state_root())
+
+    def case_review(
+        self,
+        target_id: str,
+        *,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Compute read-only ReviewSnapshot and per-claim ClaimReviewDetail payloads."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            case_review as _case_review,
+        )
+
+        try:
+            return _case_review(
+                self.engine().state_root(),
+                target_id,
+                audience=audience,  # type: ignore[arg-type]
+                redaction_profile=redaction_profile,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def exclude_conflict(
+        self,
+        target_id: str,
+        contradiction_id: str,
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Record a reporting-only exclusion covering both claims of an open conflict."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            exclude_conflict as _exclude_conflict,
+        )
+
+        try:
+            return _exclude_conflict(
+                self.engine().state_root(),
+                target_id,
+                contradiction_id,
+                reason=reason,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def clear_conflict_exclusion(
+        self,
+        target_id: str,
+        contradiction_id: str,
+    ) -> dict[str, Any]:
+        """Remove a reporting-only exclusion without mutating ERKG state."""
+        from hub.review import (
+            ReviewError,
+            ReviewNotFoundError,
+            clear_conflict_exclusion as _clear_conflict_exclusion,
+        )
+
+        try:
+            return _clear_conflict_exclusion(
+                self.engine().state_root(),
+                target_id,
+                contradiction_id,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def approve_review_snapshot(
+        self,
+        target_id: str,
+        *,
+        expected_snapshot_fingerprint: str,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Approve the exact current snapshot fingerprint for delivery preparation."""
+        from hub.review import (
+            FreezeBlockedError,
+            ReviewError,
+            ReviewNotFoundError,
+            StaleSnapshotError,
+            approve_review_snapshot as _approve_review_snapshot,
+        )
+
+        try:
+            return _approve_review_snapshot(
+                self.engine().state_root(),
+                target_id,
+                expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+                audience=audience,  # type: ignore[arg-type]
+                redaction_profile=redaction_profile,
+            )
+        except ReviewNotFoundError as exc:
+            return {"status": "error", "http_status": 404, "errors": [str(exc)]}
+        except (FreezeBlockedError, StaleSnapshotError) as exc:
+            return {"status": "error", "http_status": 409, "errors": [str(exc)]}
+        except (ReviewError, ValueError) as exc:
+            return {"status": "error", "http_status": 400, "errors": [str(exc)]}
+
+    def freeze_case_for_delivery(
+        self,
+        target_id: str,
+        *,
+        fmt: str = "md",
+        expected_snapshot_fingerprint: Optional[str] = None,
+        audience: Optional[str] = None,
+        redaction_profile: Optional[dict[str, Any]] = None,
+        strict: bool = True,
+        sign_key: bytes | str | Path | None = None,
+        signer_key_id: Optional[str] = None,
+        branding: Any = None,
+        license_path: Optional[str] = None,
+        license_pubkey: Optional[str] = None,
+        trusted_pubkey: bytes | str | Path | None = None,
+        roe_trusted_pubkeys: Any = None,
+        delivery_id: Optional[str] = None,
+        opaque_filenames: bool = False,
+    ) -> dict[str, Any]:
+        """Freeze one revision and produce report + optional archive from it."""
+        from hub.review import freeze_case_for_delivery as _freeze_case_for_delivery
+
+        return _freeze_case_for_delivery(
+            self.engine().state_root(),
+            target_id,
+            fmt=fmt,
+            expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+            audience=audience,  # type: ignore[arg-type]
+            redaction_profile=redaction_profile,
+            strict=strict,
+            sign_key=sign_key,
+            signer_key_id=signer_key_id,
+            branding=branding,
+            license_path=license_path,
+            license_pubkey=license_pubkey,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            delivery_id=delivery_id,
+            opaque_filenames=opaque_filenames,
+        )
+
+    def prepare_delivery(
+        self,
+        target_id: str,
+        *,
+        out_dir: Path | str | None = None,
+        fmt: str = "md",
+        audience: str = "client_redacted",
+        report_redact_pii: bool = True,
+        include_archive: bool = False,
+        archive_redact_pii: bool = True,
+        keep_stripped_media: bool = False,
+        expected_snapshot_fingerprint: Optional[str] = None,
+        strict: bool = True,
+        sign_key: bytes | str | Path | None = None,
+        signer_key_id: Optional[str] = None,
+        trusted_pubkey: bytes | str | Path | None = None,
+        roe_trusted_pubkeys: Any = None,
+        branding: Any = None,
+        license_path: Optional[str] = None,
+        license_pubkey: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Freeze one revision and produce opaque-named deliverables + optional signed receipt."""
+        from hub.receipt import prepare_delivery as _prepare_delivery
+
+        return _prepare_delivery(
+            self.engine().state_root(),
+            target_id,
+            out_dir=out_dir,
+            fmt=fmt,
+            audience=audience,  # type: ignore[arg-type]
+            report_redact_pii=report_redact_pii,
+            include_archive=include_archive,
+            archive_redact_pii=archive_redact_pii,
+            keep_stripped_media=keep_stripped_media,
+            expected_snapshot_fingerprint=expected_snapshot_fingerprint,
+            strict=strict,
+            sign_key=sign_key,
+            signer_key_id=signer_key_id,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+            branding=branding,
+            license_path=license_path,
+            license_pubkey=license_pubkey,
+        )
+
+    def verify_delivery(
+        self,
+        delivery_dir: str | Path,
+        *,
+        trusted_pubkey: bytes | str | Path | list[Any] | None = None,
+        roe_trusted_pubkeys: Any = None,
+    ) -> dict[str, Any]:
+        """Offline-verify a delivery package directory (zero EE, DB, or network)."""
+        from hub.receipt import verify_delivery_package
+
+        return verify_delivery_package(
+            delivery_dir,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+        ).model_dump(mode="json")
+
+    def verify_delivery_files(
+        self,
+        files: dict[str, bytes],
+        *,
+        trusted_pubkey: bytes | str | Path | list[Any] | None = None,
+        roe_trusted_pubkeys: Any = None,
+    ) -> dict[str, Any]:
+        """Offline-verify an in-memory ``{basename: bytes}`` delivery package."""
+        from hub.receipt import verify_delivery_files as _verify_delivery_files
+
+        return _verify_delivery_files(
+            files,
+            trusted_pubkey=trusted_pubkey,
+            roe_trusted_pubkeys=roe_trusted_pubkeys,
+        ).model_dump(mode="json")
 
     # ── 6. analytics / timeline / diff / AI ───────────────────────
 
@@ -618,6 +863,19 @@ class InvestigationService:
             "stop_reason": res.get("stop_reason", reason),
             "cancelled": bool(res.get("cancelled", True)),
         }
+
+    def reassess_case(self, target_id: str) -> dict[str, Any]:
+        """Compute a read-only before/after epistemic reassessment without mutating SQLite."""
+        try:
+            store = self._open_store(target_id)
+        except EngineError as exc:
+            return {"status": "error", "errors": [str(exc)]}
+        try:
+            if store.get_investigation(target_id) is None:
+                return {"status": "error", "errors": [f"investigation not found: {target_id}"]}
+            return {"status": "ok", **store.reassess_case(target_id)}
+        finally:
+            store.close()
 
     def findings(
         self,
@@ -945,7 +1203,9 @@ class InvestigationService:
                 "filename": filename,
                 "media_url": media_url,
                 "source_url": source_url,
-                "analyst_links": build_analyst_reverse_links(source_url),
+                "analyst_links": (
+                    {} if meta.get("synthetic") is True else build_analyst_reverse_links(source_url)
+                ),
                 "source_label": str(meta.get("source_label") or meta.get("source_tool") or "media"),
                 "sha256": eff_sha,
                 "phash": eff_phash,
@@ -1333,14 +1593,17 @@ class InvestigationService:
                 if cl.object_id:
                     claims_by_obj.setdefault(cl.object_id, []).append(cl)
 
-            def _best_claim_info(eid: str) -> tuple[str, float, list[str], list[str]]:
+            def _best_claim_info(eid: str) -> dict[str, Any]:
                 related = claims_by_subj.get(eid, []) + claims_by_obj.get(eid, [])
-                if not related:
-                    return EpistemicStatus.SINGLE_SOURCE_LEAD.value, 0.5, [], []
-                best = max(related, key=lambda c: (status_rank(c.status), c.confidence))
-                sources = sorted({s for c in related for s in c.independent_sources})
-                art_ids = sorted({a for c in related for a in c.artifact_ids})
-                return best.status.value, round(best.confidence, 3), sources, art_ids
+                best = max(related, key=lambda c: (status_rank(c.status), c.confidence), default=None)
+                return {
+                    "claim_id": best.claim_id if best else None,
+                    "claim_predicate": best.predicate if best else None,
+                    "status": best.status.value if best else EpistemicStatus.SINGLE_SOURCE_LEAD.value,
+                    "confidence": round(best.confidence, 3) if best else 0.5,
+                    "source_tools": sorted(best.independent_sources) if best else [],
+                    "artifact_ids": list(best.artifact_ids) if best else [],
+                }
 
             seed_set = set(investigation.seed_entity_ids)
             persons = [e for e in entities if e.type == EntityType.PERSON]
@@ -1365,7 +1628,8 @@ class InvestigationService:
 
             subject: dict[str, Any] = {}
             if primary_ent is not None:
-                st, conf, srcs, _ = _best_claim_info(primary_ent.entity_id)
+                claim_info = _best_claim_info(primary_ent.entity_id)
+                related = claims_by_subj.get(primary_ent.entity_id, []) + claims_by_obj.get(primary_ent.entity_id, [])
                 locs: list[str] = []
                 orgs: list[str] = []
                 for cl in claims_by_subj.get(primary_ent.entity_id, []):
@@ -1390,12 +1654,12 @@ class InvestigationService:
                     "type": primary_ent.type.value,
                     "name": primary_ent.display_value,
                     "canonical_value": primary_ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **claim_info,
+                    "claim_source_tools": claim_info["source_tools"],
+                    "source_tools": sorted({source for claim in related for source in claim.independent_sources}),
                     "aliases": primary_ent.aliases[:10],
                     "locations": locs,
                     "organizations": orgs,
-                    "source_tools": srcs,
                     "avatar_url": avatar_item.get("media_url", "") if avatar_item else "",
                     "avatar_source_url": avatar_item.get("source_url", "") if avatar_item else "",
                 }
@@ -1415,18 +1679,15 @@ class InvestigationService:
                 seen_account_urls.add(key)
                 platform = str(meta.get("site") or meta.get("platform") or (ent.canonical_value.split("/", 1)[0] if "/" in ent.canonical_value else "social"))
                 handle = str(meta.get("username") or meta.get("handle") or (ent.canonical_value.split("/", 1)[-1] if "/" in ent.canonical_value else ""))
-                st, conf, srcs, art_ids = _best_claim_info(ent.entity_id)
+                claim_info = _best_claim_info(ent.entity_id)
                 accounts.append({
                     "entity_id": ent.entity_id,
                     "platform": platform,
                     "handle": handle,
                     "url": url,
                     "canonical_value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
-                    "source_tools": srcs,
-                    "artifact_ids": art_ids,
-                    "is_hypothesis": st == EpistemicStatus.HYPOTHESIS.value,
+                    **claim_info,
+                    "is_hypothesis": claim_info["status"] == EpistemicStatus.HYPOTHESIS.value,
                 })
             accounts.sort(key=lambda a: (-a["confidence"], a["platform"], a["handle"]))
 
@@ -1435,15 +1696,12 @@ class InvestigationService:
                 if ent.type != EntityType.EMAIL:
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 emails.append({
                     "entity_id": ent.entity_id,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "is_noreply": bool(meta.get("is_noreply")),
                     "provider_infrastructure": bool(meta.get("provider_infrastructure")),
-                    "source_tools": srcs,
                 })
             emails.sort(key=lambda e: (e["is_noreply"], -e["confidence"], e["value"]))
 
@@ -1451,7 +1709,6 @@ class InvestigationService:
             for ent in entities:
                 if ent.type != EntityType.PHONE:
                     continue
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 carrier = ""
                 phone_loc = ""
                 valid: Optional[bool] = None
@@ -1465,12 +1722,10 @@ class InvestigationService:
                 phones.append({
                     "entity_id": ent.entity_id,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "carrier": carrier,
                     "location": phone_loc,
                     "valid": valid,
-                    "source_tools": srcs,
                 })
 
             domains: list[dict[str, Any]] = []
@@ -1478,7 +1733,6 @@ class InvestigationService:
                 if ent.type not in (EntityType.DOMAIN, EntityType.SUBDOMAIN):
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 ips = [
                     entity_map[cl.object_id].canonical_value
                     for cl in claims_by_subj.get(ent.entity_id, [])
@@ -1488,11 +1742,9 @@ class InvestigationService:
                     "entity_id": ent.entity_id,
                     "type": ent.type.value,
                     "value": ent.canonical_value,
-                    "status": st,
-                    "confidence": conf,
+                    **_best_claim_info(ent.entity_id),
                     "provider_infrastructure": bool(meta.get("provider_infrastructure")),
                     "ips": sorted(set(ips)),
-                    "source_tools": srcs,
                 })
             domains.sort(key=lambda d: (d["provider_infrastructure"], -d["confidence"], d["value"]))
 
@@ -1501,7 +1753,6 @@ class InvestigationService:
                 if ent.type != EntityType.REPOSITORY:
                     continue
                 meta = ent.metadata or {}
-                st, conf, srcs, _ = _best_claim_info(ent.entity_id)
                 repo_url = _canonical_repo_url(ent.canonical_value, meta)
                 repos.append({
                     "entity_id": ent.entity_id,
@@ -1510,9 +1761,7 @@ class InvestigationService:
                     "url": repo_url,
                     "language": str(meta.get("language") or ""),
                     "fork": bool(meta.get("fork")),
-                    "status": st,
-                    "confidence": conf,
-                    "source_tools": srcs,
+                    **_best_claim_info(ent.entity_id),
                 })
             repos.sort(key=lambda r: (-r["confidence"], r["full_name"]))
 
@@ -1526,6 +1775,7 @@ class InvestigationService:
                     "detail": f"Entity {subj_ent.display_value if subj_ent else con.subject_id}: {con.claim_a} vs {con.claim_b}",
                     "entity_id": con.subject_id,
                     "claim_id": con.claim_a,
+                    "resolved": con.resolved,
                 })
             for ent in entities:
                 if ent.type == EntityType.BREACH_RECORD:
@@ -1577,6 +1827,7 @@ class InvestigationService:
                 "repos": len(repos),
                 "visuals": len(visual_items),
                 "contradictions": len(contradictions),
+                **review_counts(claims, contradictions),
                 "alerts": len(alerts),
                 "artifacts": len(artifacts),
             }
