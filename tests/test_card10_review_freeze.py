@@ -279,13 +279,16 @@ def test_exclude_conflict_filters_claims_attributes_and_relationships_with_repor
     assert "e.vance@aurora-meridian.example" not in rep["content"]
     assert "Elena Vance" not in rep["content"]
 
-    # Redact dossier preserves IDs/fingerprints while scrubbing reason & disputed values
+    # Redact dossier remaps IDs/fingerprints per export while scrubbing reason & disputed values
     excl_dossier["snapshot_fingerprint"] = excl_res["snapshot"]["snapshot_fingerprint"]
     redacted = redact_dossier_pii(excl_dossier)
     ed = redacted["excluded_disagreements"][0]
-    assert ed["contradiction_id"] == con_id
-    assert ed["excluded_claim_ids"] == excl_res["exclusion"]["excluded_claim_ids"]
-    assert redacted["snapshot_fingerprint"] == excl_res["snapshot"]["snapshot_fingerprint"]
+    assert ed["contradiction_id"] != con_id
+    assert ed["contradiction_id"] == redacted["contradictions"][0]["contradiction_id"]
+    assert len(ed["excluded_claim_ids"]) == len(excl_res["exclusion"]["excluded_claim_ids"])
+    assert set(ed["excluded_claim_ids"]).isdisjoint(excl_res["exclusion"]["excluded_claim_ids"])
+    assert redacted["snapshot_fingerprint"] != excl_res["snapshot"]["snapshot_fingerprint"]
+    assert len(redacted["snapshot_fingerprint"]) == 64
     assert "Elena Vance" not in ed["reason"]
     assert "e.vance@aurora-meridian.example" not in ed["reason"]
 

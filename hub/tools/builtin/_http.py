@@ -32,7 +32,7 @@ from hub import __version__ as HUB_VERSION
 from hub.models import ErrorCode, ScopeConfig
 from hub.security.policy import assert_safe_host, is_public_ip, resolve_safe_ips, url_in_scope
 from hub.security.redaction import register_secret
-from hub.url_validation import ALLOWED_PROXY_SCHEMES, validated_endpoint
+from hub.url_validation import ALLOWED_PROXY_SCHEMES, is_noncanonical_ipv4, validated_endpoint
 from hub.tools.builtin import BuiltinOutput
 
 __all__ = [
@@ -89,6 +89,8 @@ def _assert_safe_host_offline(host: str) -> tuple[bool, str]:
     norm = str(host or "").strip().lower().rstrip(".").strip("[]")
     if not norm or "/" in norm or "@" in norm or any(ch.isspace() for ch in norm):
         return False, f"invalid or empty host: {host!r}"
+    if is_noncanonical_ipv4(norm):
+        return False, f"blocked non-canonical IPv4 literal {norm!r}"
     try:
         ipaddress.ip_address(norm)
     except ValueError:

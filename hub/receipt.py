@@ -509,6 +509,7 @@ class DeliveryVerificationReport(BaseModel):
     notices: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    limitations_note: str = ""
     limitation_statement: str = LIMITATION_STATEMENT
 
 
@@ -1101,6 +1102,11 @@ def verify_delivery_package(
         ),
         errors=errors,
         warnings=warnings,
+        limitations_note=(
+            receipt.limitations.note
+            if sig_status in {"valid_trusted", "signer_unconfirmed"}
+            else ""
+        ),
     )
 
 
@@ -1332,9 +1338,18 @@ def prepare_delivery(
             ],
             key=lambda fe: (fe.role, fe.filename),
         )
+        receipt_snapshot_fingerprint = (
+            hashlib.sha256(
+                f"redacted-snapshot:{delivery_id}:{secrets.token_hex(16)}:{snap['snapshot_fingerprint']}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            if (bool(report_redact_pii) or eff_archive_redacted)
+            else snap["snapshot_fingerprint"]
+        )
         receipt = DeliveryReceipt(
             delivery_id=delivery_id,
-            snapshot_fingerprint=snap["snapshot_fingerprint"],
+            snapshot_fingerprint=receipt_snapshot_fingerprint,
             issued_at_utc=frozen["delivery"].get("issued_at") or utc_now(),
             assessment_policy_version=snap.get("assessment_policy_version") or ASSESSMENT_POLICY_VERSION,
             privacy_policy=PrivacyPolicy(

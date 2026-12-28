@@ -213,6 +213,11 @@ def render_pdf(
     if data["delivery_status"]:
         redacted_note += f" | Delivery status {data['delivery_status'].upper()}"
     story.append(_p(f"{cfg.tlp} | Case {data['target_id']} | Generated {data['generated_at']}{redacted_note}", subtitle_style))
+    if data["redacted"]:
+        story.append(_p(
+            "Privacy notice: Automated PII redaction is best-effort and requires human review before external release.",
+            body_style,
+        ))
 
     meta_rows = [
         ["Client", cfg.client_name, "Assessor / Consultancy", f"{cfg.assessor_name} ({cfg.agency_name})"],

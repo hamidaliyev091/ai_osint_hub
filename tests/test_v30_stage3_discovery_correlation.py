@@ -619,6 +619,12 @@ class TestOpsecAimdAndPerHostRate:
                     assert blocked_meta.error_code == ErrorCode.SCOPE_BLOCKED
                     blocked_local = await _http.fetch_safe(c_socks, "http://localhost:8000/")
                     assert blocked_local.error_code == ErrorCode.SCOPE_BLOCKED
+                    for shorthand in ("127.1", "2130706433", "0x7f.1", "0177.0.0.1"):
+                        assert _http._assert_safe_host_offline(shorthand)[0] is False
+                        blocked_sh = await _http.fetch_safe(c_socks, f"http://{shorthand}/")
+                        assert blocked_sh.error_code == ErrorCode.SCOPE_BLOCKED
+                        with pytest.raises(ValueError):
+                            _http.validated_endpoint(f"socks5h://{shorthand}:9050", proxy=True)
 
                     monkeypatch.setattr(
                         c_socks,

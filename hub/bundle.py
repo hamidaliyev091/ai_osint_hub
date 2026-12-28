@@ -153,7 +153,7 @@ def _scrub_raw_output_path(raw_path: Optional[str], *, omit_media: bool = False)
 
 
 def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: bool = False) -> None:
-    """Scrub PII and secrets across all ERKG tables inside a temporary DB copy."""
+    """Scrub PII/secrets and per-export-remap all IDs & raw digests inside a temporary DB copy."""
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
@@ -161,19 +161,61 @@ def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: b
         conn.execute("PRAGMA foreign_keys = OFF;")
         conn.execute("BEGIN IMMEDIATE")
 
+        # 1. Pre-register all entity/record IDs, raw digests, and private literals before mutating.
         for row in conn.execute("SELECT * FROM entities"):
             privacy.entity_id(row["entity_id"], row["type"])
+            if row["created_by_artifact"]:
+                privacy.record_id(row["created_by_artifact"], "art")
+            if str(row["type"] or "").lower() == "hash":
+                privacy.remember_digest(row["canonical_value"], tag="sha256")
             privacy.learn({
                 "type": row["type"], "value": row["canonical_value"], "display_value": row["display_value"],
                 "aliases": json.loads(row["aliases_json"]), "raw_values": json.loads(row["raw_values_json"]),
                 "metadata": json.loads(row["metadata_json"]),
             })
-        for row in conn.execute("SELECT predicate, object_literal FROM claims WHERE object_literal IS NOT NULL"):
-            privacy.learn({"predicate": row["predicate"], "object": {"literal": json.loads(row["object_literal"])}})
-
+        for row in conn.execute("SELECT artifact_id, invocation_params_hash, raw_output_sha256 FROM artifacts"):
+            privacy.record_id(row["artifact_id"], "art")
+            privacy.remember_digest(row["raw_output_sha256"], length=64, tag="raw_output_sha256")
+            privacy.remember_digest(row["invocation_params_hash"], tag="invocation_params_hash")
+        for row in conn.execute("SELECT claim_id, predicate, object_literal FROM claims"):
+            privacy.record_id(row["claim_id"], "claim")
+            if row["object_literal"] is not None:
+                privacy.learn({"predicate": row["predicate"], "object": {"literal": json.loads(row["object_literal"])}})
+        if _table_exists(conn, "contradictions"):
+            for row in conn.execute("SELECT contradiction_id FROM contradictions"):
+                privacy.record_id(row["contradiction_id"], "con")
+        if _table_exists(conn, "hypotheses"):
+            for row in conn.execute("SELECT hypothesis_id FROM hypotheses"):
+                privacy.record_id(row["hypothesis_id"], "hyp")
+        if _table_exists(conn, "ai_insights"):
+            for row in conn.execute("SELECT insight_id, payload_json FROM ai_insights"):
+                privacy.record_id(row["insight_id"], "ins")
+                try:
+                    privacy.learn(json.loads(row["payload_json"] or "{}"))
+                except ValueError:
+                    pass
+        for row in conn.execute("SELECT param_hash FROM execution_ledger"):
+            privacy.remember_digest(row["param_hash"], tag="param_hash")
         inv_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(investigations)").fetchall()
         }
+        if "objectives_json" in inv_cols:
+            for row in conn.execute("SELECT objectives_json FROM investigations"):
+                try:
+                    objs = json.loads(row["objectives_json"] or "[]")
+                except ValueError:
+                    objs = []
+                if isinstance(objs, list):
+                    for obj in objs:
+                        if isinstance(obj, dict) and obj.get("objective_id"):
+                            privacy.record_id(str(obj["objective_id"]), "obj")
+        if _table_exists(conn, "policy_audit_log"):
+            for row in conn.execute("SELECT event_id, params_sha256, targets_sha256 FROM policy_audit_log"):
+                privacy.record_id(row["event_id"], "paudit")
+                privacy.remember_digest(row["params_sha256"], length=64, tag="params_sha256")
+                privacy.remember_digest(row["targets_sha256"], length=64, tag="targets_sha256")
+
+        # 2. Rewrite investigations, artifacts, entities, claims, contradictions, ledger, hypotheses, iterations, insights.
         if "seed_entity_ids_json" in inv_cols:
             for row in conn.execute("SELECT target_id, seed_entity_ids_json FROM investigations").fetchall():
                 conn.execute(
@@ -216,37 +258,62 @@ def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: b
         }
         if "raw_output_path" in art_cols:
             for row in conn.execute(
-                "SELECT artifact_id, raw_evidence_snippet, raw_output_path FROM artifacts"
+                "SELECT rowid, artifact_id, invocation_params_hash, raw_output_sha256, "
+                "raw_evidence_snippet, raw_output_path FROM artifacts"
             ).fetchall():
                 clean_path = _scrub_raw_output_path(row["raw_output_path"], omit_media=omit_media)
                 if clean_path:
                     path = Path(clean_path)
                     clean_path = path.with_name(privacy.filename(path.name)).as_posix()
                 conn.execute(
-                    "UPDATE artifacts SET raw_evidence_snippet=?, raw_output_path=? WHERE artifact_id=?",
+                    """UPDATE artifacts
+                       SET artifact_id=?, invocation_params_hash=?, raw_output_sha256=?,
+                           raw_evidence_snippet=?, raw_output_path=?
+                       WHERE rowid=?""",
                     (
+                        privacy.record_id(row["artifact_id"], "art"),
+                        privacy.remember_digest(row["invocation_params_hash"], tag="invocation_params_hash"),
+                        privacy.remember_digest(row["raw_output_sha256"], length=64, tag="raw_output_sha256"),
                         privacy.text(row["raw_evidence_snippet"]),
                         clean_path,
-                        row["artifact_id"],
+                        row["rowid"],
                     ),
                 )
         else:
-            for row in conn.execute("SELECT artifact_id, raw_evidence_snippet FROM artifacts").fetchall():
+            for row in conn.execute(
+                "SELECT rowid, artifact_id, invocation_params_hash, raw_output_sha256, "
+                "raw_evidence_snippet FROM artifacts"
+            ).fetchall():
                 conn.execute(
-                    "UPDATE artifacts SET raw_evidence_snippet=? WHERE artifact_id=?",
-                    (privacy.text(row["raw_evidence_snippet"]), row["artifact_id"]),
+                    """UPDATE artifacts
+                       SET artifact_id=?, invocation_params_hash=?, raw_output_sha256=?,
+                           raw_evidence_snippet=?
+                       WHERE rowid=?""",
+                    (
+                        privacy.record_id(row["artifact_id"], "art"),
+                        privacy.remember_digest(row["invocation_params_hash"], tag="invocation_params_hash"),
+                        privacy.remember_digest(row["raw_output_sha256"], length=64, tag="raw_output_sha256"),
+                        privacy.text(row["raw_evidence_snippet"]),
+                        row["rowid"],
+                    ),
                 )
 
         # Preserve UNIQUE (investigation_id, type, canonical_value) if multiple entities redact.
         seen_canonical: set[tuple[str, str, str]] = set()
         for row in conn.execute(
-            "SELECT entity_id, investigation_id, type, canonical_value, display_value, "
-            "aliases_json, raw_values_json, metadata_json FROM entities ORDER BY entity_id"
+            "SELECT rowid, entity_id, investigation_id, type, canonical_value, display_value, "
+            "aliases_json, raw_values_json, created_by_artifact, metadata_json FROM entities ORDER BY entity_id"
         ).fetchall():
             etype_l = str(row["type"] or "").lower()
             orig_canon = row["canonical_value"]
             if etype_l in PRIVATE_TYPES:
                 new_canon = new_display = f"[REDACTED:{PRIVATE_TYPES[etype_l]}]"
+            elif etype_l == "hash":
+                blinded = privacy.remember_digest(orig_canon, tag="sha256")
+                new_canon = blinded if blinded != orig_canon else privacy.text(orig_canon)
+                new_display = privacy.remember_digest(row["display_value"], tag="sha256")
+                if new_display == row["display_value"]:
+                    new_display = privacy.text(row["display_value"])
             else:
                 new_canon = privacy.text(orig_canon)
                 new_display = privacy.text(row["display_value"])
@@ -255,24 +322,31 @@ def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: b
                 new_canon = f"{new_canon}#{secrets.token_hex(8)}"
                 key = (row["investigation_id"], row["type"], new_canon)
             seen_canonical.add(key)
+            new_created_art = (
+                privacy.record_id(row["created_by_artifact"], "art")
+                if row["created_by_artifact"]
+                else None
+            )
             conn.execute(
                 """UPDATE entities
-                   SET canonical_value=?, display_value=?, aliases_json=?,
-                       raw_values_json=?, metadata_json=?
-                   WHERE entity_id=?""",
+                   SET entity_id=?, canonical_value=?, display_value=?, aliases_json=?,
+                       raw_values_json=?, created_by_artifact=?, metadata_json=?
+                   WHERE rowid=?""",
                 (
+                    privacy.entity_id(row["entity_id"], row["type"]),
                     new_canon,
                     new_display,
                     privacy.json(row["aliases_json"]),
                     privacy.json(row["raw_values_json"]),
+                    new_created_art,
                     privacy.json(row["metadata_json"]),
-                    row["entity_id"],
+                    row["rowid"],
                 ),
             )
 
         seen_aliases: set[tuple[str, str]] = set()
         for row in conn.execute(
-            "SELECT rowid, investigation_id, alias_key FROM entity_aliases ORDER BY rowid"
+            "SELECT rowid, investigation_id, alias_key, entity_id FROM entity_aliases ORDER BY rowid"
         ).fetchall():
             orig_alias = row["alias_key"]
             new_alias = privacy.text(orig_alias)
@@ -281,54 +355,139 @@ def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: b
                 new_alias = f"{new_alias}#{secrets.token_hex(8)}"
                 akey = (row["investigation_id"], new_alias)
             seen_aliases.add(akey)
-            if new_alias != orig_alias:
-                conn.execute(
-                    "UPDATE entity_aliases SET alias_key=? WHERE rowid=?",
-                    (new_alias, row["rowid"]),
-                )
-
-        for row in conn.execute("SELECT claim_id, predicate, object_literal FROM claims WHERE object_literal IS NOT NULL").fetchall():
             conn.execute(
-                "UPDATE claims SET object_literal=? WHERE claim_id=?",
-                (privacy.json(row["object_literal"], row["predicate"].removeprefix("HAS_ATTRIBUTE:")), row["claim_id"]),
+                "UPDATE entity_aliases SET alias_key=?, entity_id=? WHERE rowid=?",
+                (new_alias, privacy.entity_id(row["entity_id"]), row["rowid"]),
             )
 
-        for row in conn.execute("SELECT rowid, snippet FROM claim_artifacts").fetchall():
+        for row in conn.execute(
+            "SELECT rowid, claim_id, subject_id, predicate, object_id, object_literal FROM claims"
+        ).fetchall():
+            new_lit = (
+                privacy.json(row["object_literal"], row["predicate"].removeprefix("HAS_ATTRIBUTE:"))
+                if row["object_literal"] is not None
+                else None
+            )
             conn.execute(
-                "UPDATE claim_artifacts SET snippet=? WHERE rowid=?",
-                (privacy.text(row["snippet"]), row["rowid"]),
+                """UPDATE claims
+                   SET claim_id=?, subject_id=?, object_id=?, object_literal=?
+                   WHERE rowid=?""",
+                (
+                    privacy.record_id(row["claim_id"], "claim"),
+                    privacy.entity_id(row["subject_id"]),
+                    privacy.entity_id(row["object_id"]) if row["object_id"] else None,
+                    new_lit,
+                    row["rowid"],
+                ),
+            )
+
+        for row in conn.execute("SELECT rowid, claim_id, artifact_id, snippet FROM claim_artifacts").fetchall():
+            conn.execute(
+                "UPDATE claim_artifacts SET claim_id=?, artifact_id=?, snippet=? WHERE rowid=?",
+                (
+                    privacy.record_id(row["claim_id"], "claim"),
+                    privacy.record_id(row["artifact_id"], "art"),
+                    privacy.text(row["snippet"]),
+                    row["rowid"],
+                ),
             )
 
         if _table_exists(conn, "contradictions"):
-            for row in conn.execute("SELECT contradiction_id, resolution_note FROM contradictions").fetchall():
-                if row["resolution_note"]:
-                    conn.execute(
-                        "UPDATE contradictions SET resolution_note=? WHERE contradiction_id=?",
-                        (
-                            privacy.text(row["resolution_note"]),
-                            row["contradiction_id"],
-                        ),
+            con_cols = {r[1] for r in conn.execute("PRAGMA table_info(contradictions)").fetchall()}
+            has_win = "winning_claim_id" in con_cols
+            has_note = "resolution_note" in con_cols
+            sel = "rowid, contradiction_id, subject_id, claim_a, claim_b"
+            if has_win:
+                sel += ", winning_claim_id"
+            if has_note:
+                sel += ", resolution_note"
+            for row in conn.execute(f"SELECT {sel} FROM contradictions").fetchall():  # nosec B608 - fixed col names
+                sets = ["contradiction_id=?", "subject_id=?", "claim_a=?", "claim_b=?"]
+                params: list[Any] = [
+                    privacy.record_id(row["contradiction_id"], "con"),
+                    privacy.entity_id(row["subject_id"]),
+                    privacy.record_id(row["claim_a"], "claim"),
+                    privacy.record_id(row["claim_b"], "claim"),
+                ]
+                if has_win:
+                    sets.append("winning_claim_id=?")
+                    params.append(
+                        privacy.record_id(row["winning_claim_id"], "claim")
+                        if row["winning_claim_id"]
+                        else None
                     )
-
-        for row in conn.execute("SELECT rowid, error_message FROM execution_ledger").fetchall():
-            if row["error_message"]:
+                if has_note:
+                    sets.append("resolution_note=?")
+                    params.append(
+                        privacy.text(row["resolution_note"])
+                        if row["resolution_note"]
+                        else ""
+                    )
+                params.append(row["rowid"])
                 conn.execute(
-                    "UPDATE execution_ledger SET error_message=? WHERE rowid=?",
-                    (privacy.text(row["error_message"]), row["rowid"]),
+                    f"UPDATE contradictions SET {', '.join(sets)} WHERE rowid=?",  # nosec B608 - fixed col names
+                    params,
                 )
 
         for row in conn.execute(
-            "SELECT hypothesis_id, question, rationale, closing_note FROM hypotheses"
+            "SELECT rowid, entity_id, param_hash, artifact_id, error_message FROM execution_ledger"
         ).fetchall():
             conn.execute(
-                "UPDATE hypotheses SET question=?, rationale=?, closing_note=? WHERE hypothesis_id=?",
+                """UPDATE execution_ledger
+                   SET entity_id=?, param_hash=?, artifact_id=?, error_message=?
+                   WHERE rowid=?""",
                 (
+                    privacy.entity_id(row["entity_id"]) if row["entity_id"] else row["entity_id"],
+                    privacy.remember_digest(row["param_hash"], tag="param_hash"),
+                    privacy.record_id(row["artifact_id"], "art") if row["artifact_id"] else None,
+                    privacy.text(row["error_message"]) if row["error_message"] else "",
+                    row["rowid"],
+                ),
+            )
+
+        if _table_exists(conn, "hypotheses"):
+            hyp_cols = {r[1] for r in conn.execute("PRAGMA table_info(hypotheses)").fetchall()}
+            has_tcl = "target_claim_id" in hyp_cols
+            has_cart = "closing_artifact_id" in hyp_cols
+            sel = "rowid, hypothesis_id, target_entity_id, question, rationale, closing_note"
+            if has_tcl:
+                sel += ", target_claim_id"
+            if has_cart:
+                sel += ", closing_artifact_id"
+            for row in conn.execute(f"SELECT {sel} FROM hypotheses").fetchall():  # nosec B608 - fixed col names
+                sets = [
+                    "hypothesis_id=?",
+                    "target_entity_id=?",
+                    "question=?",
+                    "rationale=?",
+                    "closing_note=?",
+                ]
+                params = [
+                    privacy.record_id(row["hypothesis_id"], "hyp"),
+                    privacy.entity_id(row["target_entity_id"]) if row["target_entity_id"] else None,
                     privacy.text(row["question"]),
                     privacy.text(row["rationale"]),
                     privacy.text(row["closing_note"]),
-                    row["hypothesis_id"],
-                ),
-            )
+                ]
+                if has_tcl:
+                    sets.append("target_claim_id=?")
+                    params.append(
+                        privacy.record_id(row["target_claim_id"], "claim")
+                        if row["target_claim_id"]
+                        else None
+                    )
+                if has_cart:
+                    sets.append("closing_artifact_id=?")
+                    params.append(
+                        privacy.record_id(row["closing_artifact_id"], "art")
+                        if row["closing_artifact_id"]
+                        else None
+                    )
+                params.append(row["rowid"])
+                conn.execute(
+                    f"UPDATE hypotheses SET {', '.join(sets)} WHERE rowid=?",  # nosec B608 - fixed col names
+                    params,
+                )
 
         for row in conn.execute("SELECT rowid, record_json FROM iterations").fetchall():
             conn.execute(
@@ -337,25 +496,22 @@ def _scrub_sqlite_copy(db_path: Path, privacy: ExportRedaction, *, omit_media: b
             )
 
         if _table_exists(conn, "ai_insights"):
-            for row in conn.execute("SELECT insight_id, summary, payload_json FROM ai_insights").fetchall():
+            for row in conn.execute(
+                "SELECT rowid, insight_id, summary, payload_json, cited_artifact_ids_json FROM ai_insights"
+            ).fetchall():
                 conn.execute(
-                    "UPDATE ai_insights SET summary=?, payload_json=? WHERE insight_id=?",
+                    """UPDATE ai_insights
+                       SET insight_id=?, summary=?, payload_json=?, cited_artifact_ids_json=?
+                       WHERE rowid=?""",
                     (
+                        privacy.record_id(row["insight_id"], "ins"),
                         privacy.text(row["summary"]),
                         privacy.json(row["payload_json"]),
-                        row["insight_id"],
+                        privacy.json(row["cited_artifact_ids_json"], "cited_artifact_ids"),
+                        row["rowid"],
                     ),
                 )
 
-        # All graph references use the same map. The audit log is re-chained separately.
-        conn.create_function("opaque_ref", 1, lambda ref: privacy.text(ref) if ref else ref)
-        for table, column in (
-            ("entities", "entity_id"), ("entity_aliases", "entity_id"),
-            ("claims", "subject_id"), ("claims", "object_id"), ("contradictions", "subject_id"),
-            ("execution_ledger", "entity_id"), ("hypotheses", "target_entity_id"),
-        ):
-            if _table_exists(conn, table):
-                conn.execute(f"UPDATE {table} SET {column}=opaque_ref({column})")  # nosec B608 - fixed schema
         conn.execute("COMMIT")
         # Rebuild database pages so scrubbed PII cannot linger in SQLite freelist pages.
         conn.execute("VACUUM")
@@ -465,7 +621,7 @@ def _scrub_and_rechain_audit_rows(
     events: list[PolicyAuditEvent],
     privacy: ExportRedaction,
 ) -> tuple[list[PolicyAuditEvent], bool]:
-    """Scrub PII inside policy_audit_log rows only if text actually changes, then re-chain."""
+    """Scrub PII, remap event IDs, and blind audit hashes, then re-chain."""
     if not events:
         return [], False
 
@@ -473,10 +629,25 @@ def _scrub_and_rechain_audit_rows(
     scrubbed_candidates: list[PolicyAuditEvent] = []
     for ev in events:
         updates: dict[str, Any] = {}
+        new_event_id = privacy.record_id(ev.event_id, "paudit")
+        if new_event_id != ev.event_id:
+            updates["event_id"] = new_event_id
+        for digest_field in ("params_sha256", "targets_sha256"):
+            orig_digest = getattr(ev, digest_field)
+            if isinstance(orig_digest, str) and orig_digest:
+                blinded = privacy.remember_digest(orig_digest, length=64, tag=digest_field)
+                if blinded != orig_digest:
+                    updates[digest_field] = blinded
+        if isinstance(ev.entity_id, str) and ev.entity_id:
+            new_eid = (
+                privacy.entity_id(ev.entity_id)
+                if ev.entity_id in privacy._ids
+                else privacy.text(ev.entity_id)
+            )
+            if new_eid != ev.entity_id:
+                updates["entity_id"] = new_eid
         for field_name in (
-            "event_id",
             "tool_id",
-            "entity_id",
             "execution_mode",
             "impact_level",
             "profile",
@@ -527,9 +698,9 @@ def _scrub_and_rechain_audit_rows(
                     """
                     UPDATE policy_audit_log
                     SET event_id=?, tool_id=?, entity_id=?, execution_mode=?, impact_level=?,
-                        profile=?, error_code=?, rule_reason_code=?, roe_id=?,
-                        roe_signer_key_id=?, roe_trust_status=?, details_json=?,
-                        prev_hash=?, entry_hash=?
+                        profile=?, error_code=?, rule_reason_code=?, params_sha256=?,
+                        targets_sha256=?, roe_id=?, roe_signer_key_id=?, roe_trust_status=?,
+                        details_json=?, prev_hash=?, entry_hash=?
                     WHERE investigation_id=? AND seq=?
                     """,
                     (
@@ -541,6 +712,8 @@ def _scrub_and_rechain_audit_rows(
                         ev.profile,
                         ev.error_code,
                         ev.rule_reason_code,
+                        ev.params_sha256,
+                        ev.targets_sha256,
                         ev.roe_id,
                         ev.roe_signer_key_id,
                         ev.roe_trust_status,
@@ -556,8 +729,9 @@ def _scrub_and_rechain_audit_rows(
                     """
                     UPDATE policy_audit_log
                     SET event_id=?, tool_id=?, entity_id=?, execution_mode=?, impact_level=?,
-                        profile=?, error_code=?, rule_reason_code=?, roe_id=?,
-                        roe_signer_key_id=?, roe_trust_status=?, prev_hash=?, entry_hash=?
+                        profile=?, error_code=?, rule_reason_code=?, params_sha256=?,
+                        targets_sha256=?, roe_id=?, roe_signer_key_id=?, roe_trust_status=?,
+                        prev_hash=?, entry_hash=?
                     WHERE investigation_id=? AND seq=?
                     """,
                     (
@@ -569,6 +743,8 @@ def _scrub_and_rechain_audit_rows(
                         ev.profile,
                         ev.error_code,
                         ev.rule_reason_code,
+                        ev.params_sha256,
+                        ev.targets_sha256,
                         ev.roe_id,
                         ev.roe_signer_key_id,
                         ev.roe_trust_status,

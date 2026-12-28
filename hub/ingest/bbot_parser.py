@@ -148,6 +148,13 @@ def parse_bbot_stream(
         parent_chain = _extract_str_list(event.get("parent_chain"))
         raw_host_meta = event.get("host_metadata")
         host_meta = redact_dict(raw_host_meta) if isinstance(raw_host_meta, dict) else {}
+        raw_mod = event.get("module")
+        source_module = raw_mod.strip().lower() if isinstance(raw_mod, str) else ""
+        if source_module:
+            mods = list(host_meta.get("bbot_modules") or []) if isinstance(host_meta.get("bbot_modules"), list) else []
+            if source_module not in mods:
+                mods.append(source_module)
+            host_meta["bbot_modules"] = mods
         hosts = event.get("resolved_hosts")
         if hosts is None:
             hosts = []
@@ -205,6 +212,7 @@ def parse_bbot_stream(
                     discovery_context=discovery_ctx,
                     discovery_path=discovery_path,
                     parent_chain=parent_chain,
+                    source_module=source_module,
                 )
             )
             continue
@@ -235,6 +243,7 @@ def parse_bbot_stream(
                     scope_distance=scope_distance,
                     event_uuid=ev_uuid,
                     host_metadata=host_meta,
+                    source_module=source_module,
                 )
             )
             continue
@@ -303,6 +312,7 @@ def parse_bbot_stream(
                         scope_distance=scope_distance,
                         event_uuid=ev_uuid,
                         host_metadata=host_meta,
+                        source_module=source_module,
                     )
                 )
             elif host_norm or ip:
@@ -319,6 +329,7 @@ def parse_bbot_stream(
                         discovery_context=discovery_ctx,
                         discovery_path=discovery_path,
                         parent_chain=parent_chain,
+                        source_module=source_module,
                     )
                 )
             continue
@@ -376,6 +387,7 @@ def parse_bbot_stream(
                     scope_distance=scope_distance,
                     passive_only=False,
                     event_uuid=ev_uuid,
+                    source_module=source_module,
                 )
             )
             continue
