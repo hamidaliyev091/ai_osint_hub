@@ -841,7 +841,7 @@ ul.list li:last-child { border-bottom: none; }
 
   rpcRequest("ui/initialize", {
     protocolVersion: "2025-06-18",
-    appInfo: { name: "AI OSINT Hub Workbench", version: "3.0.0a5.dev0" },
+    appInfo: { name: "AI OSINT Hub Workbench", version: "3.0.0" },
     appCapabilities: {}
   }).then(function () {
     window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
