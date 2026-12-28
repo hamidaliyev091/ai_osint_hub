@@ -73,6 +73,7 @@ function caseReview(model, target, settings) {
     ? "ready_to_prepare" : model.approved ? "review_changes" : "review_report";
   const { audience, ...redaction_profile } = settings;
   const snapshot = {
+    decisions_revision: model.decisionsRevision,
     target_id: target, review_state: status, snapshot_fingerprint: fingerprint, audience, redaction_profile,
     run_status: "completed", approved, approved_at: approved || model.approved ? stamp : null,
     stale_reasons: status === "review_changes" ? ["Claim revision changed", "Report selection changed"] : [],
@@ -161,7 +162,7 @@ async function waitForRelease(model) {
 }
 
 async function fixtures(page) {
-  const model = { count: 0, revision: 1, requests: [], failures: [], verification: verification("valid_trusted") };
+  const model = { count: 0, revision: 1, decisionsRevision: 0, requests: [], failures: [], verification: verification("valid_trusted") };
   page.on("pageerror", error => model.failures.push(error.message));
   await page.addInitScript(() => {
     const fetchData = window.fetch;
@@ -213,10 +214,14 @@ async function fixtures(page) {
       return json(data);
     }
     if (pathname.endsWith("/review/exclusions") && method === "POST") {
+      if (body.expected_revision !== model.decisionsRevision) return json({ detail: "Stale review" }, 409);
+      model.decisionsRevision += 1;
       model.exclusion = body;
       return json({ status: "ok" });
     }
     if (pathname.endsWith("/review/exclusions/conflict-7") && method === "DELETE") {
+      if (query.expected_revision !== String(model.decisionsRevision)) return json({ detail: "Stale review" }, 409);
+      model.decisionsRevision += 1;
       model.exclusion = null;
       return json({ status: "ok" });
     }
@@ -228,10 +233,13 @@ async function fixtures(page) {
     if (pathname.endsWith("/review/approve") && method === "POST") {
       model.approval = body;
       if (model.conflict) return json({ detail: "Open conflicts prevent approval" }, 409);
+      if (body.expected_revision !== model.decisionsRevision) return json({ detail: "Stale review" }, 409);
+      model.decisionsRevision += 1;
       model.approved = body.expected_snapshot_fingerprint;
       return json(caseReview(model, target, { audience: body.audience, ...body.redaction_profile }));
     }
     if (pathname.endsWith("/delivery/prepare") && method === "POST") {
+      if (body.expected_revision !== model.decisionsRevision) return json({ detail: "Stale review" }, 409);
       model.preparation = body;
       if (model.stale) {
         model.revision += 1;
@@ -390,7 +398,7 @@ async function review(page, model) {
     await page.fill("#exclusion-reason-0", reason);
     await exclude.click();
     await page.waitForSelector(".recorded-decision");
-    assert.deepEqual(model.exclusion, { contradiction_id: "conflict-7", reason });
+    assert.deepEqual(model.exclusion, { contradiction_id: "conflict-7", reason, expected_revision: model.decisionsRevision - 1 });
     assert.match(await page.textContent("#review-status"), /1 excluded from report/);
     assert.ok((await page.textContent(".recorded-decision")).includes(reason));
   }
@@ -512,7 +520,7 @@ async function delivery(page, model) {
   await setting(page, model, "delivery-allow-draft", true);
   assert.ok(await page.isDisabled("#delivery-sign"));
   await prepare(page, model);
-  assert.deepEqual(model.preparation, { ...selection, expected_snapshot_fingerprint: model.prepared.snapshot.snapshot_fingerprint,
+  assert.deepEqual(model.preparation, { expected_revision: model.decisionsRevision, ...selection, expected_snapshot_fingerprint: model.prepared.snapshot.snapshot_fingerprint,
     fmt: "md", allow_draft: true, sign: false });
   assert.match(await page.textContent("#package-summary"), /Unsigned draft.*No receipt issued/);
   assert.match(await page.textContent("#dossier-text"), /Contact withheld.*Disputed addresses excluded/s);
@@ -555,7 +563,7 @@ async function delivery(page, model) {
   model.conflict = false;
   await approve(page, model);
   const profile = { ...defaults, include_archive: true, keep_stripped_media: true };
-  assert.deepEqual(model.approval, { audience: "internal_review", redaction_profile: profile,
+  assert.deepEqual(model.approval, { expected_revision: model.decisionsRevision - 1, audience: "internal_review", redaction_profile: profile,
     expected_snapshot_fingerprint: model.approved });
   model.stale = true;
   await page.click("#delivery-prepare");
@@ -567,7 +575,7 @@ async function delivery(page, model) {
   await approve(page, model);
   await prepare(page, model);
   assert.match(await page.textContent("#package-summary"), /Unsigned package/);
-  assert.deepEqual(model.preparation, { ...profile, audience: "internal_review", fmt: "md",
+  assert.deepEqual(model.preparation, { expected_revision: model.decisionsRevision, ...profile, audience: "internal_review", fmt: "md",
     expected_snapshot_fingerprint: model.approved, sign: false, allow_draft: false });
 
   for (const [format, error] of [["pdf", /License required \(402\)/], ["docx", /EE unavailable \(501\)/]]) {

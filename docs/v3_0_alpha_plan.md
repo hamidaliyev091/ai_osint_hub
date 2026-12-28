@@ -4,7 +4,6 @@
 > **Baseline Commit:** `9662f4c` (`feat/v2.2.0-hardening`)  
 > **Target Audience:** Red Team / Pentest Consultancies & MSSPs (Primary Beachhead)  
 > **Target Version:** `3.0.0a1` (pilot tag `v3.0.0-alpha.1`)  
-> **Related Audit:** [competitive_commercial_audit.md](./competitive_commercial_audit.md)
 
 ---
 
@@ -45,7 +44,7 @@ git merge --ff-only feat/v2.2.0-hardening
 git tag -a v2.2.0 -m "Release v2.2.0 baseline"
 git checkout -b feat/v3.0-alpha
 # Keep strategy docs out of the v2.2.0 tag; commit them as commit #1 on feat/v3.0-alpha:
-git add docs/competitive_commercial_audit.md docs/v3_0_alpha_plan.md
+git add docs/v3_0_alpha_plan.md
 git commit -m "docs(v3.0): add competitive audit and 4-week v3.0-alpha pilot spec"
 # Push only when explicitly requested:
 # $env:GITHUB_TOKEN = $null; git push origin master v2.2.0 feat/v3.0-alpha

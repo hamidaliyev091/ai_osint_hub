@@ -15,13 +15,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from docx import Document
 from fastapi.testclient import TestClient
 from PIL import Image
 from pypdf import PdfReader
 
 from ee import licensing
-from ee.reporting import BrandingConfig, load_branding, render_docx, render_pdf, validate_logo_bytes
+from ee.reporting import BrandingConfig, load_branding, validate_logo_bytes
 from hub import cli
 from hub.erkg.ingestion import EvidenceIngestor
 from hub.investigation.engine import InvestigationEngine
@@ -316,6 +315,10 @@ class TestEELicensingAndBranding:
 
 class TestEEWhiteLabelPdfDocxAndSurfaces:
     def test_branded_pdf_docx_redaction_cli_and_rest(self, tmp_path: Path, tmp_hub_home: Path, monkeypatch, capsys):
+        Document = pytest.importorskip("docx").Document
+        pytest.importorskip("reportlab")
+        from ee.reporting import render_docx, render_pdf
+
         svc, tid, ids = _seed_consultancy_case(tmp_hub_home, monkeypatch)
         lic_path, pub_b64 = _make_signed_license_file(tmp_path)
         monkeypatch.setenv("AI_OSINT_HUB_EE_LICENSE", str(lic_path))
@@ -456,7 +459,10 @@ class TestOpenCoreLicensingContainersAndCI:
         assert pyproject["project"]["version"] == "3.0.0a5.dev0"
         assert pyproject["project"]["license"] == "Apache-2.0"
         assert pyproject["project"]["license-files"] == ["LICENSE", "NOTICE"]
-        assert "ee" in pyproject["project"]["optional-dependencies"]
+        extras = pyproject["project"]["optional-dependencies"]
+        for renderer in ("python-docx", "reportlab"):
+            assert any(dep.startswith(renderer) for dep in extras["ee"])
+            assert not any(dep.startswith(renderer) for dep in extras["dev"] + pyproject["project"]["dependencies"])
         assert pyproject["tool"]["setuptools"]["packages"]["find"]["include"] == ["hub*"]
 
         dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -520,3 +526,18 @@ class TestOpenCoreLicensingContainersAndCI:
         assert sh_match is not None, "Missing version banner in scripts/launch.sh"
         assert sh_match.group(1) == expected
         assert "(3, 11)" in sh_text and "Python 3.10+" not in sh_text
+
+
+def test_public_release_instructions():
+    metadata = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert metadata["project"]["version"] in (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    docs = REPO_ROOT / "docs"
+    private_note = "competitive_" + "commercial_audit.md"
+    assert not (docs / private_note).exists()
+    assert private_note not in (docs / "v3_0_alpha_plan.md").read_text(encoding="utf-8")
+    quickstart = (REPO_ROOT / "README.md").read_text(encoding="utf-8").split("### 1. Install", 1)[1]
+    for section in quickstart.split("### ")[:4]:
+        assert "```bash" in section and "```powershell" in section
+        for snippet in section.split("```bash")[1:]:
+            assert "Activate.ps1" not in snippet.split("```")[0]
+            assert "$env:" not in snippet.split("```")[0]

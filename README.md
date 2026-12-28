@@ -88,15 +88,23 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for subsystem internals.
 
 ### 1. Install (Python 3.11+, Zero External LLM Required)
 
+**Bash on Linux or macOS**
+
 ```bash
 git clone https://github.com/hamidaliyev091/ai_osint_hub.git
 cd ai_osint_hub
-python -m venv .venv
-# Linux / macOS:
+python3 -m venv .venv
 source .venv/bin/activate
-# Windows PowerShell 5.1:
-.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+```
 
+**Windows PowerShell 5.1**
+
+```powershell
+git clone https://github.com/hamidaliyev091/ai_osint_hub.git
+Set-Location ai_osint_hub
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -e .
 ```
 
@@ -109,6 +117,10 @@ Verify a synthetic delivery package (`report + signed ProofPack archive`) straig
 ```bash
 python -m hub.cli verify-delivery tests/fixtures/receipts/02_valid_report_and_archive \
   --trusted-pubkey tests/fixtures/receipts/trusted_signer.pub
+```
+
+```powershell
+python -m hub.cli verify-delivery tests\fixtures\receipts\02_valid_report_and_archive --trusted-pubkey tests\fixtures\receipts\trusted_signer.pub
 ```
 
 ```text
@@ -124,10 +136,14 @@ Generate an Ed25519 signing keypair, seed the offline synthetic Aurora Meridian 
 python -m hub.cli roe keygen --out signer.pem --pub-out signer.pub
 python -m hub.cli demo
 
-# Linux / macOS:
 AI_OSINT_HUB_SIGNING_KEY_PATH="$PWD/signer.pem" python -m hub.cli web --open
-# Windows PowerShell 5.1:
-# $env:AI_OSINT_HUB_SIGNING_KEY_PATH = "$PWD\signer.pem"; python -m hub.cli web --open
+```
+
+```powershell
+python -m hub.cli roe keygen --out signer.pem --pub-out signer.pub
+python -m hub.cli demo
+$env:AI_OSINT_HUB_SIGNING_KEY_PATH = Join-Path $PWD 'signer.pem'
+python -m hub.cli web --open
 ```
 
 Inside the Workbench (`127.0.0.1:8000`):
@@ -143,6 +159,12 @@ python -m hub.cli prepare-delivery case_demo_aurora \
   --trusted-pubkey ./signer.pub
 ```
 
+```powershell
+python -m hub.cli prepare-delivery case_demo_aurora --out .\delivery --format html --sign-key .\signer.pem --trusted-pubkey .\signer.pub
+```
+
+A draft uses `--allow-draft` and cannot be signed. Approve the current selection before requesting a signature.
+
 *(Running `prepare-delivery` in strict mode before resolving or excluding conflicts fails closed with `ERROR: cannot freeze case in state 'needs_review'`.)*
 
 ### 4. Verify Delivered Files in Complete Isolation
@@ -151,6 +173,10 @@ Move `./delivery` and `./signer.pub` to another machine—or point `AI_OSINT_HUB
 
 ```bash
 python -m hub.cli verify-delivery ./delivery --trusted-pubkey ./signer.pub
+```
+
+```powershell
+python -m hub.cli verify-delivery .\delivery --trusted-pubkey .\signer.pub
 ```
 
 ```text

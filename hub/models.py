@@ -19,9 +19,10 @@ import json
 import re
 from enum import Enum
 from typing import Any, Literal, Optional
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from hub.url_validation import validated_endpoint
 
 SCHEMA_VERSION = "2.0.0"
 
@@ -756,7 +757,7 @@ class PolicyAuditEvent(BaseModel):
 class ScopeConfig(BaseModel):
     """Code-enforced collection scope (allowlist / denylist + operational profile)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     profile: OperationalProfile = OperationalProfile.STANDARD
     allow_domains: list[str] = Field(default_factory=list)
@@ -811,11 +812,7 @@ class ScopeConfig(BaseModel):
         text = str(value).strip()
         if not text:
             return None
-        parsed = urlsplit(text)
-        if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
-            raise ValueError(
-                f"invalid proxy_url {text!r}: scheme must be http, https, socks5, or socks5h with a valid host"
-            )
+        validated_endpoint(text, proxy=True)
         return text
 
     @model_validator(mode="after")

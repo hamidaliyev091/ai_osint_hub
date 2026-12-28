@@ -280,7 +280,23 @@ def test_approved_claims_complete_in_md_html_delivery_and_preview(
             assert "CAVEAT_FINAL_CLAIM" in disk_report
             assert "CAVEAT_FINAL_CLAIM" in http_prep_text
             assert "CAVEAT_FINAL_CLAIM" in preview_text
-            assert _strip_iso_timestamps(preview_text) == _strip_iso_timestamps(disk_report)
+            # Only the frozen bytes attest the approval state. A normal preview stays neutral.
+            status = (
+                "| Delivery status | **APPROVED** |\n" if fmt == "md"
+                else "<p>Delivery status <strong>APPROVED</strong></p>"
+            )
+            assert "Delivery status" not in preview_text
+            assert disk_report.count(status) == http_prep_text.count(status) == 1
+            if fmt == "md":
+                # This fixture has one domain. Each independent export must use a fresh token.
+                domain = re.compile(r"domain:[0-9a-f]{16}\b")
+                ids = [set(domain.findall(text)) for text in (preview_text, disk_report, http_prep_text)]
+                assert all(len(tokens) == 1 for tokens in ids)
+                assert len(set.union(*ids)) == 3
+                preview_text, disk_report, http_prep_text = (
+                    domain.sub("domain:<opaque>", text) for text in (preview_text, disk_report, http_prep_text)
+                )
+            assert _strip_iso_timestamps(preview_text) == _strip_iso_timestamps(disk_report.replace(status, ""))
             assert _strip_iso_timestamps(http_prep_text) == _strip_iso_timestamps(disk_report)
     finally:
         app.state.engagement_store.close()

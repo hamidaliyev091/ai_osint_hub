@@ -254,6 +254,11 @@ class TestSyntheticDemoCase:
             assert all(c.confidence <= 0.35 for c in ai_claims)
             assert len(contradictions) >= 1
             assert len(insights) >= 1
+            assert insights[0]["provider"] == "synthetic"
+            assert insights[0]["model"] == "offline-example"
+            assert "Synthetic offline example" in insights[0]["summary"]
+            assert "ollama" not in json.dumps(insights).lower()
+            assert "gemma4:e4b" not in json.dumps(insights).lower()
             assert len(hypotheses) >= 2
         finally:
             store.close()

@@ -15,12 +15,14 @@ import base64
 import binascii
 import json
 import os
-import stat
 from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from hub.ingest.json_stream import check_json_depth
+from hub.security.file_lock import atomic_write, file_lock
 
 VAULT_ENVELOPE_VERSION = 2
 VAULT_ENC_ALG = "aes-256-gcm"
@@ -65,20 +67,12 @@ def _decode_key_material(raw: str) -> bytes:
     raise VaultError("vault key must decode to exactly 32 bytes (64 hex chars or base64)")
 
 
-def _best_effort_chmod_0600(path: Path) -> None:
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
-
-
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    _best_effort_chmod_0600(tmp)
-    os.replace(tmp, path)
-    _best_effort_chmod_0600(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, text.encode("utf-8"))
+    except OSError:
+        raise VaultError("Unable to write private vault file") from None
 
 
 def _resolve_home_dir(path: Path | None = None, home_dir: Path | str | None = None) -> Path:
@@ -102,21 +96,24 @@ def load_or_create_key(
     if env_key:
         return _decode_key_material(env_key)
 
-    key_path = _resolve_home_dir(home_dir=home_dir) / VAULT_KEY_FILENAME
-    if key_path.is_file():
+    try:
+        key_path = _resolve_home_dir(home_dir=home_dir) / VAULT_KEY_FILENAME
         try:
-            raw = key_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise VaultError(f"unable to read vault key {key_path}: {exc}") from exc
-        return _decode_key_material(raw)
+            return _decode_key_material(key_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if not create or key_path.is_symlink():
+                raise VaultError("Vault key not found") from None
 
-    if not create:
-        raise VaultError(f"vault key not found at {key_path}")
-
-    key = os.urandom(32)
-    encoded = base64.b64encode(key).decode("ascii") + "\n"
-    _atomic_write_text(key_path, encoded)
-    return key
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(key_path):
+            try:
+                return _decode_key_material(key_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                key = os.urandom(32)
+                _atomic_write_text(key_path, base64.b64encode(key).decode("ascii") + "\n")
+                return key
+    except (OSError, UnicodeError):
+        raise VaultError("Unable to access vault key") from None
 
 
 def is_encrypted_envelope(payload: Any) -> bool:
@@ -154,13 +151,19 @@ def decrypt_dict(
     home_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Decrypt a v2 AES-256-GCM envelope; raises ``VaultError`` on tamper/mismatch."""
-    if not isinstance(envelope, dict) or envelope.get("enc") != VAULT_ENC_ALG:
+    if (
+        not is_encrypted_envelope(envelope)
+        or type(envelope.get("version")) is not int
+        or envelope.get("version") != VAULT_ENVELOPE_VERSION
+        or not isinstance(envelope["nonce"], str)
+        or not isinstance(envelope["ciphertext"], str)
+    ):
         raise VaultError("unsupported vault envelope format")
     try:
         nonce = base64.b64decode(str(envelope.get("nonce") or ""), validate=True)
         ciphertext = base64.b64decode(str(envelope.get("ciphertext") or ""), validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise VaultError(f"corrupt vault envelope encoding: {exc}") from exc
+    except (ValueError, binascii.Error):
+        raise VaultError("corrupt vault envelope encoding") from None
     if len(nonce) != 12 or not ciphertext:
         raise VaultError("invalid AES-GCM nonce or empty ciphertext")
 
@@ -170,9 +173,10 @@ def decrypt_dict(
     except InvalidTag as exc:
         raise VaultError("vault decryption failed (tampered payload or wrong key)") from exc
     try:
+        check_json_depth(plaintext)
         decoded = json.loads(plaintext.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise VaultError(f"decrypted vault payload is not valid JSON: {exc}") from exc
+    except (ValueError, RecursionError):
+        raise VaultError("decrypted vault payload is not valid JSON") from None
     if not isinstance(decoded, dict):
         raise VaultError("decrypted vault payload must be a JSON object")
     return decoded
@@ -200,33 +204,25 @@ def read_encrypted_json(
 ) -> dict[str, Any]:
     """Read an encrypted v2 envelope or legacy v1 plaintext JSON file."""
     strict = _require_encrypted_default() if require_encrypted is None else bool(require_encrypted)
-    if not path.is_file():
-        return {}
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    try:
+        check_json_depth(raw_text)
         parsed = json.loads(raw_text)
-    except ValueError as exc:
-        if strict:
-            raise VaultError(f"corrupt vault JSON at {path}: {exc}") from exc
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise VaultError("Unable to read vault file") from None
         return {}
+    except OSError:
+        raise VaultError("Unable to read vault file") from None
+    except (ValueError, RecursionError):
+        raise VaultError("Invalid vault JSON") from None
     if not isinstance(parsed, dict):
-        if strict:
-            raise VaultError(f"vault file {path} must contain a JSON object")
-        return {}
-
-    if is_encrypted_envelope(parsed) or (
-        parsed.get("version") == VAULT_ENVELOPE_VERSION and "enc" in parsed
-    ):
+        raise VaultError("Vault file must contain a JSON object")
+    if {"enc", "nonce", "ciphertext"} & parsed.keys() or parsed.get("version", 1) != 1:
         resolved_home = _resolve_home_dir(path=path, home_dir=home_dir)
         return decrypt_dict(parsed, purpose=purpose, home_dir=resolved_home)
-
     if strict:
-        raise VaultError(
-            f"plaintext vault {path.name} rejected ({REQUIRE_ENCRYPTED_ENV}=1)"
-        )
+        raise VaultError(f"plaintext vault rejected ({REQUIRE_ENCRYPTED_ENV}=1)")
     return parsed
 
 

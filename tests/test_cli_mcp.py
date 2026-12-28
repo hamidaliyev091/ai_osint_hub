@@ -297,3 +297,42 @@ class TestMcp:
         # step on halted investigation returns a clean stopped result (no crash)
         step_result = server.step(target_id)
         assert step_result["status"] in {"stopped", "active", "error"}
+
+
+def test_mcp_bounded_image_inputs_and_private_diagnostics(monkeypatch):
+    import base64
+
+    from hub import mcp_server as server
+
+    calls = []
+
+    def service(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server._service, "investigate", service)
+    monkeypatch.setattr(server._service, "upload_visual", service)
+    # Five and six bytes have the same encoded length. Exercise both bounds.
+    monkeypatch.setattr(server, "MAX_VISUAL_BYTES", 5)
+    for size in (4, 5):
+        image = base64.b64encode(b"x" * size).decode()
+        assert server.upload_visual("case", "test.png", image)["status"] == "ok"
+        assert server.investigate(seed_images=[{"data_base64": image}] * 10)["status"] == "ok"
+        assert len(calls[-1][1]["seed_images"]) == 10
+    calls.clear()
+    for entry in [None, {}, {"filename": "test.png"}, {"filename": [], "data_base64": image}]:
+        assert server.investigate(seed_images=[entry])["status"] == "error"
+    assert server.investigate(seed_images=[{"data_base64": image}] * 11)["status"] == "error"
+    for invalid in ("", None, 12, "invalid!", "eA==\n", "eHh4eHh4", "eHh4eHh4eHh4"):
+        assert server.investigate(seed_images=[{"data_base64": invalid}])["status"] == "error"
+        assert server.upload_visual("case", "test.png", invalid)["status"] == "error"
+    monkeypatch.setattr("hub.security.roe.env_trusted_pubkeys", lambda: ["pinned"])
+    assert server.investigate(trusted_roe_pubkeys=["other"])["status"] == "error"
+    assert calls == []
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError("private-marker")
+
+    monkeypatch.setattr(server._service, "verify_bundle", unreadable)
+    result = server.verify_bundle("private-marker")
+    assert not result["valid"] and "private-marker" not in json.dumps(result)

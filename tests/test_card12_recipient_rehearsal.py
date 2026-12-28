@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from docx import Document
 from fastapi.testclient import TestClient
 
 from ee import licensing
@@ -587,6 +586,7 @@ def test_unlicensed_ee_refusal_and_scoped_docx_tamper(
             assert resp.status_code == 402, f"{fmt}: {resp.status_code} {resp.text}"
 
     # 3) Test-scoped synthetic EE license (no global key patch!) -> valid_trusted DOCX, then python-docx tamper -> changed_file.
+    Document = pytest.importorskip("docx").Document
     lic_path, lic_pub = _make_signed_ee_license(tmp_path)
     docx_dir = tmp_path / "scoped_docx_pkg"
     docx_res = prepare_delivery(
@@ -665,3 +665,26 @@ def test_opaque_entity_references_across_report_and_archive(tmp_path):
     assert report_ids.isdisjoint(e["entity_id"] for e in json.loads(other["files"][0]["content_bytes"])["entities"])
     assert (case / "erkg.sqlite3").read_bytes() == original
     assert "evance-sec" in raw.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fmt, renderer", [("pdf", "reportlab"), ("docx", "docx")])
+def test_offline_demo_rendered_draft_privacy(tmp_path, fmt, renderer):
+    pytest.importorskip(renderer)
+    root = tmp_path / "investigations"
+    seed_demo_case(investigations_dir=root, overwrite=True)
+    license_path, public_key = _make_signed_ee_license(tmp_path)
+    package = prepare_delivery(root, DEMO_TARGET_ID, fmt=fmt, strict=False, report_redact_pii=True,
+                               license_path=str(license_path), license_pubkey=public_key)
+    data = io.BytesIO(package["files"][0]["content_bytes"])
+    if fmt == "pdf":
+        from pypdf import PdfReader
+        text = "\n".join(page.extract_text() for page in PdfReader(data).pages)
+    else:
+        from docx import Document
+        doc = Document(data)
+        text = "\n".join([p.text for p in doc.paragraphs] + [
+            cell.text for table in doc.tables for row in table.rows for cell in row.cells
+        ])
+    assert "DRAFT" in text
+    for term in ("elena", "vance", "evance-sec", "aurora-ops", "gravatar.com", "toronto", "reykjavik"):
+        assert term not in text.lower().replace("\n", "")
