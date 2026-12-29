@@ -18,6 +18,14 @@
 
 ---
 
+## 45-Second Demo
+
+Unresolved dispute blocks signed delivery → human exclusion & frozen approval snapshot → redacted Ed25519 export → offline `verify-delivery` (`valid_trusted`, `signer_unconfirmed`, and 1-byte edit `changed_file`):
+
+https://github.com/user-attachments/assets/08b22b0d-ef19-4c4b-8c60-f0d4f3a655f4
+
+---
+
 ![AI OSINT Hub Disagreement Review displaying conflicting timezone claims, Policy v2.0.0 provenance, and exact-match SHA-256 evidence inspection](docs/assets/workbench-review-hero.png)
 
 *Disagreement review on the synthetic Aurora Meridian case (`Clean Light` theme): conflicting collector outputs (`UTC-05:00` vs. `UTC+00:00`) remain `CONTRADICTED` with side-by-side provenance, SHA-256 raw-artifact byte matching, and explicit exclusion or resolution controls.*
