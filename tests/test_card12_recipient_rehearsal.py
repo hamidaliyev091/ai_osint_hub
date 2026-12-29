@@ -932,3 +932,353 @@ def test_redacted_delivery_scrubs_variants_freetext_and_exif_artist(
         assert leak.lower() not in html_text.lower(), f"Leak {leak!r} in redacted HTML"
         assert leak.lower() not in corpus_md.lower(), f"Leak {leak!r} in redacted delivery/archive"
     assert res_md["trust_status"] == "valid_trusted"
+
+
+def test_v301_person_stopword_and_ipv4_unit_guards() -> None:
+    from hub.privacy import ExportRedaction, redact_pii_text
+
+    privacy = ExportRedaction()
+    privacy.remember("Rashad Mammadov", "PERSON")
+    privacy.remember("Admin User", "PERSON")
+    privacy.remember("Li Wei", "PERSON")
+
+    sample = (
+        "Rashad Mammadov (Rashad, Mammadov, Mammadovun, Mammadova, Mammadov's, "
+        "Mammadov\u2019s, Mammadov-un) used rashad(dot)dev, rashad[dot]dev, rashad[.]dev, "
+        "and phones 050.123.45.67, 050.123.4567, 0501.123.45.67, +994.50.123.45.67, "
+        "+994.50.123.4567. Hosts: 192.168.10.20, 10.0.0.1, 127.0.0.1, 172.16.254.1, "
+        "8.8.8.8, 203.0.113.42. Normal prose: user admin case review report evidence "
+        "public(dot)example list weight."
+    )
+    out = privacy.text(sample)
+    for leak in (
+        "rashad", "mammadov", "mammadovun", "mammadova", "mammadov's", "mammadov\u2019s",
+        "mammadov-un", "(dot)dev", "[dot]dev", "[.]dev",
+        "050.123.45.67", "050.123.4567", "0501.123.45.67",
+        "+994.50.123.45.67", "+994.50.123.4567",
+    ):
+        assert leak not in out.lower(), f"Leaked {leak!r} in {out!r}"
+
+    for keep in (
+        "192.168.10.20", "10.0.0.1", "127.0.0.1", "172.16.254.1", "8.8.8.8", "203.0.113.42",
+        "user admin case review report evidence", "public(dot)example", "list weight",
+    ):
+        assert keep in out, f"Over-redacted {keep!r} in {out!r}"
+
+    standalone = redact_pii_text(
+        "Mammadovun called 050.123.45.67 from 203.0.113.42 via rashad(dot)dev",
+        person_names=("Rashad Mammadov",),
+    )
+    assert "mammadov" not in standalone.lower()
+    assert "050.123.45.67" not in standalone
+    assert "(dot)dev" not in standalone.lower()
+    assert "203.0.113.42" in standalone
+
+
+def test_v301_redacted_delivery_person_parts_phones_ipv4_and_digest_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hub.models import Hypothesis, HypothesisStatus, HypothesisType, canonical_json, short_id
+    from hub.reporting import write_report
+
+    monkeypatch.delenv("AI_OSINT_HUB_ROE_TRUSTED_PUBKEY", raising=False)
+    inv_root = tmp_path / "investigations"
+    tid = "case_v301_redaction"
+    case_dir = inv_root / tid
+    raw_dir = case_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_a_bytes = (
+        "Notes for Rashad Mammadov: Rashad and Mammadovun / Mammadov's reachable at "
+        "050.123.45.67 or +994.50.123.45.67 via rashad(dot)dev. "
+        "Observed IPs: 192.168.10.20, 10.0.0.1, 127.0.0.1.\n"
+    ).encode("utf-8")
+    raw_b_bytes = (
+        "Secondary note for Rashad Mammadov's account via rashad[dot]dev and rashad[.]dev; "
+        "hosts 172.16.254.1, 8.8.8.8, 203.0.113.42.\n"
+    ).encode("utf-8")
+    (raw_dir / "note_rashad_a.txt").write_bytes(raw_a_bytes)
+    (raw_dir / "note_rashad_b.txt").write_bytes(raw_b_bytes)
+    raw_sha_a = _sha256(raw_a_bytes)
+    raw_sha_b = _sha256(raw_b_bytes)
+    img_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+    img_phash = "f0e1d2c3b4a59687"
+
+    scope = ScopeConfig(profile=OperationalProfile.STANDARD, allow_domains=["target-eval.invalid"])
+    cfg = InvestigationConfig(
+        target_id=tid,
+        raw_input="target-eval.invalid",
+        scope=scope,
+        budgets=BudgetConfig(max_iterations=2, max_tool_calls=4),
+    )
+    state = InvestigationState(
+        target_id=tid,
+        raw_input="target-eval.invalid",
+        title="Target Evaluation Case",
+        status=RunStatus.COMPLETED,
+        config=cfg,
+        created_at=ISSUED_AT,
+        updated_at=ISSUED_AT,
+    )
+
+    person_id = "person:" + hashlib.sha256(b"person|rashad mammadov").hexdigest()[:16]
+    url_id = "url:" + hashlib.sha256(b"url|https://target-eval.invalid/avatar.png").hexdigest()[:16]
+
+    store = ERKGStore(case_dir / "erkg.sqlite3", investigation_id=tid)
+    try:
+        store.create_investigation(state)
+        art_a = EvidenceArtifact(
+            artifact_id="art_v301_a",
+            investigation_id=tid,
+            source_tool="dns_lookup",
+            invocation_params_hash=_sha256(b"v301_params_a"),
+            timestamp_utc=ISSUED_AT,
+            raw_evidence_snippet=(
+                "Mammadovun record 050.123.45.67 rashad(dot)dev "
+                "hosts 192.168.10.20 10.0.0.1 127.0.0.1"
+            ),
+            raw_output_sha256=raw_sha_a,
+            parser_version="2.0.0",
+            raw_output_path="raw/note_rashad_a.txt",
+            stdout_bytes=len(raw_a_bytes),
+            truncated=False,
+        )
+        art_b = EvidenceArtifact(
+            artifact_id="art_v301_b",
+            investigation_id=tid,
+            source_tool="media_forensics",
+            invocation_params_hash=_sha256(b"v301_params_b"),
+            timestamp_utc=ISSUED_AT,
+            raw_evidence_snippet=(
+                "Rashad Mammadov's alt +994.50.123.45.67 "
+                "hosts 172.16.254.1 8.8.8.8 203.0.113.42"
+            ),
+            raw_output_sha256=raw_sha_b,
+            parser_version="2.0.0",
+            raw_output_path="raw/note_rashad_b.txt",
+            stdout_bytes=len(raw_b_bytes),
+            truncated=False,
+        )
+        store.add_artifact(art_a)
+        store.add_artifact(art_b)
+
+        person = Entity(
+            entity_id=person_id,
+            investigation_id=tid,
+            type=EntityType.PERSON,
+            canonical_value="rashad mammadov",
+            display_value="Rashad Mammadov",
+            first_seen=ISSUED_AT,
+            last_seen=ISSUED_AT,
+            created_by_artifact=art_a.artifact_id,
+        )
+        media_url = Entity(
+            entity_id=url_id,
+            investigation_id=tid,
+            type=EntityType.URL,
+            canonical_value="https://target-eval.invalid/avatar.png",
+            display_value="https://target-eval.invalid/avatar.png",
+            first_seen=ISSUED_AT,
+            last_seen=ISSUED_AT,
+            created_by_artifact=art_b.artifact_id,
+            metadata={
+                "media_asset": True,
+                "filename": "avatar.png",
+                "sha256": img_sha,
+                "phash": img_phash,
+            },
+        )
+        store.insert_entity(tid, person)
+        store.insert_entity(tid, media_url)
+
+        for ip_addr in ("192.168.10.20", "10.0.0.1", "127.0.0.1", "172.16.254.1", "8.8.8.8", "203.0.113.42"):
+            ip_ent = Entity(
+                entity_id="ip:" + hashlib.sha256(f"ip|{ip_addr}".encode()).hexdigest()[:16],
+                investigation_id=tid,
+                type=EntityType.IP,
+                canonical_value=ip_addr,
+                display_value=ip_addr,
+                first_seen=ISSUED_AT,
+                last_seen=ISSUED_AT,
+                created_by_artifact=art_a.artifact_id,
+            )
+            store.insert_entity(tid, ip_ent)
+
+        store.upsert_claim(
+            tid,
+            url_id,
+            "HAS_ATTRIBUTE:sha256",
+            object_literal=img_sha,
+            artifact_id=art_b.artifact_id,
+            source_tool="media_forensics",
+            timestamp=ISSUED_AT,
+            direct=True,
+        )
+        store.upsert_claim(
+            tid,
+            url_id,
+            "HAS_ATTRIBUTE:phash",
+            object_literal=img_phash,
+            artifact_id=art_b.artifact_id,
+            source_tool="media_forensics",
+            timestamp=ISSUED_AT,
+            direct=True,
+        )
+        # Create a functional contradiction on timezone to exercise reviewer exclusion_reason scrubbing.
+        store.upsert_claim(
+            tid,
+            person_id,
+            "HAS_ATTRIBUTE:timezone",
+            object_literal="UTC+04:00 (Baku)",
+            artifact_id=art_a.artifact_id,
+            source_tool="dns_lookup",
+            timestamp=ISSUED_AT,
+            direct=True,
+        )
+        store.upsert_claim(
+            tid,
+            person_id,
+            "HAS_ATTRIBUTE:timezone",
+            object_literal="UTC+00:00 (London)",
+            artifact_id=art_b.artifact_id,
+            source_tool="media_forensics",
+            timestamp=ISSUED_AT,
+            direct=True,
+        )
+        store.add_hypothesis(
+            Hypothesis(
+                hypothesis_id="hyp_v301_review",
+                investigation_id=tid,
+                hypothesis_type=HypothesisType.IDENTITY_LINK,
+                question="Verify Rashad and Mammadovun link on 203.0.113.42",
+                target_entity_id=person_id,
+                proposed_tool_ids=["dns_lookup"],
+                rationale=(
+                    "Check Mammadov's phone 050.123.45.67, +994.50.123.45.67, "
+                    "rashad(dot)dev, and host 192.168.10.20"
+                ),
+                status=HypothesisStatus.OPEN,
+                created_at=ISSUED_AT,
+                updated_at=ISSUED_AT,
+            )
+        )
+
+        # Unredacted reports must keep standard sha256/phash labels.
+        unred_md = write_report(store, tid, fmt="md", redact_pii=False)["content"]
+        unred_html = write_report(store, tid, fmt="html", redact_pii=False)["content"]
+        assert "(redacted per-export reference)" not in unred_md
+        assert "(redacted per-export reference)" not in unred_html
+        assert "| Asset | SHA-256 | pHash |" in unred_md
+        assert "<th>SHA-256</th><th>pHash</th>" in unred_html
+        assert "`HAS_ATTRIBUTE:sha256`" in unred_md
+        assert "`HAS_ATTRIBUTE:phash`" in unred_md
+
+        # Redacted JSON keeps machine-readable keys unchanged.
+        red_json = json.loads(write_report(store, tid, fmt="json", redact_pii=True)["content"])
+        assert "sha256" in red_json["visual_assets"][0]
+        assert "phash" in red_json["visual_assets"][0]
+        assert "raw_output_sha256" in red_json["provenance_artifacts"][0]
+    finally:
+        store.close()
+
+    oracle_claim_id = short_id(
+        "claim", tid, person_id, "HAS_ATTRIBUTE:timezone", canonical_json("UTC+04:00 (Baku)")
+    )
+
+    rev = case_review(inv_root, tid)
+    open_cons = [c for c in rev["snapshot"]["conflict_dispositions"] if not c.get("resolved")]
+    assert len(open_cons) == 1
+    exclude_conflict(
+        inv_root,
+        tid,
+        open_cons[0]["contradiction_id"],
+        reason=(
+            "Reviewer hold: Rashad, Mammadov, Mammadovun, Mammadov's "
+            "via 050.123.45.67, +994.50.123.45.67, rashad(dot)dev; "
+            "keep IPs 192.168.10.20 10.0.0.1 127.0.0.1 172.16.254.1 8.8.8.8 203.0.113.42."
+        ),
+    )
+
+    profile = {
+        "report_redact_pii": True,
+        "include_archive": True,
+        "archive_redact_pii": True,
+        "keep_stripped_media": False,
+    }
+    raw_snap_fp = _approve_profile(inv_root, tid, profile)
+    priv, pub, _ = generate_keypair()
+
+    d1, d2 = tmp_path / "v301_exp1", tmp_path / "v301_exp2"
+    r1 = prepare_delivery(
+        inv_root, tid, out_dir=d1, fmt="md",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=True, archive_redact_pii=True,
+        sign_key=priv, trusted_pubkey=pub,
+    )
+    r2 = prepare_delivery(
+        inv_root, tid, out_dir=d2, fmt="md",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=True, archive_redact_pii=True,
+        sign_key=priv, trusted_pubkey=pub,
+    )
+
+    _approve_profile(inv_root, tid, {**profile, "include_archive": False})
+    html_dir = tmp_path / "v301_html"
+    prepare_delivery(
+        inv_root, tid, out_dir=html_dir, fmt="html",
+        audience="client_redacted", report_redact_pii=True,
+        include_archive=False, sign_key=priv, trusted_pubkey=pub,
+    )
+
+    md_text = next(d1.glob("*-report.md")).read_text(encoding="utf-8")
+    html_text = next(html_dir.glob("*-report.html")).read_text(encoding="utf-8")
+    corpus1, ids1, hashes1 = _collect_delivery_corpus(d1, tmp_path)
+    corpus2, ids2, hashes2 = _collect_delivery_corpus(d2, tmp_path)
+
+    # 1. Zero leaks in redacted reports AND redacted SQLite archive.
+    for blob in (md_text, html_text, corpus1, corpus2):
+        low = blob.lower()
+        for forbidden in (
+            "rashad",
+            "mammadov",
+            "mammadovun",
+            "mammadov's",
+            "050.123.45.67",
+            "+994.50.123.45.67",
+            "rashad(dot)dev",
+            "(dot)dev",
+            oracle_claim_id,
+            person_id,
+            raw_snap_fp,
+            raw_sha_a,
+            raw_sha_b,
+            img_sha,
+            img_phash,
+        ):
+            assert forbidden.lower() not in low, f"Leaked {forbidden!r} in redacted export"
+
+    # 2. Canonical IPv4 addresses survive intact in both redacted report and redacted archive.
+    for ip_addr in ("192.168.10.20", "10.0.0.1", "127.0.0.1", "172.16.254.1", "8.8.8.8", "203.0.113.42"):
+        assert ip_addr in md_text, f"IPv4 {ip_addr} redacted in MD report"
+        assert ip_addr in html_text, f"IPv4 {ip_addr} redacted in HTML report"
+        assert ip_addr in corpus1, f"IPv4 {ip_addr} redacted in archive"
+
+    # 3. Redacted reports explicitly label blinded digests.
+    for rendered in (md_text, html_text):
+        assert "sha256 (redacted per-export reference)" in rendered
+        assert "phash (redacted per-export reference)" in rendered
+
+    # 4. Cross-export unlinkability and offline verify-delivery pass as valid_trusted.
+    for key in ("entity_id", "claim_id", "contradiction_id", "hypothesis_id", "artifact_id"):
+        assert ids1[key] and ids2[key]
+        assert ids1[key].isdisjoint(ids2[key]), f"Shared {key} across redacted deliveries"
+    assert hashes1 and hashes2 and hashes1.isdisjoint(hashes2)
+    assert r1["receipt"]["snapshot_fingerprint"] != r2["receipt"]["snapshot_fingerprint"]
+    assert r1["receipt"]["snapshot_fingerprint"] != raw_snap_fp
+    assert r2["receipt"]["snapshot_fingerprint"] != raw_snap_fp
+
+    shutil.rmtree(inv_root)
+    assert verify_delivery_package(d1, trusted_pubkey=pub).overall_status == "valid_trusted"
+    assert verify_delivery_package(d2, trusted_pubkey=pub).overall_status == "valid_trusted"
+    assert verify_delivery_package(html_dir, trusted_pubkey=pub).overall_status == "valid_trusted"

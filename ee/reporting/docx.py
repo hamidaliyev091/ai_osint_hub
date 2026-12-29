@@ -303,9 +303,14 @@ def render_docx(
     # ── 6. SHA-256 Evidence Appendix ────────────────────────────────────
     doc.add_heading("6. Cryptographic SHA-256 Evidence Appendix", level=1)
     if data["artifacts"]:
+        sha_header = (
+            "Raw Output sha256 (redacted per-export reference)"
+            if data["redacted"]
+            else "Raw Output SHA-256"
+        )
         _add_native_table(
             doc,
-            ["Artifact ID", "Tool", "Timestamp (UTC)", "Status", "Raw Output SHA-256"],
+            ["Artifact ID", "Tool", "Timestamp (UTC)", "Status", sha_header],
             [
                 [
                     a.get("artifact_id", ""),

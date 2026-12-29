@@ -2,6 +2,18 @@
 
 All notable changes to **AI OSINT Hub** are documented in this file.
 
+## [3.0.1] - 2026-12-29
+
+Patch release hardening best-effort PII redaction and clarifying per-export blinded digest references in redacted reports. All serialized format invariants remain unchanged: `SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, `PROOFPACK_FORMAT_VERSION = "3.0.0"`, `ASSESSMENT_POLICY_VERSION = "2.0.0"`, and `DELIVERY_RECEIPT_VERSION = "1.0.0"`.
+
+### Fixed
+
+- **Redacted Digest Reference Labels (`hub/reporting.py`, `ee/reporting/`):** Relabeled per-export blinded digests in human-readable redacted reports as `sha256 (redacted per-export reference)` and `phash (redacted per-export reference)` while keeping unredacted labels, JSON dossier keys, hash-oracle unlinkability, and Delivery Receipt `v1.0.0` verification contracts unchanged.
+- **Known `PERSON` Name Parts, Agglutinative/Possessive Suffixes & Defanged Domain Remnants (`hub/privacy.py`):** Expanded known `PERSON` redaction targets to scrub eligible standalone name parts (length `>= 4`, guarded by a conservative stopword/honorific set) with Unicode-aware possessive/agglutinative suffixes across reports, reviewer free-text (`exclusion_reason`, `rationale`, notes), and redacted SQLite archives, and scrubbed defanged personal domain tails (e.g., `(dot)dev`, `[dot]dev`, `[.]dev`) without over-redacting unrelated prose.
+- **Dotted Local & International Phone Redaction with IPv4 Guard (`hub/privacy.py`):** Extended phone redaction to cover dotted local (`050.123.45.67`, `050.123.4567`, `0XXX.XXX.XX.XX`) and international (`+CC.XX.XXX.XX.XX`, `+CC.XX.XXX.XXXX`) formats while explicitly preserving canonical IPv4 addresses (`192.168.10.20`, `10.0.0.1`, `127.0.0.1`, `172.16.254.1`, `8.8.8.8`, `203.0.113.42`).
+
+---
+
 ## [3.0.0] - 2026-12-28
 
 First public `v3.0.0` Open-Core release (`Apache-2.0` `hub/` core + commercial `ee/` overlay). All serialized format invariants are preserved: `SCHEMA_VERSION = "2.0.0"`, `DOSSIER_VERSION = "2.0.0"`, `BUNDLE_FORMAT_VERSION = "2.0.0"`, `PROOFPACK_FORMAT_VERSION = "3.0.0"`, `ASSESSMENT_POLICY_VERSION = "2.0.0"`, and `DELIVERY_RECEIPT_VERSION = "1.0.0"`.

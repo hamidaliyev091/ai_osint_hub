@@ -232,7 +232,12 @@ def extract_deliverable_sections(
     redact_pii: bool = False,
 ) -> dict[str, Any]:
     """Build normalized consultancy report data shared across PDF & DOCX renderers."""
-    from hub.reporting import _RedactedDossier, is_visible_finding_claim, redact_dossier_pii
+    from hub.reporting import (
+        _RedactedDossier,
+        _display_predicate,
+        is_visible_finding_claim,
+        redact_dossier_pii,
+    )
 
     if redact_pii and not isinstance(dossier, _RedactedDossier):
         clean = redact_dossier_pii(dossier)
@@ -240,6 +245,7 @@ def extract_deliverable_sections(
         clean = copy.deepcopy(dossier)
     inv = clean.get("investigation") or {}
     summary = clean.get("summary") or {}
+    is_redacted = bool(redact_pii or summary.get("redacted"))
     scope = inv.get("scope") or {}
     roe = scope.get("roe") if isinstance(scope.get("roe"), dict) else None
     findings = list(clean.get("correlated_findings") or [])
@@ -331,7 +337,7 @@ def extract_deliverable_sections(
             obj_val = _format_claim_object(obj)
             evidence_claims.append({
                 "entity": f"[{ent.get('type', '?')}] {ent.get('value', '')}",
-                "predicate": str(cl.get("predicate") or ""),
+                "predicate": _display_predicate(pred, redacted=is_redacted),
                 "object": obj_val,
                 "status": str(cl.get("status") or ""),
                 "confidence": round(float(cl.get("confidence") or 0.0), 2),
@@ -342,7 +348,7 @@ def extract_deliverable_sections(
         "dossier": clean,
         "target_id": str(inv.get("target_id") or ""),
         "generated_at": str(clean.get("generated_at") or ""),
-        "redacted": bool(redact_pii),
+        "redacted": is_redacted,
         "delivery_status": (clean.get("summary") or {}).get("delivery_status"),
         "roe": roe_summary,
         "scorecard": scorecard,
