@@ -10,7 +10,7 @@
 [![Receipts](https://img.shields.io/badge/receipts-offline%20Ed25519%20v1.0.0-1e40af)](docs/DELIVERY_RECEIPT_SPEC.md)
 [![AI Default](https://img.shields.io/badge/AI%20default-zero--LLM%20deterministic-16a34a)](hub/models.py)
 
-*Policy v2.0.0 Canonical Provenance · Side-by-Side Conflict Review · Frozen Delivery Snapshots · Detached Ed25519 Receipts*
+*Source Independence · Human Disagreement Review · Frozen Approval Snapshot · Best-Effort Per-Export Redaction · Offline Ed25519 Verification*
 
 [Why It Exists](#why-it-exists) · [Visual Walkthrough](#visual-walkthrough) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Trust Boundaries](#trust-boundaries) · [Core vs EE](#core-vs-ee) · [Security](#security) · [RFC and Docs](#rfc-and-docs)
 
@@ -88,10 +88,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for subsystem internals.
 
 ### 1. Install (Python 3.11+, Zero External LLM Required)
 
+> **Wheel vs. fixtures:** The published OSS wheel (`ai_osint_hub-3.0.1-py3-none-any.whl`) on the [`v3.0.1` release page](https://github.com/hamidaliyev091/ai_osint_hub/releases/tag/v3.0.1) ships `hub/` only and intentionally excludes sample fixtures and test keys. To run the fixture walkthrough below, clone the pinned `v3.0.1` tag or download the [`v3.0.1` source archive](https://github.com/hamidaliyev091/ai_osint_hub/archive/refs/tags/v3.0.1.zip).
+
 **Bash on Linux or macOS**
 
 ```bash
-git clone https://github.com/hamidaliyev091/ai_osint_hub.git
+git clone --branch v3.0.1 --depth 1 https://github.com/hamidaliyev091/ai_osint_hub.git
 cd ai_osint_hub
 python3 -m venv .venv
 source .venv/bin/activate
@@ -101,7 +103,7 @@ python -m pip install -e .
 **Windows PowerShell 5.1**
 
 ```powershell
-git clone https://github.com/hamidaliyev091/ai_osint_hub.git
+git clone --branch v3.0.1 --depth 1 https://github.com/hamidaliyev091/ai_osint_hub.git
 Set-Location ai_osint_hub
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -125,8 +127,36 @@ python -m hub.cli verify-delivery tests\fixtures\receipts\02_valid_report_and_ar
 
 ```text
 VALID Delivery dlv_1111111111111102 status=valid_trusted sig=valid_trusted report=valid_trusted archive=valid_trusted
+  signed_note: Synthetic report plus signed ProofPack v3.0.0 fixture archive.
   note: A delivery receipt proves signer identity under the supplied trust reference and exact delivered file bytes only. It never proves factual truth, legal authorization, completeness, or human review. Any edited output requires fresh review approval and attestation.
 ```
+
+#### Verify It Catches Tampering & Untrusted Keys
+
+Copy the fixture to a temporary directory first so you do not modify the repo, then confirm both expected failures exit with code `1`:
+
+```bash
+tmp=$(mktemp -d)
+cp -r tests/fixtures/receipts/02_valid_report_and_archive "$tmp/pkg"
+python -m hub.cli verify-delivery "$tmp/pkg"                          # -> INVALID ... status=signer_unconfirmed (exit 1)
+printf ' ' >> "$tmp/pkg/dlv_1111111111111102-report.md"
+python -m hub.cli verify-delivery "$tmp/pkg" \
+  --trusted-pubkey tests/fixtures/receipts/trusted_signer.pub        # -> INVALID ... status=changed_file (exit 1)
+rm -rf "$tmp"
+```
+
+```powershell
+$tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("ai-osint-check-" + [guid]::NewGuid().ToString("N")))
+Copy-Item -Recurse tests\fixtures\receipts\02_valid_report_and_archive (Join-Path $tmp 'pkg')
+python -m hub.cli verify-delivery (Join-Path $tmp 'pkg')             # -> INVALID ... status=signer_unconfirmed (exit 1)
+Add-Content -Path (Join-Path $tmp 'pkg\dlv_1111111111111102-report.md') -Value ' ' -NoNewline
+python -m hub.cli verify-delivery (Join-Path $tmp 'pkg') --trusted-pubkey tests\fixtures\receipts\trusted_signer.pub  # -> INVALID ... status=changed_file (exit 1)
+Remove-Item -Recurse -Force $tmp
+```
+
+Without `--trusted-pubkey`, the verifier refuses to auto-trust the embedded `public_key_b64` (`status=signer_unconfirmed`). Appending 1 byte to `dlv_1111111111111102-report.md` fails closed with `status=changed_file`.
+
+> *Redaction is best-effort, so review every export before sharing it. A signature proves who signed the exact files, not that the findings are true.*
 
 ### 3. Seed Demo, Review in Workbench & Issue a Signed Delivery
 
