@@ -383,8 +383,13 @@ def render_pdf(
             ]
             for a in data["artifacts"]
         ]
+        sha_header = (
+            "Raw Output sha256 (redacted per-export reference)"
+            if data["redacted"]
+            else "Raw Output SHA-256"
+        )
         story.append(_styled_table(
-            ["Artifact ID", "Tool", "Timestamp (UTC)", "Status", "Raw Output SHA-256"],
+            ["Artifact ID", "Tool", "Timestamp (UTC)", "Status", sha_header],
             art_rows,
             [usable_w * 0.17, usable_w * 0.11, usable_w * 0.22, usable_w * 0.17, usable_w * 0.33],
             header_bg=primary,

@@ -253,4 +253,4 @@ Independent review of the **Signed Delivery Receipt Format (`v1.0.0`)** is expli
   - [Signed Delivery Receipt Spec v1.0.0](docs/DELIVERY_RECEIPT_SPEC.md) · [Architecture Overview](docs/ARCHITECTURE.md) · [MCP Integration Guide](docs/MCP_USAGE.md)
   - [Security Policy & Threat Model](SECURITY.md) · [Changelog](CHANGELOG.md) · [Contributing Guide](CONTRIBUTING.md) · [Live-Fire Friction Log](docs/live_fire_friction_log.md)
   - [Apache-2.0 License](LICENSE) · [Open-Core Notice](NOTICE) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md) · [Agent Operating Contract](AGENTS.md)
-- **Format & Compatibility Constants (`pyproject.toml`):** Package `3.0.0` · `SCHEMA_VERSION = "2.0.0"` · `DOSSIER_VERSION = "2.0.0"` · `BUNDLE_FORMAT_VERSION = "2.0.0"` · `PROOFPACK_FORMAT_VERSION = "3.0.0"` · `ASSESSMENT_POLICY_VERSION = "2.0.0"` · `DELIVERY_RECEIPT_VERSION = "1.0.0"`.
+- **Format & Compatibility Constants (`pyproject.toml`):** Package `3.0.1` · `SCHEMA_VERSION = "2.0.0"` · `DOSSIER_VERSION = "2.0.0"` · `BUNDLE_FORMAT_VERSION = "2.0.0"` · `PROOFPACK_FORMAT_VERSION = "3.0.0"` · `ASSESSMENT_POLICY_VERSION = "2.0.0"` · `DELIVERY_RECEIPT_VERSION = "1.0.0"`.

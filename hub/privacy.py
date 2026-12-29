@@ -15,15 +15,21 @@ from hub.security.redaction import redact, scrub_proxy_credentials
 _EMAIL_RE = re.compile(
     r"(?<![\w.%+'-])(?:[\w.+'-]|%(?!40|2540)[0-9a-f]{2})+"
     r"\s*(?:@|%40|%2540|\[at\]|\(at\))\s*"
-    r"[\w-]+(?:\s*(?:\.|%2e|\[dot\]|\(dot\))\s*[\w-]+)+",
+    r"[\w-]+(?:\s*(?:\.|%2e|\[dot\]|\(dot\)|\[\.\]|\(\.\))\s*[\w-]+)+",
     re.I,
 )
 _ISO_DATE_PREFIX_RE = re.compile(
     r"^(?:19|20)\d{2}[-/.](?:0[1-9]|1[0-2])[-/.](?:0[1-9]|[12]\d|3[01])(?:\b|$)"
 )
+_CANONICAL_IPV4_RE = re.compile(
+    r"^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+    r"(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$"
+)
 _PHONE_RE = re.compile(
     r"(?<![\w-])(?:"
-    r"\+\d(?:[-. ()]*\d){6,14}"
+    r"\+\d{1,3}\.\d{2,3}\.\d{3}\.(?:\d{2}\.\d{2}|\d{4})(?!\.\d)"
+    r"|\+\d(?:[-. ()]*\d){6,14}"
+    r"|(?<!\d\.)0\d{2,3}\.\d{3}\.(?:\d{2}\.\d{2}|\d{4})(?!\.\d)"
     r"|(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}"
     r"|(?:\(\d{2,4}\)|\d{2,5})(?:[\s-]\d{2,6}){1,4}"
     r"|\d{10,15}"
@@ -111,6 +117,44 @@ PRIVATE_TYPES = {
 }
 
 
+_PERSON_TOKEN_STOPWORDS = frozenset({
+    "mr", "mrs", "ms", "mx", "dr", "prof", "miss", "sir", "madam", "rev",
+    "user", "admin", "case", "test", "lead", "note", "file", "data",
+    "info", "name", "link", "site", "host", "mail", "page", "post",
+    "work", "team", "city", "bank", "corp", "unknown", "redacted",
+    "person", "subject", "target", "source", "report", "review",
+    "evidence", "claim", "entity", "status", "scope", "domain",
+    "profile", "handle", "email", "phone", "location", "metadata",
+    "artifact", "finding", "summary", "section", "record", "table",
+})
+_PERSON_SUFFIX_RE = r"(?:'s|\u2019s|[-\u2019']?[^\W\d_]{1,6})?"
+_DEFANGED_SEP_RE = r"(?:\(dot\)|\[dot\]|\[\.\]|\(\.\)|%2e)"
+_DEFANGED_PLAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DEFANGED_REDACTED_LABEL_RE = r"[a-z0-9-]*\[REDACTED:(?:PERSON|HANDLE|PROFILE|EMAIL)\][a-z0-9-]*"
+_DEFANGED_TAIL_LABEL_RE = r"(?:" + _DEFANGED_REDACTED_LABEL_RE + r"|" + _DEFANGED_PLAIN_LABEL_RE + r")"
+_REDACTED_DEFANGED_DOMAIN_RE = re.compile(
+    r"(?i)(?:https?://)?"
+    r"(?:" + _DEFANGED_PLAIN_LABEL_RE + r"(?:\s*" + _DEFANGED_SEP_RE + r"\s*|\.))*"
+    + _DEFANGED_REDACTED_LABEL_RE
+    + r"(?:\s*" + _DEFANGED_SEP_RE + r"\s*" + _DEFANGED_TAIL_LABEL_RE + r")+",
+)
+
+
+def _eligible_person_tokens(name: str) -> list[str]:
+    """Extract standalone PERSON name parts (>=4 chars, non-stopword) for suffix-aware scrubbing."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[\s\u00a0-]+", name.strip().casefold()):
+        cleaned = part.strip(".,;:'\"()[]{}")
+        if len(cleaned) < 4 or cleaned in _PERSON_TOKEN_STOPWORDS or cleaned in seen:
+            continue
+        if not any(ch.isalpha() for ch in cleaned):
+            continue
+        seen.add(cleaned)
+        tokens.append(cleaned)
+    return tokens
+
+
 def redact_pii_text(text: Any, *, person_names: tuple[str, ...] = ()) -> str:
     """Scrub registered secrets, API token patterns, emails, phones, GPS, and person names."""
     if text is None:
@@ -128,7 +172,7 @@ def redact_pii_text(text: Any, *, person_names: tuple[str, ...] = ()) -> str:
 
     def _phone_sub(match: re.Match[str]) -> str:
         raw = match.group(0)
-        if _ISO_DATE_PREFIX_RE.match(raw):
+        if _ISO_DATE_PREFIX_RE.match(raw) or _CANONICAL_IPV4_RE.fullmatch(raw):
             return raw
         digits = sum(1 for ch in raw if ch.isdigit())
         min_digits = 7 if raw.startswith("+") else 9
@@ -150,13 +194,28 @@ def redact_pii_text(text: Any, *, person_names: tuple[str, ...] = ()) -> str:
         return "[REDACTED:PERSON]"
 
     value = _INITIAL_NAME_RE.sub(_initial_sub, value)
+    token_candidates: list[str] = []
     for name in person_names:
         if name and len(name) >= 3:
+            words = name.strip().split()
+            if len(words) > 1:
+                expr = r"[\s\u00a0._-]+".join(map(re.escape, words)) + _PERSON_SUFFIX_RE
+            else:
+                expr = re.escape(name.strip()) + _PERSON_SUFFIX_RE
             value = re.sub(
-                r"(?i)(?<!\w)" + re.escape(name) + r"(?!\w)",
+                r"(?i)(?<!\w)" + expr + r"(?!\w)",
                 "[REDACTED:PERSON]",
                 value,
             )
+            token_candidates.extend(_eligible_person_tokens(name))
+    for tok in sorted(set(token_candidates), key=len, reverse=True):
+        value = re.sub(
+            r"(?i)(?<!\w)" + re.escape(tok) + _PERSON_SUFFIX_RE + r"(?!\w)",
+            "[REDACTED:PERSON]",
+            value,
+        )
+    if "[REDACTED:" in value:
+        value = _REDACTED_DEFANGED_DOMAIN_RE.sub("[REDACTED:DOMAIN]", value)
     return value
 
 
@@ -171,6 +230,7 @@ class ExportRedaction:
         self._terms: dict[str, str] = {}
         self._person_patterns: list[str] = []
         self._person_pattern_set: set[str] = set()
+        self._person_tokens: set[str] = set()
         self._matches: re.Pattern | None = None
         self._filenames: dict[str, str] = {}
 
@@ -254,19 +314,29 @@ class ExportRedaction:
                 first, last = words[0], words[-1]
                 terms.update(("".join(words), first[0] + last, f"{last}, {first}"))
                 self._add_person_pattern(
-                    re.escape(first[0]) + r"(?:\.[\s\u00a0._-]*|[\s\u00a0._-]+)" + re.escape(last)
+                    re.escape(first[0])
+                    + r"(?:\.[\s\u00a0._-]*|[\s\u00a0._-]+)"
+                    + re.escape(last)
+                    + _PERSON_SUFFIX_RE
                 )
                 self._add_person_pattern(
                     re.escape(last) + r",\s*" + re.escape(first[0]) + r"\.?"
                 )
                 if len(last) >= 3:
                     self._add_person_pattern(
-                        r"(?:mr|mrs|ms|mx|miss|dr|prof|sir|madam|rev)\.?[\s\u00a0]+" + re.escape(last)
+                        r"(?:mr|mrs|ms|mx|miss|dr|prof|sir|madam|rev)\.?[\s\u00a0]+"
+                        + re.escape(last)
+                        + _PERSON_SUFFIX_RE
                     )
                 self._add_person_pattern(
                     r"(?:mr|mrs|ms|mx|miss|dr|prof|sir|madam|rev)\.?[\s\u00a0]+"
                     + r"[\s\u00a0._-]+".join(map(re.escape, words))
+                    + _PERSON_SUFFIX_RE
                 )
+            for token in _eligible_person_tokens(text):
+                if token not in self._person_tokens:
+                    self._person_tokens.add(token)
+                    self._matches = None
         elif label == "LOCATION":
             terms.add(text.split(",")[0])
             if "(" in text:
@@ -341,19 +411,26 @@ class ExportRedaction:
         text = _ID.sub(lambda m: self.entity_id(m[0]), text)
         text = _RECORD_ID.sub(lambda m: self.record_id(m[0], m[1]), text)
         text = redact_pii_text(scrub_proxy_credentials(text))
-        if not self._terms and not self._person_patterns:
+        if not self._terms and not self._person_patterns and not self._person_tokens:
             return text
         if self._matches is None:
-            # Include punctuation and non-breaking spaces in multi-word person names.
+            # Order longest/compound patterns first, then exact terms, then standalone PERSON tokens.
             expressions = list(sorted(self._person_patterns, key=len, reverse=True))
             for term in sorted(self._terms, key=len, reverse=True):
                 if self._terms[term] == "[REDACTED:PERSON]" and " " in term:
-                    expressions.append(r"[\s._-]+".join(map(re.escape, term.split())))
+                    expressions.append(
+                        r"[\s\u00a0._-]+".join(map(re.escape, term.split())) + _PERSON_SUFFIX_RE
+                    )
                 else:
                     expressions.append(re.escape(term))
+            for token in sorted(self._person_tokens, key=len, reverse=True):
+                expressions.append(re.escape(token) + _PERSON_SUFFIX_RE)
             self._matches = re.compile(r"(?<![^\W_])(?:" + "|".join(expressions) + r")(?![^\W_])", re.I)
 
-        return self._matches.sub(lambda m: self._terms.get(m[0].casefold(), "[REDACTED:PERSON]"), text)
+        scrubbed = self._matches.sub(lambda m: self._terms.get(m[0].casefold(), "[REDACTED:PERSON]"), text)
+        if "[REDACTED:" in scrubbed:
+            scrubbed = _REDACTED_DEFANGED_DOMAIN_RE.sub("[REDACTED:DOMAIN]", scrubbed)
+        return scrubbed
 
     def value(self, value: Any, key: str = "") -> Any:
         low_key = key.lower()

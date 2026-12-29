@@ -315,6 +315,30 @@ def _dispatch_ee_report(
         ) from exc
 _MAX_MD_VALUE = 200
 INTERNAL_INTAKE_ATTRIBUTE_KEYS = frozenset({"clue_field", "clue_source", "provenance"})
+_REDACTED_DIGEST_DISPLAY_LABELS: dict[str, str] = {
+    "sha256": "sha256 (redacted per-export reference)",
+    "phash": "phash (redacted per-export reference)",
+}
+
+
+def _display_attr_key(key: str, *, redacted: bool) -> str:
+    """Relabel blinded sha256/phash attribute keys in human-readable redacted reports."""
+    if not redacted:
+        return key
+    return _REDACTED_DIGEST_DISPLAY_LABELS.get(str(key or "").strip().lower(), key)
+
+
+def _display_predicate(predicate: str, *, redacted: bool) -> str:
+    """Relabel blinded HAS_ATTRIBUTE:sha256/phash predicates in redacted reports."""
+    if not redacted:
+        return predicate
+    text = str(predicate or "")
+    if text.upper().startswith("HAS_ATTRIBUTE:"):
+        prefix, attr = text.split(":", 1)
+        mapped = _REDACTED_DIGEST_DISPLAY_LABELS.get(attr.strip().lower())
+        if mapped:
+            return f"{prefix}:{mapped}"
+    return text
 _DOSSIER_FAVICON_DATA_URI = (
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
     "%3Crect width='32' height='32' rx='6' fill='%23282828'/%3E"
@@ -942,6 +966,7 @@ def _cite(artifact_ids: Iterable[str]) -> str:
 def render_markdown(dossier: dict[str, Any]) -> str:
     investigation = dossier["investigation"]
     summary = dossier["summary"]
+    is_redacted = bool(summary.get("redacted"))
     lines: list[str] = []
     target_id = investigation["target_id"]
     scope = investigation.get("scope") or {}
@@ -1058,7 +1083,7 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             if attributes:
                 attr_items = list(attributes.items())
                 attribute_text = " — " + ", ".join(
-                    f"`{_md_value(key)}={_md_value(value, 60)}`"
+                    f"`{_md_value(_display_attr_key(key, redacted=is_redacted))}={_md_value(value, 60)}`"
                     for key, value in attr_items[:6])
                 if len(attr_items) > 6:
                     attribute_text += f" (+{len(attr_items) - 6} more)"
@@ -1077,8 +1102,9 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                     object_text = f"`{_md_value(claim['object']['literal'], 80)}`"
                 else:
                     object_text = str(claim["object"].get("entity_id", "?"))
+                pred_label = _display_predicate(str(claim["predicate"]), redacted=is_redacted)
                 lines.append(
-                    f"  - `{claim['predicate']}` → {object_text} — "
+                    f"  - `{pred_label}` → {object_text} — "
                     f"**{claim['status']}** (confidence {claim['confidence']:.2f}; "
                     f"sources: {', '.join(claim['independent_sources']) or 'none'}) "
                     f"{_cite(claim['artifact_ids'])}")
@@ -1120,11 +1146,12 @@ def render_markdown(dossier: dict[str, Any]) -> str:
             subject = contradiction["subject"]
             subject_text = (f"{subject.get('type', '?')}:"
                             f"{_md_value(subject.get('value', subject.get('entity_id'))) }")
+            con_pred = _display_predicate(str(contradiction["predicate"]), redacted=is_redacted)
             lines.append(f"### `{contradiction['contradiction_id']}` — "
-                         f"{contrast(contradiction)}")
+                         f"{contrast(contradiction, redacted=is_redacted)}")
             lines.append("")
             lines.append(f"Subject: `{subject_text}` · predicate "
-                         f"`{contradiction['predicate']}` · "
+                         f"`{con_pred}` · "
                          f"{'resolved' if contradiction['resolved'] else '**unresolved**'}")
             lines.append("")
             for label in ("claim_a", "claim_b"):
@@ -1158,10 +1185,11 @@ def render_markdown(dossier: dict[str, Any]) -> str:
                 f"{subject.get('type', '?')}:"
                 f"{_md_value(subject.get('value', subject.get('entity_id', '')))}"
             )
+            excl_pred = _display_predicate(str(excl.get("predicate") or ""), redacted=is_redacted)
             lines += [
                 f"### `{excl['contradiction_id']}` — Excluded (`{excl.get('basis', 'reporting_exclusion')}`)",
                 "",
-                f"Subject: `{subject_text}` · predicate `{excl.get('predicate')}` · "
+                f"Subject: `{subject_text}` · predicate `{excl_pred}` · "
                 f"Excluded claim IDs: {', '.join(f'`{c}`' for c in excl.get('excluded_claim_ids') or [])}",
                 "",
                 f"**Reason:** {_md_value(excl.get('reason') or '', 1000)}",
@@ -1228,7 +1256,8 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     if not artifacts:
         lines.append("_No artifacts recorded._")
     else:
-        lines += ["| Artifact | Tool | Params hash | Timestamp | SHA-256 | Parser | "
+        sha_col = "sha256 (redacted per-export reference)" if is_redacted else "SHA-256"
+        lines += [f"| Artifact | Tool | Params hash | Timestamp | {sha_col} | Parser | "
                   "Status | Conf. | Snippet |",
                   "|---|---|---|---|---|---|---|---|---|"]
         for artifact in artifacts[:200]:
@@ -1312,8 +1341,10 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     if visual_assets or visual_corr:
         lines += [f"## {next_sec()}. Visual Forensics & Image Correlation", ""]
         if visual_assets:
+            vis_sha_col = "sha256 (redacted per-export reference)" if is_redacted else "SHA-256"
+            vis_phash_col = "phash (redacted per-export reference)" if is_redacted else "pHash"
             lines += [
-                "| Asset | SHA-256 | pHash | GPS | OCR / Signals | Evidence |",
+                f"| Asset | {vis_sha_col} | {vis_phash_col} | GPS | OCR / Signals | Evidence |",
                 "|---|---|---|---|---|---|",
             ]
             for asset in visual_assets[:50]:
@@ -1368,10 +1399,11 @@ def render_markdown(dossier: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def contrast(contradiction: dict[str, Any]) -> str:
+def contrast(contradiction: dict[str, Any], *, redacted: bool = False) -> str:
     """Short description of what the contradiction is about."""
     subject = contradiction.get("subject") or {}
-    return (f"two sources disagree on `{contradiction.get('predicate')}` for "
+    pred = _display_predicate(str(contradiction.get("predicate") or ""), redacted=redacted)
+    return (f"two sources disagree on `{pred}` for "
             f"`{_md_value(subject.get('value', subject.get('entity_id', '')), 80)}`")
 
 
@@ -1389,6 +1421,7 @@ def render_html(dossier: dict[str, Any]) -> str:
     """Standalone, editorial print-ready HTML dossier (Gruvbox Material Light + print CSS)."""
     investigation = dossier["investigation"]
     summary = dossier["summary"]
+    is_redacted = bool(summary.get("redacted"))
     target_id = investigation["target_id"]
     generated_at = dossier["generated_at"]
     parts: list[str] = []
@@ -1682,7 +1715,7 @@ footer {{
             if attributes:
                 attr_items = list(attributes.items())
                 attr_text = " — " + ", ".join(
-                    f"<code>{_h(k, 60)}={_h(v, 80)}</code>"
+                    f"<code>{_h(_display_attr_key(k, redacted=is_redacted), 60)}={_h(v, 80)}</code>"
                     for k, v in attr_items[:6])
                 if len(attr_items) > 6:
                     attr_text += f' <span class="muted">(+{len(attr_items) - 6} more)</span>'
@@ -1708,8 +1741,9 @@ footer {{
                     for a in claim_ev[:4])
                 if len(claim_ev) > 4:
                     artifacts += f" (+{len(claim_ev) - 4} more)"
+                pred_label = _display_predicate(str(claim.get("predicate") or ""), redacted=is_redacted)
                 parts.append(
-                    f'<div class="claim">↳ <code>{_h(claim.get("predicate"))}</code> '
+                    f'<div class="claim">↳ <code>{_h(pred_label)}</code> '
                     f'→ {object_text} <span class="badge {_h(claim.get("status"))}">'
                     f'{_h(claim.get("status"))}</span> '
                     f'<span class="muted">conf {_h(claim.get("confidence"))} · '
@@ -1758,9 +1792,10 @@ footer {{
         parts.append('<p class="muted">No functional contradictions detected.</p>')
     for contradiction in contradictions:
         subject = contradiction.get("subject") or {}
+        con_pred = _display_predicate(str(contradiction.get("predicate") or ""), redacted=is_redacted)
         parts.append(f"<h3><code>{_h(contradiction.get('contradiction_id'))}</code> — "
                      f"{_h(subject.get('value', subject.get('entity_id')))} · "
-                     f"<code>{_h(contradiction.get('predicate'))}</code></h3>")
+                     f"<code>{_h(con_pred)}</code></h3>")
         for label in ("claim_a", "claim_b"):
             claim = contradiction.get(label) or {}
             obj = claim.get("object") or {}
@@ -1789,10 +1824,11 @@ footer {{
             excl_ids = ", ".join(
                 f"<code>{_h(cid)}</code>" for cid in (excl.get("excluded_claim_ids") or [])
             )
+            excl_pred = _display_predicate(str(excl.get("predicate") or ""), redacted=is_redacted)
             parts.append(
                 f"<h3><code>{_h(excl.get('contradiction_id'))}</code> — "
                 f"{_h(subject.get('value', subject.get('entity_id')))} · "
-                f"<code>{_h(excl.get('predicate'))}</code></h3>"
+                f"<code>{_h(excl_pred)}</code></h3>"
                 f"<p><b>Excluded claim IDs:</b> {excl_ids}<br>"
                 f"<b>Basis:</b> <code>{_h(excl.get('basis', 'reporting_exclusion'))}</code><br>"
                 f"<b>Reason:</b> {_h(excl.get('reason') or '', 1000)}</p>"
@@ -1860,8 +1896,9 @@ footer {{
     if not artifacts:
         parts.append('<p class="muted">No artifacts recorded.</p>')
     else:
+        sha_th = "sha256 (redacted per-export reference)" if is_redacted else "SHA-256"
         parts.append("<table><tr><th>Artifact</th><th>Tool</th><th>Params hash</th>"
-                     "<th>Timestamp</th><th>SHA-256</th><th>Parser</th>"
+                     f"<th>Timestamp</th><th>{sha_th}</th><th>Parser</th>"
                      "<th>Status</th><th>Snippet</th></tr>")
         for artifact in artifacts[:300]:
             parts.append(
@@ -1959,7 +1996,12 @@ footer {{
     if visual_assets or visual_corr:
         parts.append(f"<h2>{next_sec()}. Visual Forensics &amp; Image Correlation</h2>")
         if visual_assets:
-            parts.append("<table><tr><th>Asset</th><th>SHA-256</th><th>pHash</th><th>GPS</th><th>OCR / Signals</th><th>Evidence</th></tr>")
+            vis_sha_th = "sha256 (redacted per-export reference)" if is_redacted else "SHA-256"
+            vis_phash_th = "phash (redacted per-export reference)" if is_redacted else "pHash"
+            parts.append(
+                f"<table><tr><th>Asset</th><th>{vis_sha_th}</th><th>{vis_phash_th}</th>"
+                "<th>GPS</th><th>OCR / Signals</th><th>Evidence</th></tr>"
+            )
             for asset in visual_assets[:50]:
                 gps_txt = _h(asset.get("gps_coords") or ("yes" if asset.get("has_gps") else "—"), 60)
                 sig_txt = _h(asset.get("ocr_text") or ("prompt_injection" if asset.get("injection_detected") else "—"), 120)
